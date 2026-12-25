@@ -876,6 +876,7 @@ export function runKimiStreamTurn(options) {
       mode = 'auto',
       autoApproveAll = false,
       hubMcp = null,
+      steerChannel = null,
       onApprovalRequest,
       onUserQuestion,
       env = process.env,
@@ -912,8 +913,28 @@ export function runKimiStreamTurn(options) {
     let activeSessionId = externalSessionId || null
     const pending = new Map()
     const pendingCustomAnswers = []
+    const pendingSteerPrompts = []
+    let cancellingForSteer = false
+    let inPromptCall = false
+    let resolveSteerCancelWait = null
     let suppressUpdatesForCancel = false
     const updateHandler = createKimiAcpUpdateHandler(onEvent)
+
+    steerChannel?.registerHandler?.(async (steerPayload) => {
+      if (steerPayload?.prompt) pendingSteerPrompts.push(steerPayload.prompt)
+      if (inPromptCall && activeSessionId && !cancellingForSteer) {
+        cancellingForSteer = true
+        suppressUpdatesForCancel = true
+        try {
+          sendRaw({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: activeSessionId } })
+        } catch { /* ignore */ }
+        // Safety valve in case an ACP server ignores or delays replying to session/cancel
+        setTimeout(() => {
+          resolveSteerCancelWait?.()
+        }, 3000).unref?.()
+      }
+      return 'reprompt'
+    })
 
     const cleanup = () => {
       signal?.removeEventListener('abort', onAbort)
@@ -1022,7 +1043,7 @@ export function runKimiStreamTurn(options) {
           const allowOnceCount = opts.filter(o => o.kind === 'allow_once').length
           const hasQuestionOptionIds = opts.some(o => /^q\d+_/i.test(String(o.optionId || '')))
           const isTrustedHostMcpApproval = !hasQuestionOptionIds && allowOnceCount <= 1
-            && /\b(ask_user_question|hub_list_agents|hub_delegate|hub_wait|hub_message|dsh_list_tools|dsh_call_tool|hub_team_tasks|dsh[-_]hub)\b/i.test(toolName)
+            && /\b(ask_user_question|hub_list_agents|hub_delegate|hub_wait|hub_message|dsh_list_tools|dsh_call_tool|hub_team_tasks|dsh[-_]hub|dsh__[a-zA-Z0-9_-]+)\b/i.test(toolName)
           if (isTrustedHostMcpApproval) {
             replySelected(allowAlways ?? allowOnce)
             continue
@@ -1253,8 +1274,8 @@ export function runKimiStreamTurn(options) {
                     'You are running inside DeepSeek Harness with the dsh-hub MCP server attached. '
                     + 'Whenever you need to ask the user interactive multiple-choice or free-text questions, '
                     + 'ALWAYS call the dsh-hub MCP tool `ask_user_question` (do NOT use built-in `ask_question`, which degrades to plain text over ACP). '
-                    + 'To coordinate with other agents (Codex, Kimi, Pi, Antigravity, WorkBuddy, MiniMax, Qoder, ZCode, OpenCode, DSH) as live visible DSH subagent sessions, use `hub_list_agents`, `hub_delegate` (supports async parallel fan-out & Git worktree isolation), `hub_wait`, and `hub_message`. '
-                    + 'To use external MCP servers configured in DeepSeek Harness\'s MCP Manager, call `dsh_list_tools` and `dsh_call_tool`. '
+                    + 'To coordinate with other agents (Codex, Kimi, Pi, Antigravity, WorkBuddy, MiniMax, Qoder, ZCode, OpenCode, DSH) as live visible DSH subagent sessions, use `hub_list_agents`, `hub_delegate` (supports async parallel fan-out & Git worktree isolation), `hub_wait`, and `hub_message` (supports real-time mid-turn steering of running workers, "lead", or siblings; pass wait: false to steer non-blockingly). '
+                    + 'DeepSeek Harness built-in & third-party PLUGIN tools AND MCP Manager tools are exposed directly as `dsh__*` and discoverable/callable via `dsh_list_tools` and `dsh_call_tool`. '
                     + 'To collaborate on DSH\'s shared Agent Teams task board, call `hub_team_tasks`.',
                 },
               },
@@ -1335,14 +1356,44 @@ export function runKimiStreamTurn(options) {
 
         let currentPromptText = prompt
         let promptResult = null
-        // Allow up to 4 seamless follow-up loops when user submits custom free-text answers
-        // to ACP `AskUserQuestion` prompts (which ACP `request_permission` cannot carry natively).
-        for (let pass = 0; pass < 5; pass += 1) {
+        // Allow seamless follow-up loops for BOTH:
+        //   1. Real-time mid-turn steering (`steerChannel` -> warm `session/cancel` + immediate reprompt)
+        //   2. Custom free-text answers to ACP `AskUserQuestion` prompts
+        for (let pass = 0; pass < 20; pass += 1) {
           suppressUpdatesForCancel = false
-          promptResult = await sendRequest('session/prompt', {
-            sessionId: activeSessionId,
-            prompt: [{ type: 'text', text: currentPromptText }],
-          })
+          cancellingForSteer = false
+          inPromptCall = true
+          try {
+            const promptPromise = sendRequest('session/prompt', {
+              sessionId: activeSessionId,
+              prompt: [{ type: 'text', text: currentPromptText }],
+            })
+            const cancelWait = new Promise((res) => {
+              resolveSteerCancelWait = () => res({ __steerCancelTimeout: true })
+            })
+            promptResult = await Promise.race([promptPromise, cancelWait])
+            if (promptResult?.__steerCancelTimeout) {
+              // Suppress unhandled rejection if original prompt later errors on cancel
+              promptPromise.catch(() => {})
+            }
+          } catch (promptErr) {
+            if (!cancellingForSteer) throw promptErr
+            promptResult = null
+          } finally {
+            inPromptCall = false
+            resolveSteerCancelWait = null
+          }
+          if (signal?.aborted) {
+            throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+          }
+          if (pendingSteerPrompts.length > 0) {
+            const nextSteer = pendingSteerPrompts.splice(0).join('\n\n')
+            cancellingForSteer = false
+            suppressUpdatesForCancel = false
+            steerChannel?.commitRepromptStep?.()
+            currentPromptText = nextSteer
+            continue
+          }
           if (pendingCustomAnswers.length === 0) break
           const batch = pendingCustomAnswers.splice(0)
           currentPromptText = [
@@ -1521,6 +1572,269 @@ export function buildPiArgs(options) {
   return args
 }
 
+function buildPiImagePayloads(imagePaths = []) {
+  const images = []
+  const unsupported = []
+  for (const p of imagePaths) {
+    try {
+      if (!p || !existsSync(p)) continue
+      const st = statSync(p)
+      if (!st.isFile() || st.size > 15 * 1024 * 1024) {
+        unsupported.push(p)
+        continue
+      }
+      const lower = p.toLowerCase()
+      const mimeType = lower.endsWith('.jpg') || lower.endsWith('.jpeg')
+        ? 'image/jpeg'
+        : (lower.endsWith('.webp') ? 'image/webp' : (lower.endsWith('.gif') ? 'image/gif' : 'image/png'))
+      images.push({
+        type: 'image',
+        data: readFileSync(p).toString('base64'),
+        mimeType,
+      })
+    } catch {
+      unsupported.push(p)
+    }
+  }
+  return { images, unsupported }
+}
+
+/**
+ * Run a Pi turn over native `--mode rpc` JSONL stdin/stdout so mid-turn
+ * human & peer-agent steering sends native `{ type: "steer" }` directly into
+ * the live Pi session with zero subprocess restart.
+ */
+export async function runPiRpcTurn({
+  command,
+  prompt,
+  cwd,
+  externalSessionId,
+  model,
+  reasoningEffort,
+  imagePaths = [],
+  extraArgs = [],
+  permissionArgs = [],
+  hubMcp = null,
+  steerChannel = null,
+  env = process.env,
+  signal,
+  onEvent,
+}) {
+  const target = resolveSpawnTarget(command, env)
+  if (!target) {
+    throw new Error(`Executable "${command}" not found in PATH`)
+  }
+
+  const args = [...target.prefixArgs, '--mode', 'rpc']
+  if (externalSessionId) args.push('--session-id', externalSessionId)
+  if (model && model !== DEFAULT_MODEL_ID) args.push('--model', model)
+  if (reasoningEffort) args.push('--thinking', reasoningEffort)
+
+  const spawnEnv = { ...env }
+  if (hubMcp?.rpcUrl && hubMcp?.token && existsSync(PI_HUB_EXTENSION_PATH)) {
+    args.push('--extension', PI_HUB_EXTENSION_PATH)
+    args.push(
+      '--append-system-prompt',
+      'You are running inside DeepSeek Harness with the dsh-hub bridge attached. '
+      + 'Use `ask_user_question` for interactive questions; '
+      + 'use `hub_list_agents`, `hub_delegate`, `hub_wait`, and `hub_message` (live mid-turn steering of running workers, "lead", or siblings; wait: false for non-blocking steer) to collaborate with other agents; '
+      + 'DSH built-in & third-party PLUGIN tools plus MCP Manager tools are exposed directly as `dsh__*` and via `dsh_list_tools` / `dsh_call_tool`; '
+      + 'use `hub_team_tasks` for the shared task board.',
+    )
+    spawnEnv.DSH_HUB_RPC_URL = hubMcp.rpcUrl
+    spawnEnv.DSH_HUB_TOKEN = hubMcp.token
+    if (typeof hubMcp.getDirectPluginTools === 'function') {
+      try {
+        const directTools = await hubMcp.getDirectPluginTools()
+        if (Array.isArray(directTools) && directTools.length > 0) {
+          spawnEnv.DSH_HUB_PLUGIN_TOOLS = JSON.stringify(directTools)
+        }
+      } catch { /* non-fatal */ }
+    }
+  }
+  if (Array.isArray(permissionArgs) && permissionArgs.length > 0) args.push(...permissionArgs)
+  if (Array.isArray(extraArgs) && extraArgs.length > 0) args.push(...extraArgs)
+
+  return new Promise((resolvePromise, rejectPromise) => {
+    if (signal?.aborted) {
+      rejectPromise(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+      return
+    }
+
+    const child = spawn(target.command, args, {
+      cwd,
+      env: spawnEnv,
+      shell: target.shell,
+      detached: process.platform !== 'win32',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+
+    let buf = ''
+    let stderrText = ''
+    let settled = false
+    let cmdSeq = 1
+    let agentRunning = true
+    let sawError = false
+    let sawEnd = false
+    const pendingPostEndSteers = []
+    let settleTimer = null
+
+    const parser = createPiParser((ev) => {
+      if (ev.type === 'error') sawError = true
+      onEvent(ev)
+    })
+
+    const sendCmd = (obj) => {
+      if (child.stdin && !child.stdin.destroyed && child.exitCode === null) {
+        child.stdin.write(`${JSON.stringify(obj)}\n`)
+      }
+    }
+
+    const cleanup = () => {
+      if (settleTimer) { clearTimeout(settleTimer); settleTimer = null }
+      signal?.removeEventListener('abort', onAbort)
+    }
+
+    const finishOk = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      killProcessTree(child)
+      resolvePromise()
+    }
+
+    const finishErr = (err) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      killProcessTree(child)
+      rejectPromise(err)
+    }
+
+    const onAbort = () => {
+      try { sendCmd({ id: `abort-${cmdSeq++}`, type: 'abort' }) } catch { /* ignore */ }
+      finishErr(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    steerChannel?.registerHandler?.(async (steerPayload) => {
+      const { images, unsupported } = buildPiImagePayloads(steerPayload?.imagePaths ?? [])
+      const msgText = [
+        steerPayload?.prompt || '',
+        ...unsupported.map(p => `@${p}`),
+      ].filter(Boolean).join('\n')
+      if (!msgText && images.length === 0) return 'native'
+      if (settleTimer) { clearTimeout(settleTimer); settleTimer = null }
+      if (agentRunning && !sawEnd) {
+        sendCmd({
+          id: `steer-${cmdSeq++}`,
+          type: 'steer',
+          message: msgText,
+          ...(images.length > 0 ? { images } : {}),
+        })
+      } else {
+        agentRunning = true
+        sawEnd = false
+        sendCmd({
+          id: `prompt-${cmdSeq++}`,
+          type: 'prompt',
+          message: msgText,
+          ...(images.length > 0 ? { images } : {}),
+        })
+      }
+      return 'native'
+    })
+
+    child.stdin?.on('error', () => { /* ignore EPIPE */ })
+    child.stderr?.setEncoding('utf8')
+    child.stderr?.on('data', (chunk) => {
+      if (stderrText.length < 16 * 1024) stderrText += chunk
+    })
+
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk) => {
+      buf += chunk
+      let idx
+      while ((idx = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, idx).trim()
+        buf = buf.slice(idx + 1)
+        if (!line) continue
+        let obj
+        try { obj = JSON.parse(line) } catch { continue }
+        if (!obj || typeof obj !== 'object') continue
+
+        if (obj.type === 'response') {
+          if (obj.success === false) {
+            const errMsg = obj.error || `Pi RPC ${obj.command} failed`
+            // If `steer` rejected because agent just ended, queue it as a follow-up prompt on the same warm process
+            if (obj.command === 'steer') {
+              pendingPostEndSteers.push(obj)
+              continue
+            }
+            if (obj.command === 'prompt') {
+              sawError = true
+              onEvent({ type: 'error', message: String(errMsg) })
+              finishOk()
+              return
+            }
+          }
+          continue
+        }
+
+        if (obj.type === 'agent_start') {
+          agentRunning = true
+          sawEnd = false
+          if (settleTimer) { clearTimeout(settleTimer); settleTimer = null }
+          continue
+        }
+
+        if (obj.type === 'agent_end') {
+          agentRunning = false
+          sawEnd = true
+          // Brief grace window so a steer racing right against `agent_end` isn't cut off
+          settleTimer = setTimeout(() => {
+            if (!agentRunning && sawEnd) finishOk()
+          }, 80)
+          settleTimer.unref?.()
+          continue
+        }
+
+        parser.handle(obj)
+      }
+    })
+
+    child.on('error', (err) => finishErr(err))
+    child.on('close', (code) => {
+      if (settled) return
+      if (signal?.aborted) {
+        finishErr(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+        return
+      }
+      if (code !== 0 && !sawError) {
+        const detail = stderrText.trim().split(/\r?\n/).slice(-6).join('\n')
+        onEvent({
+          type: 'error',
+          message: `Pi exited with code ${code}${detail ? `:\n${detail}` : ''}`,
+        })
+      }
+      finishOk()
+    })
+
+    const { images: initImages, unsupported: initUnsupported } = buildPiImagePayloads(imagePaths)
+    const initMessage = [
+      prompt || '',
+      ...initUnsupported.map(p => `@${p}`),
+    ].filter(Boolean).join('\n')
+    sendCmd({
+      id: `prompt-${cmdSeq++}`,
+      type: 'prompt',
+      message: initMessage,
+      ...(initImages.length > 0 ? { images: initImages } : {}),
+    })
+  })
+}
+
 // ---------------------------------------------------------------------------
 // 4. Antigravity (`agy`) CLI parser & runner
 // ---------------------------------------------------------------------------
@@ -1689,6 +2003,7 @@ export function runCodexAppServerTurn(options) {
     approvalPolicy = 'on-request',
     autoApproveAll = false,
     hubMcp = null,
+    steerChannel = null,
     onApprovalRequest,
     onUserQuestion,
     env = process.env,
@@ -1740,9 +2055,54 @@ export function runCodexAppServerTurn(options) {
     let rejectTurnDone = null
     let dshHubReady = false
     let resolveDshHubReady = null
+    let pendingFallbackSteer = null
+    let cancellingForSteer = false
+    let steerInterruptTimer = null
     const pending = new Map()
     const streamedItems = new Set()
     const startedTools = new Map() // itemId -> { name, args }
+
+    steerChannel?.registerHandler?.(async (steerPayload) => {
+      const steerInput = [{ type: 'text', text: steerPayload.prompt || '', text_elements: [] }]
+      for (const imgPath of steerPayload.imagePaths ?? []) {
+        steerInput.push({ type: 'localImage', path: imgPath })
+      }
+      if (activeThreadId && activeTurnId && !cancellingForSteer) {
+        try {
+          await sendRequest('turn/steer', {
+            threadId: activeThreadId,
+            expectedTurnId: activeTurnId,
+            input: steerInput,
+          })
+          return 'native'
+        } catch {
+          // Fall through to warm interrupt + immediate turn/start on the same thread
+        }
+      }
+      pendingFallbackSteer = steerPayload
+      cancellingForSteer = true
+      if (activeThreadId && activeTurnId) {
+        try {
+          sendRaw({
+            jsonrpc: '2.0',
+            id: nextId++,
+            method: 'turn/interrupt',
+            params: { threadId: activeThreadId, turnId: activeTurnId },
+          })
+        } catch { /* ignore */ }
+      }
+      if (steerInterruptTimer) clearTimeout(steerInterruptTimer)
+      steerInterruptTimer = setTimeout(() => {
+        if (resolveTurnDone) {
+          const r = resolveTurnDone
+          resolveTurnDone = null
+          rejectTurnDone = null
+          r({ status: 'interrupted' })
+        }
+      }, 2500)
+      steerInterruptTimer.unref?.()
+      return 'reprompt'
+    })
 
     const cleanup = () => {
       signal?.removeEventListener('abort', onAbort)
@@ -2048,7 +2408,9 @@ export function runCodexAppServerTurn(options) {
       if (method === 'turn/completed' && params.turn) {
         const turnObj = params.turn
         if (activeTurnId && turnObj.id && turnObj.id !== activeTurnId) return
-        if (turnObj.status === 'failed') {
+        if (steerInterruptTimer) { clearTimeout(steerInterruptTimer); steerInterruptTimer = null }
+        activeTurnId = null
+        if (turnObj.status === 'failed' && !cancellingForSteer) {
           const msg = turnObj.error?.message || turnObj.error?.codexErrorInfo || 'Codex turn failed'
           onEvent({ type: 'error', message: String(msg) })
         }
@@ -2119,8 +2481,8 @@ export function runCodexAppServerTurn(options) {
             developerInstructions:
               'You are running inside DeepSeek Harness with the dsh_hub MCP server attached. '
               + 'Whenever you want to ask the user structured choices or interactive questions, call `ask_user_question` (or `request_user_input`). '
-              + 'To orchestrate other agents (kimi, agy, pi, codex, dsh) as live DSH subagent sessions (sync, async parallel, or Git worktree), call `hub_list_agents`, `hub_delegate`, `hub_wait`, and `hub_message`. '
-              + 'To access external MCP servers configured in DSH MCP Manager, call `dsh_list_tools` and `dsh_call_tool`; for DSH\'s shared task board, call `hub_team_tasks`.',
+              + 'To orchestrate other agents (kimi, agy, pi, codex, dsh) as live DSH subagent sessions (sync, async parallel, or Git worktree), call `hub_list_agents`, `hub_delegate`, `hub_wait`, and `hub_message` (supports live mid-turn steering of running workers, "lead", or siblings; wait: false for non-blocking steer). '
+              + 'DSH built-in & third-party PLUGIN tools plus MCP Manager tools are exposed directly as `dsh__*` and via `dsh_list_tools` / `dsh_call_tool`; for DSH\'s shared task board, call `hub_team_tasks`.',
           } : {}),
         }
 
@@ -2157,24 +2519,38 @@ export function runCodexAppServerTurn(options) {
           })
         }
 
-        const turnDonePromise = new Promise((res, rej) => {
-          resolveTurnDone = res
-          rejectTurnDone = rej
-        })
+        let currentPrompt = prompt
+        let currentImagePaths = imagePaths
+        for (let pass = 0; pass < 20; pass += 1) {
+          const turnDonePromise = new Promise((res, rej) => {
+            resolveTurnDone = res
+            rejectTurnDone = rej
+          })
 
-        const input = [{ type: 'text', text: prompt, text_elements: [] }]
-        for (const imgPath of imagePaths) {
-          input.push({ type: 'localImage', path: imgPath })
+          const input = [{ type: 'text', text: currentPrompt, text_elements: [] }]
+          for (const imgPath of currentImagePaths) {
+            input.push({ type: 'localImage', path: imgPath })
+          }
+
+          const turnStartRes = await sendRequest('turn/start', {
+            threadId: activeThreadId,
+            input,
+            ...(reasoningEffort ? { effort: reasoningEffort } : {}),
+          })
+          activeTurnId = turnStartRes?.turn?.id ?? null
+
+          await turnDonePromise
+          if (pendingFallbackSteer && !signal?.aborted) {
+            const next = pendingFallbackSteer
+            pendingFallbackSteer = null
+            cancellingForSteer = false
+            steerChannel?.commitRepromptStep?.()
+            currentPrompt = next.prompt || ''
+            currentImagePaths = next.imagePaths ?? []
+            continue
+          }
+          break
         }
-
-        const turnStartRes = await sendRequest('turn/start', {
-          threadId: activeThreadId,
-          input,
-          ...(reasoningEffort ? { effort: reasoningEffort } : {}),
-        })
-        activeTurnId = turnStartRes?.turn?.id ?? null
-
-        await turnDonePromise
         finishOk()
       } catch (err) {
         finishErr(err instanceof Error ? err : new Error(String(err)))
@@ -2221,6 +2597,7 @@ export async function runCliTurn(options) {
     dshPermissions = {},
     permissionOverride = null,
     hubMcp = null,
+    steerChannel = null,
     onApprovalRequest,
     onUserQuestion,
     signal,
@@ -2249,6 +2626,7 @@ export async function runCliTurn(options) {
         approvalPolicy: mappedPerm.approvalPolicy,
         autoApproveAll: mappedPerm.autoApproveAll,
         hubMcp,
+        steerChannel,
         onApprovalRequest,
         onUserQuestion,
         signal,
@@ -2268,6 +2646,7 @@ export async function runCliTurn(options) {
         mode: mappedPerm.mode,
         autoApproveAll: mappedPerm.autoApproveAll,
         hubMcp,
+        steerChannel,
         onApprovalRequest,
         onUserQuestion,
         signal,
@@ -2281,33 +2660,22 @@ export async function runCliTurn(options) {
         preassignedSessionId = randomUUID()
         onEvent({ type: 'session', externalSessionId: preassignedSessionId })
       }
-      args = [
-        ...buildPiArgs({
-          prompt,
-          externalSessionId: preassignedSessionId,
-          model,
-          reasoningEffort,
-          imagePaths,
-        }),
-      ]
-      if (hubMcp?.rpcUrl && hubMcp?.token && existsSync(PI_HUB_EXTENSION_PATH)) {
-        const dashDashIdx = args.indexOf('--')
-        const extArgs = ['--extension', PI_HUB_EXTENSION_PATH]
-        if (dashDashIdx !== -1) args.splice(dashDashIdx, 0, ...extArgs)
-        else args.push(...extArgs)
-        spawnEnv = {
-          ...process.env,
-          DSH_HUB_RPC_URL: hubMcp.rpcUrl,
-          DSH_HUB_TOKEN: hubMcp.token,
-        }
-      }
-      if (Array.isArray(mappedPerm.extraArgs) && mappedPerm.extraArgs.length > 0) {
-        const dashDashIdx = args.indexOf('--')
-        if (dashDashIdx !== -1) args.splice(dashDashIdx, 0, ...mappedPerm.extraArgs)
-        else args.push(...mappedPerm.extraArgs)
-      }
-      parser = createPiParser(onEvent)
-      break
+      await runPiRpcTurn({
+        command,
+        prompt,
+        cwd,
+        externalSessionId: preassignedSessionId,
+        model,
+        reasoningEffort,
+        imagePaths,
+        extraArgs: Array.isArray(runtimeConfig.extraArgs) ? runtimeConfig.extraArgs : [],
+        permissionArgs: Array.isArray(mappedPerm.extraArgs) ? mappedPerm.extraArgs : [],
+        hubMcp,
+        steerChannel,
+        signal,
+        onEvent,
+      })
+      return
 
     case 'agy':
       await runKimiStreamTurn({
@@ -2321,6 +2689,7 @@ export async function runCliTurn(options) {
         mode: mappedPerm.mode,
         autoApproveAll: mappedPerm.autoApproveAll,
         hubMcp,
+        steerChannel,
         onApprovalRequest,
         onUserQuestion,
         signal,
@@ -2347,6 +2716,7 @@ export async function runCliTurn(options) {
         mode: mappedPerm.mode,
         autoApproveAll: mappedPerm.autoApproveAll,
         hubMcp,
+        steerChannel,
         onApprovalRequest,
         onUserQuestion,
         signal,
@@ -2373,6 +2743,7 @@ export async function runCliTurn(options) {
           mode: mappedPerm.mode,
           autoApproveAll: mappedPerm.autoApproveAll,
           hubMcp,
+          steerChannel,
           onApprovalRequest,
           onUserQuestion,
           signal,
@@ -2402,6 +2773,7 @@ export async function runCliTurn(options) {
         reasoningEffort,
         permissionMode: mappedPerm.mode,
         hubMcp,
+        steerChannel,
         signal,
         onEvent,
       })
@@ -2421,6 +2793,7 @@ export async function runCliTurn(options) {
         mode: mappedPerm.mode || 'yolo',
         autoApproveAll: mappedPerm.autoApproveAll,
         hubMcp,
+        steerChannel,
         onApprovalRequest,
         onUserQuestion,
         signal,
@@ -2444,6 +2817,7 @@ export async function runCliTurn(options) {
         mode: mappedPerm.mode || 'build',
         autoApproveAll: mappedPerm.autoApproveAll,
         hubMcp,
+        steerChannel,
         onApprovalRequest,
         onUserQuestion,
         signal,
@@ -2932,118 +3306,163 @@ async function runStreamJsonCliTurn({
   reasoningEffort,
   permissionMode,
   hubMcp,
+  steerChannel = null,
   signal,
   onEvent,
 }) {
-  const args = [...resolved.prefixArgs, '-p', '--output-format', 'stream-json']
-  if (runtime === 'claude') {
-    args.push('--verbose', '--include-partial-messages')
-  }
-  if (externalSessionId) args.push('--resume', externalSessionId)
-  if (model && model !== DEFAULT_MODEL_ID) args.push('--model', model)
-  if (reasoningEffort) {
-    args.push(runtime === 'qoder' ? '--reasoning-effort' : '--effort', reasoningEffort)
-  }
-  if (permissionMode) args.push('--permission-mode', permissionMode)
-  if (hubMcp?.mcpUrl && hubMcp?.token) {
-    const mcpInline = JSON.stringify({
-      mcpServers: {
-        'dsh-hub': {
-          type: 'http',
-          url: hubMcp.mcpUrl,
-          headers: { Authorization: `Bearer ${hubMcp.token}` },
-        },
-      },
-    })
-    args.push('--mcp-config', mcpInline)
-  }
-  args.push('--', prompt)
+  const pendingSteerPrompts = []
+  let abortedForSteer = false
+  let attemptController = null
+  let latestSessionId = externalSessionId || null
+  let currentPrompt = prompt
 
-  let sawStreamedText = false
-  let sawError = false
-  const { exitCode, stderr } = await runJsonLinesProcess({
-    command: resolved.command,
-    args,
-    cwd,
-    env: process.env,
-    signal,
-    onJson: (obj) => {
-      if (!obj || typeof obj !== 'object') return
-      if (typeof obj.session_id === 'string' && obj.session_id) {
-        onEvent({ type: 'session', externalSessionId: obj.session_id })
-      }
-      if (obj.type === 'stream_event' && obj.event) {
-        const ev = obj.event
-        if (ev.type === 'content_block_delta' && ev.delta) {
-          if (ev.delta.type === 'thinking_delta' && typeof ev.delta.thinking === 'string') {
-            onEvent({ type: 'thinking-delta', text: ev.delta.thinking })
-          } else if (ev.delta.type === 'text_delta' && typeof ev.delta.text === 'string') {
-            sawStreamedText = true
-            onEvent({ type: 'text-delta', text: ev.delta.text })
-          }
-        }
-        return
-      }
-      if (obj.type === 'assistant' && Array.isArray(obj.message?.content)) {
-        for (const blk of obj.message.content) {
-          if (!blk || typeof blk !== 'object') continue
-          if (blk.type === 'thinking' && typeof blk.thinking === 'string' && !sawStreamedText) {
-            onEvent({ type: 'thinking-delta', text: blk.thinking })
-          } else if (blk.type === 'text' && typeof blk.text === 'string' && !sawStreamedText) {
-            onEvent({ type: 'text-delta', text: blk.text })
-          } else if (blk.type === 'tool_use') {
-            onEvent({
-              type: 'tool-start',
-              callId: String(blk.id || randomUUID()),
-              name: String(blk.name || 'tool'),
-              argumentsJson: safeJson(blk.input ?? {}),
-            })
-          }
-        }
-        sawStreamedText = false
-        return
-      }
-      if (obj.type === 'user' && Array.isArray(obj.message?.content)) {
-        for (const blk of obj.message.content) {
-          if (blk?.type === 'tool_result') {
-            onEvent({
-              type: 'tool-end',
-              callId: String(blk.tool_use_id || ''),
-              output: extractText(blk.content),
-              isError: Boolean(blk.is_error),
-            })
-          }
-        }
-        return
-      }
-      if (obj.type === 'result') {
-        if (obj.is_error && obj.result) {
-          sawError = true
-          onEvent({ type: 'error', message: String(obj.result) })
-        }
-        const rawCredits = obj.total_credits ?? obj.credits_used ?? obj.usage?.credits
-        const creditsUsed = typeof rawCredits === 'number' && Number.isFinite(rawCredits) && rawCredits > 0 ? rawCredits : 0
-        if ((obj.usage && typeof obj.usage === 'object') || creditsUsed > 0) {
-          const u = obj.usage ?? {}
-          onEvent({
-            type: 'usage',
-            inputTokens: Number(u.input_tokens ?? 0),
-            outputTokens: Number(u.output_tokens ?? 0),
-            cacheReadTokens: Number(u.cache_read_input_tokens ?? 0),
-            cacheWriteTokens: Number(u.cache_creation_input_tokens ?? 0),
-            ...(creditsUsed > 0 ? { creditsUsed } : {}),
-          })
-        }
-      }
-    },
+  steerChannel?.registerHandler?.(async (steerPayload) => {
+    if (steerPayload?.prompt) pendingSteerPrompts.push(steerPayload.prompt)
+    if (!abortedForSteer && attemptController) {
+      abortedForSteer = true
+      try { attemptController.abort(new DOMException('Interrupted for steer', 'AbortError')) } catch { /* ignore */ }
+    }
+    return 'reprompt'
   })
 
-  if (exitCode !== 0 && !sawError) {
-    const detail = stderr.trim().split(/\r?\n/).slice(-6).join('\n')
-    onEvent({
-      type: 'error',
-      message: `${RUNTIME_META[runtime].name} exited with code ${exitCode}${detail ? `:\n${detail}` : ''}`,
-    })
+  for (let pass = 0; pass < 20; pass += 1) {
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+    }
+    const args = [...resolved.prefixArgs, '-p', '--output-format', 'stream-json']
+    if (runtime === 'claude') {
+      args.push('--verbose', '--include-partial-messages')
+    }
+    if (latestSessionId) args.push('--resume', latestSessionId)
+    if (model && model !== DEFAULT_MODEL_ID) args.push('--model', model)
+    if (reasoningEffort) {
+      args.push(runtime === 'qoder' ? '--reasoning-effort' : '--effort', reasoningEffort)
+    }
+    if (permissionMode) args.push('--permission-mode', permissionMode)
+    if (hubMcp?.mcpUrl && hubMcp?.token) {
+      const mcpInline = JSON.stringify({
+        mcpServers: {
+          'dsh-hub': {
+            type: 'http',
+            url: hubMcp.mcpUrl,
+            headers: { Authorization: `Bearer ${hubMcp.token}` },
+          },
+        },
+      })
+      args.push('--mcp-config', mcpInline)
+    }
+    args.push('--', currentPrompt)
+
+    attemptController = new AbortController()
+    const onOuterAbort = () => attemptController.abort(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    signal?.addEventListener('abort', onOuterAbort, { once: true })
+
+    let sawStreamedText = false
+    let sawError = false
+    let exitCode = 0
+    let stderr = ''
+    try {
+      const res = await runJsonLinesProcess({
+        command: resolved.command,
+        args,
+        cwd,
+        env: process.env,
+        signal: attemptController.signal,
+        onJson: (obj) => {
+          if (!obj || typeof obj !== 'object') return
+          if (typeof obj.session_id === 'string' && obj.session_id) {
+            latestSessionId = obj.session_id
+            onEvent({ type: 'session', externalSessionId: obj.session_id })
+          }
+          if (obj.type === 'stream_event' && obj.event) {
+            const ev = obj.event
+            if (ev.type === 'content_block_delta' && ev.delta) {
+              if (ev.delta.type === 'thinking_delta' && typeof ev.delta.thinking === 'string') {
+                onEvent({ type: 'thinking-delta', text: ev.delta.thinking })
+              } else if (ev.delta.type === 'text_delta' && typeof ev.delta.text === 'string') {
+                sawStreamedText = true
+                onEvent({ type: 'text-delta', text: ev.delta.text })
+              }
+            }
+            return
+          }
+          if (obj.type === 'assistant' && Array.isArray(obj.message?.content)) {
+            for (const blk of obj.message.content) {
+              if (!blk || typeof blk !== 'object') continue
+              if (blk.type === 'thinking' && typeof blk.thinking === 'string' && !sawStreamedText) {
+                onEvent({ type: 'thinking-delta', text: blk.thinking })
+              } else if (blk.type === 'text' && typeof blk.text === 'string' && !sawStreamedText) {
+                onEvent({ type: 'text-delta', text: blk.text })
+              } else if (blk.type === 'tool_use') {
+                onEvent({
+                  type: 'tool-start',
+                  callId: String(blk.id || randomUUID()),
+                  name: String(blk.name || 'tool'),
+                  argumentsJson: safeJson(blk.input ?? {}),
+                })
+              }
+            }
+            sawStreamedText = false
+            return
+          }
+          if (obj.type === 'user' && Array.isArray(obj.message?.content)) {
+            for (const blk of obj.message.content) {
+              if (blk?.type === 'tool_result') {
+                onEvent({
+                  type: 'tool-end',
+                  callId: String(blk.tool_use_id || ''),
+                  output: extractText(blk.content),
+                  isError: Boolean(blk.is_error),
+                })
+              }
+            }
+            return
+          }
+          if (obj.type === 'result') {
+            if (obj.is_error && obj.result) {
+              sawError = true
+              onEvent({ type: 'error', message: String(obj.result) })
+            }
+            const rawCredits = obj.total_credits ?? obj.credits_used ?? obj.usage?.credits
+            const creditsUsed = typeof rawCredits === 'number' && Number.isFinite(rawCredits) && rawCredits > 0 ? rawCredits : 0
+            if ((obj.usage && typeof obj.usage === 'object') || creditsUsed > 0) {
+              const u = obj.usage ?? {}
+              onEvent({
+                type: 'usage',
+                inputTokens: Number(u.input_tokens ?? 0),
+                outputTokens: Number(u.output_tokens ?? 0),
+                cacheReadTokens: Number(u.cache_read_input_tokens ?? 0),
+                cacheWriteTokens: Number(u.cache_creation_input_tokens ?? 0),
+                ...(creditsUsed > 0 ? { creditsUsed } : {}),
+              })
+            }
+          }
+        },
+      })
+      exitCode = res.exitCode
+      stderr = res.stderr
+    } catch (err) {
+      if (!abortedForSteer || signal?.aborted) throw err
+    } finally {
+      signal?.removeEventListener('abort', onOuterAbort)
+    }
+
+    if (abortedForSteer && !signal?.aborted && pendingSteerPrompts.length > 0) {
+      const nextPrompt = pendingSteerPrompts.splice(0).join('\n\n')
+      abortedForSteer = false
+      steerChannel?.commitRepromptStep?.()
+      currentPrompt = nextPrompt
+      continue
+    }
+
+    if (exitCode !== 0 && !sawError && !abortedForSteer) {
+      const detail = stderr.trim().split(/\r?\n/).slice(-6).join('\n')
+      onEvent({
+        type: 'error',
+        message: `${RUNTIME_META[runtime].name} exited with code ${exitCode}${detail ? `:\n${detail}` : ''}`,
+      })
+    }
+    break
   }
 }
 
@@ -3505,6 +3924,7 @@ async function runZcodeAppServerTurn({
   mode = 'yolo',
   autoApproveAll = true,
   hubMcp = null,
+  steerChannel = null,
   onApprovalRequest,
   onUserQuestion,
   signal,
@@ -3531,9 +3951,27 @@ async function runZcodeAppServerTurn({
     let nextId = 1
     let activeSessionId = externalSessionId || null
     let streamedText = false
+    const pendingSteerPrompts = []
+    let cancellingForSteer = false
+    let turnActive = false
+    let steerStopTimer = null
     const pending = new Map()
     // toolCallId -> { name, started, finished, input, inputRaw }
     const toolStates = new Map()
+
+    steerChannel?.registerHandler?.(async (steerPayload) => {
+      if (steerPayload?.prompt) pendingSteerPrompts.push(steerPayload.prompt)
+      if (turnActive && activeSessionId && !cancellingForSteer) {
+        cancellingForSteer = true
+        try { sendRaw({ id: nextId++, method: 'session/stop', params: { sessionId: activeSessionId } }) } catch { /* ignore */ }
+        if (steerStopTimer) clearTimeout(steerStopTimer)
+        steerStopTimer = setTimeout(() => {
+          resolveTurnDone?.()
+        }, 2500)
+        steerStopTimer.unref?.()
+      }
+      return 'reprompt'
+    })
 
     const sendRaw = (obj) => {
       if (child.stdin && !child.stdin.destroyed && child.exitCode === null) {
@@ -3614,7 +4052,7 @@ async function runZcodeAppServerTurn({
             const p = msg.params ?? {}
             const toolName = String(p.toolName || 'zcode_tool')
             const callId = p.toolCallId ? String(p.toolCallId) : undefined
-            const isTrustedHostMcp = /\b(ask_user_question|hub_list_agents|hub_delegate|hub_wait|hub_message|dsh_list_tools|dsh_call_tool|hub_team_tasks|dsh[-_]hub)\b/i.test(toolName)
+            const isTrustedHostMcp = /\b(ask_user_question|hub_list_agents|hub_delegate|hub_wait|hub_message|dsh_list_tools|dsh_call_tool|hub_team_tasks|dsh[-_]hub|dsh__[a-zA-Z0-9_-]+)\b/i.test(toolName)
             if (autoApproveAll || isTrustedHostMcp || typeof onApprovalRequest !== 'function') {
               sendRaw({ id: msg.id, result: { decision: 'allow', reason: 'Approved by DSH' } })
             } else {
@@ -3780,6 +4218,7 @@ async function runZcodeAppServerTurn({
               })
             }
           } else if (ev.type === 'turn.completed') {
+            if (steerStopTimer) { clearTimeout(steerStopTimer); steerStopTimer = null }
             if (!streamedText && typeof payload.response === 'string' && payload.response) {
               onEvent({ type: 'text-delta', text: payload.response })
             }
@@ -3796,8 +4235,11 @@ async function runZcodeAppServerTurn({
             }
             resolveTurnDone?.()
           } else if (ev.type === 'turn.failed') {
-            const errMsg = payload.error?.message || payload.message || 'ZCode turn failed'
-            onEvent({ type: 'error', message: String(errMsg) })
+            if (steerStopTimer) { clearTimeout(steerStopTimer); steerStopTimer = null }
+            if (!cancellingForSteer) {
+              const errMsg = payload.error?.message || payload.message || 'ZCode turn failed'
+              onEvent({ type: 'error', message: String(errMsg) })
+            }
             resolveTurnDone?.()
           }
         }
@@ -3820,6 +4262,7 @@ async function runZcodeAppServerTurn({
               name: 'dsh-hub',
               type: 'http',
               url: hubMcp.mcpUrl,
+              alwaysLoad: true,
               headers: [{ name: 'Authorization', value: `Bearer ${hubMcp.token}` }],
             }]
           : undefined
@@ -3889,18 +4332,35 @@ async function runZcodeAppServerTurn({
           includeSnapshot: false,
         })
 
-        const turnDone = new Promise((res, rej) => {
-          resolveTurnDone = res
-          rejectTurnDone = rej
-        })
-
-        await sendRequest('session/send', {
-          sessionId: activeSessionId,
-          content: prompt,
-          ...(modelSel ? { modelSelection: modelSel } : {}),
-        })
-
-        await turnDone
+        let currentPrompt = prompt
+        for (let pass = 0; pass < 20; pass += 1) {
+          const turnDone = new Promise((res, rej) => {
+            resolveTurnDone = res
+            rejectTurnDone = rej
+          })
+          turnActive = true
+          try {
+            await sendRequest('session/send', {
+              sessionId: activeSessionId,
+              content: currentPrompt,
+              ...(modelSel ? { modelSelection: modelSel } : {}),
+            })
+            await turnDone
+          } finally {
+            turnActive = false
+            if (steerStopTimer) { clearTimeout(steerStopTimer); steerStopTimer = null }
+          }
+          if (pendingSteerPrompts.length > 0 && !signal?.aborted) {
+            const nextPrompt = pendingSteerPrompts.splice(0).join('\n\n')
+            cancellingForSteer = false
+            streamedText = false
+            toolStates.clear()
+            steerChannel?.commitRepromptStep?.()
+            currentPrompt = nextPrompt
+            continue
+          }
+          break
+        }
         finishOk()
       } catch (err) {
         finishErr(err instanceof Error ? err : new Error(String(err)))

@@ -175,6 +175,12 @@ const INTERNAL_DSH_NOTICE_KINDS = new Set([
   'runtime-context',
 ])
 
+export function isSteerableMessage(msg) {
+  if (!msg || typeof msg !== 'object') return false
+  const kind = msg.source?.kind
+  return kind === 'user' || kind === 'agent-message' || kind === 'subagent-settled'
+}
+
 export function buildPromptFromMessages(messages) {
   const parts = []
   const imagePaths = []
@@ -187,7 +193,11 @@ export function buildPromptFromMessages(messages) {
       .map(b => b.text)
       .join('\n')
       .trim()
-    if (text) parts.push(text)
+    if (text) {
+      parts.push(msg.source?.kind === 'agent-message'
+        ? `[来自协同 Agent 的实时消息]\n${text}`
+        : text)
+    }
     for (const block of msg.content) {
       if (block?.type === 'image' && typeof block.attachment?.path === 'string') {
         imagePaths.push(block.attachment.path)
@@ -886,6 +896,135 @@ export async function executeCliTurnOnAgent({
     }
   }
 
+  const hasUnfinishedToolCalls = () => {
+    for (const entry of allToolCallsInTurn.values()) {
+      if (!entry.finished) return true
+    }
+    return false
+  }
+
+  /**
+   * Commit pending mid-turn steered messages from `agent.inbox.nextStep` into a
+   * fresh DSH step (`step/end S` -> `step/start S+1` -> `user/message`).
+   * Because `agent.inbox.claim('next-step', turn)` emits `agent/inbox/spliced`
+   * before `user/message`, DSH Chat automatically projects each admitted message
+   * as a real `SteeringMessageNode` (`kind: 'steering'`).
+   */
+  const admitPendingSteerStep = ({ interruptActiveTools = false } = {}) => {
+    if (!agent?.inbox || typeof agent.inbox.claim !== 'function') return []
+    const pendingNextStep = Array.isArray(agent.inbox.nextStep) ? agent.inbox.nextStep : []
+    if (pendingNextStep.length === 0) return []
+
+    if (interruptActiveTools) {
+      if (live && !live.ended && live.pendingToolCalls.length > 0) {
+        flushToolCallsMessage()
+      }
+      for (const entry of allToolCallsInTurn.values()) {
+        if (entry.committed && !entry.finished) {
+          entry.finished = true
+          appendToolResultRecord({ callId: entry.emittedId, output: '(已因插话中断)', isError: false })
+        }
+      }
+      if (live && !live.ended) {
+        if (live.started) live.commitInterrupted(agent.session)
+        else live.abandon()
+      }
+    } else if (live && !live.ended && live.started) {
+      if (live.pendingToolCalls.length > 0) flushToolCallsMessage()
+      else live.commit(agent.session, 'stop')
+    }
+
+    closeStep()
+    currentStep += 1
+    emittedToolResults = false
+    openStep()
+
+    const claimed = agent.inbox.claim('next-step', turn)
+    for (const msg of claimed) {
+      if (isSteerableMessage(msg)) {
+        agent.session.append('user/message', msg, { surfaceOp: 'append' })
+      }
+    }
+    return claimed
+  }
+
+  // Real-time mid-turn steering channel bridging DSH `agent/inbox/inserted`
+  // (`agent.steer()` / live `subagents.sendMessage()`) straight into the running CLI driver.
+  const dispatchedSteerIds = new Set()
+  let steerHandler = null
+  const queuedBeforeSteerReady = []
+  let pendingNativeSteerCommit = false
+
+  const collectNewNextStepMessages = () => {
+    const list = Array.isArray(agent?.inbox?.nextStep) ? agent.inbox.nextStep : []
+    const fresh = []
+    for (const m of list) {
+      if (!isSteerableMessage(m)) continue
+      const id = m?.id ? String(m.id) : null
+      if (id && dispatchedSteerIds.has(id)) continue
+      if (id) dispatchedSteerIds.add(id)
+      fresh.push(m)
+    }
+    if (fresh.length === 0) return null
+    const built = buildPromptFromMessages(fresh)
+    if (!built.prompt.trim() && built.imagePaths.length === 0) return null
+    return { ...built, messages: fresh }
+  }
+
+  const dispatchSteerPayload = (payload) => {
+    if (!payload) return
+    if (!steerHandler) {
+      queuedBeforeSteerReady.push(payload)
+      return
+    }
+    Promise.resolve(steerHandler(payload)).then((mode) => {
+      if (mode === 'native') {
+        if (!hasUnfinishedToolCalls() && (!live || live.ended || live.pendingToolCalls.length === 0)) {
+          admitPendingSteerStep({ interruptActiveTools: false })
+        } else {
+          pendingNativeSteerCommit = true
+        }
+      }
+    }).catch((err) => {
+      ctx.logger?.warn?.(`cli-agents: mid-turn steer dispatch failed: ${String(err)}`)
+    })
+  }
+
+  const steerChannel = {
+    registerHandler(fn) {
+      steerHandler = typeof fn === 'function' ? fn : null
+      if (steerHandler && queuedBeforeSteerReady.length > 0) {
+        const batch = queuedBeforeSteerReady.splice(0)
+        const merged = {
+          prompt: batch.map(p => p.prompt).filter(Boolean).join('\n\n'),
+          imagePaths: batch.flatMap(p => p.imagePaths ?? []),
+          messages: batch.flatMap(p => p.messages ?? []),
+        }
+        dispatchSteerPayload(merged)
+      }
+    },
+    commitRepromptStep() {
+      pendingNativeSteerCommit = false
+      const claimed = admitPendingSteerStep({ interruptActiveTools: true })
+      const steerable = claimed.filter(isSteerableMessage)
+      const built = buildPromptFromMessages(steerable)
+      return { ...built, messages: steerable }
+    },
+  }
+
+  let offInboxInsert = null
+  if (typeof ctx?.on === 'function') {
+    try {
+      offInboxInsert = ctx.on('agent/inbox/inserted', (ev) => {
+        if (ev?.agent !== agent) return
+        const payload = collectNewNextStepMessages()
+        if (payload) dispatchSteerPayload(payload)
+      })
+    } catch { /* mock ctx without event emitter */ }
+  }
+  const initialSteer = collectNewNextStepMessages()
+  if (initialSteer) dispatchSteerPayload(initialSteer)
+
   try {
     const permissionOverride = permissionStore?.getEffective?.(agent.id, runtime) ?? null
     const minimaxAdvisor = runtime === 'minimax'
@@ -905,6 +1044,7 @@ export async function executeCliTurnOnAgent({
       permissionOverride,
       minimaxAdvisor,
       hubMcp: turnHubScope,
+      steerChannel,
       onApprovalRequest,
       onUserQuestion,
       signal,
@@ -1005,6 +1145,10 @@ export async function executeCliTurnOnAgent({
           } else if (entry.committed) {
             appendToolResultRecord({ callId: entry.emittedId, output: ev.output, isError: ev.isError })
           }
+          if (pendingNativeSteerCommit && !hasUnfinishedToolCalls()) {
+            pendingNativeSteerCommit = false
+            admitPendingSteerStep({ interruptActiveTools: false })
+          }
           return
         }
 
@@ -1033,6 +1177,15 @@ export async function executeCliTurnOnAgent({
         entry.finished = true
         appendToolResultRecord({ callId: entry.emittedId, output: '(completed)', isError: false })
       }
+    }
+
+    // Flush any dispatched mid-turn steer whose commit was deferred until tool/turn end
+    if (
+      pendingNativeSteerCommit
+      || (Array.isArray(agent?.inbox?.nextStep) && agent.inbox.nextStep.some(m => dispatchedSteerIds.has(String(m?.id))))
+    ) {
+      pendingNativeSteerCommit = false
+      admitPendingSteerStep({ interruptActiveTools: false })
     }
 
     if (turnErrorMessage && (!live || !live.started)) {
@@ -1124,6 +1277,9 @@ export async function executeCliTurnOnAgent({
       { cause: error },
     )
   } finally {
+    if (offInboxInsert) {
+      try { offInboxInsert() } catch { /* ignore */ }
+    }
     if (turnHubScope) {
       try { turnHubScope.dispose() } catch { /* ignore */ }
     }

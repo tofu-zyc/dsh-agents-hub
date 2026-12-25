@@ -21,6 +21,25 @@
 import { randomUUID } from 'node:crypto'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { DEFAULT_MODEL_ID, RUNTIME_IDS, RUNTIME_META, runCliTurn } from './drivers.js'
+
+let cachedToolsPipelinePromise = null
+let cachedProjectToolSchema = null
+
+function loadToolsPipeline() {
+  if (!cachedToolsPipelinePromise) {
+    cachedToolsPipelinePromise = import('@deepseek-ai/dsh-tools/pipeline')
+      .then(mod => (mod && typeof mod.executeToolBatch === 'function' && typeof mod.ToolExecutionPipeline === 'function' ? mod : null))
+      .catch(() => null)
+  }
+  return cachedToolsPipelinePromise
+}
+
+// Opportunistically warm `projectToolSchema` without breaking older DSH versions
+import('@deepseek-ai/dsh-tools')
+  .then((mod) => {
+    if (typeof mod?.projectToolSchema === 'function') cachedProjectToolSchema = mod.projectToolSchema
+  })
+  .catch(() => {})
 import { collectTurnDeliverables, extractCandidatePathsFromText, extractCandidatePathsFromTool } from './deliverables.js'
 import { estimateUsageUsd, resolveModelPricing } from './usage.js'
 import { createWorkerWorktree, summarizeWorktreeChanges } from './worktree.js'
@@ -94,11 +113,123 @@ function summarizeLabel(agentDisplayName, task) {
 function extractTextFromBlocks(blocks) {
   if (typeof blocks === 'string') return blocks.trim()
   if (!Array.isArray(blocks)) return ''
-  return blocks
-    .filter(b => b && b.type === 'text' && typeof b.text === 'string')
-    .map(b => b.text)
-    .join('\n')
-    .trim()
+  const parts = []
+  for (const b of blocks) {
+    if (!b || typeof b !== 'object') continue
+    if (b.type === 'text' && typeof b.text === 'string') {
+      if (b.text.trim()) parts.push(b.text)
+    } else if (b.type === 'image') {
+      const ref = b.attachment?.path || b.attachment?.attachmentId || b.path || ''
+      parts.push(ref ? `[image attachment: ${ref}]` : '[image attachment]')
+    } else if (b.type === 'file') {
+      const ref = b.attachment?.path || b.attachment?.name || b.path || ''
+      parts.push(ref ? `[file attachment: ${ref}]` : '[file attachment]')
+    }
+  }
+  return parts.join('\n').trim()
+}
+
+function safeProjectParameters(def) {
+  if (def && def.output && typeof cachedProjectToolSchema === 'function') {
+    try {
+      const projected = cachedProjectToolSchema(def, false)
+      if (projected?.parameters && typeof projected.parameters === 'object') {
+        const p = projected.parameters
+        if (p.type === 'object' && p.properties && typeof p.properties === 'object') {
+          return p
+        }
+      }
+    } catch { /* fall back to manual conversion */ }
+  }
+  const raw = def?.parameters
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { type: 'object', properties: {} }
+  }
+  if (raw.type === 'object' && raw.properties && typeof raw.properties === 'object') {
+    return raw
+  }
+  const properties = {}
+  const required = []
+  for (const [key, spec] of Object.entries(raw)) {
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) continue
+    const { required: isReq, ...rest } = spec
+    properties[key] = rest
+    if (isReq === true) required.push(key)
+  }
+  return {
+    type: 'object',
+    properties,
+    ...(required.length > 0 ? { required } : {}),
+  }
+}
+
+function resolveRegisteredTool(toolsSvc, name, scope) {
+  if (!toolsSvc || !name) return undefined
+  try {
+    if (typeof toolsSvc.getRegistration === 'function') {
+      const found = toolsSvc.getRegistration(name, scope)
+      if (found) return found
+    }
+  } catch { /* ignore */ }
+  try {
+    if (typeof toolsSvc.registrations?.get === 'function') {
+      const found = toolsSvc.registrations.get(name, scope)
+      if (found) return found
+    }
+  } catch { /* ignore */ }
+  try {
+    if (typeof toolsSvc.get === 'function') {
+      const found = toolsSvc.get(name, scope)
+      if (found) return found
+    }
+  } catch { /* ignore */ }
+  if (scope !== undefined) {
+    try {
+      if (typeof toolsSvc.getRegistration === 'function') {
+        const found = toolsSvc.getRegistration(name)
+        if (found) return found
+      }
+    } catch { /* ignore */ }
+    try {
+      if (typeof toolsSvc.registrations?.get === 'function') {
+        const found = toolsSvc.registrations.get(name)
+        if (found) return found
+      }
+    } catch { /* ignore */ }
+  }
+  return undefined
+}
+
+function formatBatchOutcome(cleanName, first) {
+  const res = first?.result ?? first?.message ?? null
+  const isError = Boolean(res?.isError || first?.error)
+  const contentBlocks = res?.content ?? first?.message?.content
+  let text = extractTextFromBlocks(contentBlocks)
+  if (!text && res && !isError && res.value !== undefined) {
+    try {
+      text = typeof res.value === 'string' ? res.value : JSON.stringify(res.value)
+    } catch {
+      text = String(res.value)
+    }
+  }
+  if (Array.isArray(res?.additionalContexts) && res.additionalContexts.length > 0) {
+    const ctxText = res.additionalContexts
+      .map(c => extractTextFromBlocks(c?.content))
+      .filter(Boolean)
+      .join('\n')
+    if (ctxText) text = text ? `${text}\n\n${ctxText}` : ctxText
+  }
+  if (isError) {
+    const errText = res?.error?.message
+      || res?.error?.reason
+      || first?.error?.reason
+      || first?.error?.message
+      || first?.error?.code
+      || text
+      || 'Tool execution failed'
+    return { tool: cleanName, isError: true, output: String(errText) }
+  }
+  return { tool: cleanName, isError: false, output: text || '(completed)' }
 }
 
 function readChildSessionArtifacts(ctx, childSessionId, fallbackText = '') {
@@ -265,6 +396,7 @@ export function createHubOrchestrator({
   getCustomPricing,
   isDshToolBridgeEnabled = () => true,
   readDshSessionPermissions,
+  getToolsCtx,
 }) {
 
   /** Pick a unique readable child name (e.g. `kimi-1`, `codex-ui`) among existing sibling names. */
@@ -844,7 +976,7 @@ export function createHubOrchestrator({
     return { completed, stillRunning, timedOut }
   }
 
-  /** Send follow-up / steer input to, or interrupt, an existing delegated worker (`hub_message`). */
+  /** Send follow-up / live mid-turn steer input to, or interrupt, an existing delegated worker (`hub_message`). */
   const messageWorker = async ({ workerId, message, wait = true, interrupt = false, agentCtx = {} }) => {
     if (!workerId) throw new Error('hub_message requires workerId.')
     const parentAgent = agentCtx.agent
@@ -874,6 +1006,51 @@ export function createHubOrchestrator({
 
     if (typeof message !== 'string' || !message.trim()) {
       throw new Error('hub_message requires a non-empty message when interrupt is false.')
+    }
+
+    // Real-time mid-turn steering when target agent is actively running!
+    // DSH's `subagents.sendMessage` calls `target.steer(...)` directly on a running
+    // target, waking either a CLI agent's `steerChannel` or native ReactLoopAgent's next step.
+    const liveTargetAgent = childId ? ctx.agents?.get?.(childId) : null
+    const targetRunning = liveTargetAgent?.status === 'running'
+    if (targetRunning && subagents && parentAgent && childId) {
+      await subagents.sendMessage(
+        parentAgent,
+        childId,
+        [{ type: 'text', text: message }],
+        { signal: agentCtx.signal ?? new AbortController().signal },
+      )
+      if (!wait) {
+        return {
+          workerId: worker?.workerId ?? String(workerId),
+          childSessionId: childId,
+          name: worker?.name ?? String(workerId),
+          agent: worker?.runtime ?? 'dsh',
+          status: 'steered',
+          steeredWhileRunning: true,
+        }
+      }
+      // Keep any existing `worker.pendingPromise` intact so `hub_wait` still collects it.
+      if (worker?.pendingPromise) {
+        const res = await worker.pendingPromise
+        return { ...res, steeredWhileRunning: true }
+      }
+      const turnRes = await waitForChildTurnEnd(ctx, childId, {
+        signal: agentCtx.signal,
+        timeoutMs: 300_000,
+      })
+      const artifacts = readChildSessionArtifacts(ctx, childId)
+      return {
+        workerId: worker?.workerId ?? String(workerId),
+        childSessionId: childId,
+        name: worker?.name ?? String(workerId),
+        agent: worker?.runtime ?? 'dsh',
+        status: turnRes.timedOut ? 'timeout' : turnRes.stopReason,
+        output: artifacts.output,
+        deliverables: artifacts.deliverables,
+        steeredWhileRunning: true,
+        ...(artifacts.usage ? { usage: artifacts.usage } : {}),
+      }
     }
 
     if (worker) {
@@ -917,14 +1094,20 @@ export function createHubOrchestrator({
   }
 
   /**
-   * Discover MCP Manager servers and DSH tools bridged into `dsh-hub` (`dsh_list_tools`).
+   * Discover DSH built-in & third-party plugin tools PLUS MCP Manager servers
+   * bridged into `dsh-hub` (`dsh_list_tools` and direct `dsh__*` exposure).
+   *
+   * Important: under DSH's default `standard` preset (PTC root), `toolsSvc.getAll(agent)`
+   * returns ONLY `[run_code]`. All plugin & MCP tools live on `toolsSvc.registrations`.
    */
   const listDshTools = async ({ query = '', includeBuiltin = false, agentCtx = {} } = {}) => {
     const mcpServers = []
+    const mcpServerPrefixes = new Set()
     try {
       const mcpMgr = ctx.get('mcpManager')
       if (mcpMgr && typeof mcpMgr.list === 'function') {
         for (const item of mcpMgr.list()) {
+          if (item?.name) mcpServerPrefixes.add(String(item.name).toLowerCase())
           mcpServers.push({
             name: item.name,
             configured: Boolean(item.configured),
@@ -935,57 +1118,120 @@ export function createHubOrchestrator({
       }
     } catch { /* ignore */ }
 
-    const tools = []
+    const probeAgent = agentCtx.agent
+      ?? (typeof ctx.agents?.list === 'function' ? ctx.agents.list()[0] : undefined)
+      ?? (typeof ctx.agents?.values === 'function' ? [...ctx.agents.values()][0] : undefined)
+
+    const defsByName = new Map()
+    const addDefs = (list) => {
+      if (!Array.isArray(list)) return
+      for (const def of list) {
+        if (!def?.name || defsByName.has(def.name)) continue
+        defsByName.set(def.name, def)
+      }
+    }
+
     try {
       const toolsSvc = ctx.get('tools')
-      if (toolsSvc && typeof toolsSvc.getAll === 'function') {
-        const probeAgent = agentCtx.agent
-          ?? (typeof ctx.agents?.list === 'function' ? ctx.agents.list()[0] : undefined)
-          ?? (typeof ctx.agents?.values === 'function' ? [...ctx.agents.values()][0] : undefined)
-        let defs = []
-        try {
-          defs = toolsSvc.getAll(probeAgent)
-        } catch {
+      if (toolsSvc) {
+        // 1. Scoped registrations (includes ALL plugin + MCP + built-in tools even under PTC root!)
+        if (typeof toolsSvc.registrations?.getAll === 'function') {
           try {
-            defs = toolsSvc.getAll()
-          } catch {
-            // When no agent is active yet in web-app (per-preset root), read global registrations cleanly
-            defs = typeof toolsSvc.registrations?.getAll === 'function'
-              ? toolsSvc.registrations.getAll()
-              : []
+            addDefs(toolsSvc.registrations.getAll(probeAgent))
+          } catch { /* try unscoped */ }
+          if (defsByName.size === 0 || probeAgent !== undefined) {
+            try {
+              addDefs(toolsSvc.registrations.getAll())
+            } catch { /* ignore */ }
+          }
+          // Cold-boot fallback: when 0 sessions exist yet, inspect the default preset's scope
+          // so Settings -> Agent 管理 displays all bridged DSH plugin tools immediately.
+          if (probeAgent === undefined && defsByName.size === 0) {
+            try {
+              const presets = ctx.get('agentPresets')
+              if (presets?.generations instanceof Map && presets.generations.size > 0) {
+                let targetScopeKey
+                for (const [scopeKey, gen] of presets.generations.entries()) {
+                  if (targetScopeKey === undefined) targetScopeKey = scopeKey
+                  if (presets.defaultId && gen?.mount?.presetId === presets.defaultId) {
+                    targetScopeKey = scopeKey
+                    break
+                  }
+                }
+                if (targetScopeKey !== undefined) {
+                  addDefs(toolsSvc.registrations.getAll(targetScopeKey))
+                }
+              }
+            } catch { /* ignore */ }
           }
         }
-        const q = String(query || '').trim().toLowerCase()
-        for (const def of defs) {
-          if (!def?.name) continue
-          if (RECURSIVE_HUB_TOOLS.has(def.name)) continue
-          if (!includeBuiltin && BUILTIN_LOCAL_CODING_TOOLS.has(def.name)) continue
-          const desc = typeof def.description === 'string' ? def.description : ''
-          if (q && !def.name.toLowerCase().includes(q) && !desc.toLowerCase().includes(q)) continue
-          tools.push({
-            name: def.name,
-            description: desc.slice(0, 320),
-            parameters: def.parameters ?? {},
-          })
+        // 2. Merge any extra root-included standalone entries (e.g. `cua_run_code`)
+        if (typeof toolsSvc.getAll === 'function') {
+          try {
+            addDefs(toolsSvc.getAll(probeAgent))
+          } catch {
+            try { addDefs(toolsSvc.getAll()) } catch { /* ignore */ }
+          }
         }
       }
     } catch { /* ignore */ }
 
+    const classifySource = (name) => {
+      const lower = String(name).toLowerCase()
+      if (/^mcp[_:./-]/i.test(name)) return 'mcp'
+      for (const prefix of mcpServerPrefixes) {
+        if (lower.startsWith(`${prefix}__`) || lower.startsWith(`${prefix}:`) || lower.startsWith(`${prefix}/`)) {
+          return 'mcp'
+        }
+      }
+      if (BUILTIN_LOCAL_CODING_TOOLS.has(name)) return 'builtin'
+      return 'plugin'
+    }
+
+    const q = String(query || '').trim().toLowerCase()
+    const allTools = []
+    let pluginToolCount = 0
+    let mcpToolCount = 0
+
+    for (const def of defsByName.values()) {
+      if (RECURSIVE_HUB_TOOLS.has(def.name)) continue
+      const source = classifySource(def.name)
+      if (source === 'plugin') pluginToolCount += 1
+      else if (source === 'mcp') mcpToolCount += 1
+      if (!includeBuiltin && source === 'builtin') continue
+      const desc = typeof def.description === 'string' ? def.description : ''
+      if (q && !def.name.toLowerCase().includes(q) && !desc.toLowerCase().includes(q) && !source.includes(q)) {
+        continue
+      }
+      allTools.push({
+        name: def.name,
+        source,
+        description: desc.slice(0, 320),
+        parameters: safeProjectParameters(def),
+      })
+    }
+
+    const sourceOrder = { plugin: 0, mcp: 1, builtin: 2 }
+    allTools.sort((a, b) => (sourceOrder[a.source] ?? 9) - (sourceOrder[b.source] ?? 9) || a.name.localeCompare(b.name))
+
     return {
       bridgeEnabled: isDshToolBridgeEnabled(),
       mcpServers,
-      tools: tools.slice(0, 80),
-      totalTools: tools.length,
+      pluginToolCount,
+      mcpToolCount,
+      tools: allTools.slice(0, 150),
+      totalTools: allTools.length,
     }
   }
 
   /**
-   * Invoke a DSH MCP Manager or plugin tool (`dsh_call_tool`) through DSH's own
-   * `ctx.tools` pipeline so DSH guards, approvals, and MCP reconnection apply.
+   * Invoke ANY DSH built-in, plugin, or MCP Manager tool (`dsh_call_tool` / `dsh__*`).
+   * Runs through DSH's `ToolExecutionPipeline` directly so it works identically under
+   * BOTH Native root and PTC root (`standard` preset), preserving guards & approvals.
    */
   const callDshTool = async ({ name: toolName, arguments: toolArgs = {}, agentCtx = {} }) => {
     if (!isDshToolBridgeEnabled()) {
-      throw new Error('DSH tool bridge is disabled in dsh-plugin-cli-agents config.')
+      throw new Error('DSH tool bridge is disabled in dsh-agents-hub config.')
     }
     if (typeof toolName !== 'string' || !toolName.trim()) {
       throw new Error('dsh_call_tool requires a non-empty tool name.')
@@ -1001,46 +1247,77 @@ export function createHubOrchestrator({
     }
 
     const callId = brandString(`hub-dsh-tool:${randomUUID().slice(0, 8)}`)
-    const argsJson = JSON.stringify(toolArgs && typeof toolArgs === 'object' ? toolArgs : {})
+    const safeArgs = toolArgs && typeof toolArgs === 'object' ? toolArgs : {}
+    const argsJson = JSON.stringify(safeArgs)
+    const signal = agentCtx.signal ?? new AbortController().signal
+    const def = resolveRegisteredTool(toolsSvc, cleanName, agentCtx.agent)
 
-    // Prefer DSH's full pipeline (`ctx.tools.execute` without session log mutation)
+    // Primary path: real DSH runtime pipeline (works under BOTH PTC root and Native root!)
+    // Use the `tools`-injected Cordis context so `ToolExecutionPipeline` can read `ctx.tools` cleanly.
+    const pipelineCtx = (typeof getToolsCtx === 'function' ? getToolsCtx() : null) ?? toolsSvc?.ctx ?? ctx
+    if (pipelineCtx?.events && typeof pipelineCtx.events.dispatch === 'function' && def) {
+      const pipelineMod = await loadToolsPipeline()
+      if (pipelineMod) {
+        const pipeline = new pipelineMod.ToolExecutionPipeline(pipelineCtx, {
+          get: (n, scope) => resolveRegisteredTool(toolsSvc, n, scope),
+        })
+        const batch = await pipelineMod.executeToolBatch({
+          calls: [{ id: callId, name: cleanName, arguments: argsJson }],
+          agent: agentCtx.agent,
+          signal,
+        }, pipeline)
+        return formatBatchOutcome(cleanName, batch?.results?.[0])
+      }
+    }
+
+    // Secondary path: mock/headless `toolsSvc.execute` (when not rejected as UNKNOWN_TOOL under PTC root)
     if (typeof toolsSvc.execute === 'function') {
       try {
         const batch = await toolsSvc.execute({
           calls: [{ id: callId, name: cleanName, arguments: argsJson }],
           agent: agentCtx.agent,
-          signal: agentCtx.signal ?? new AbortController().signal,
+          signal,
         })
         const first = batch?.results?.[0]
-        if (first) {
-          const msg = first.message
-          const text = extractTextFromBlocks(msg?.content)
-          return {
-            tool: cleanName,
-            isError: Boolean(msg?.isError || first.error),
-            output: text || (first.error ? String(first.error.reason || first.error.message || first.error.code) : '(completed)'),
-          }
+        const errCode = first?.result?.error?.info?.code ?? first?.error?.code
+        if (first && errCode !== 'UNKNOWN_TOOL') {
+          return formatBatchOutcome(cleanName, first)
         }
       } catch (err) {
-        // Fall through to direct registration execution only if root doesn't expose it directly (e.g. PTC root)
-        const def = typeof toolsSvc.getRegistration === 'function'
-          ? toolsSvc.getRegistration(cleanName, agentCtx.agent)
-          : null
         if (!def || typeof def.execute !== 'function') throw err
-        const raw = await def.execute(toolArgs ?? {}, {
-          agent: agentCtx.agent,
-          callId,
-          signal: agentCtx.signal ?? new AbortController().signal,
-        })
-        return {
-          tool: cleanName,
-          isError: false,
-          output: typeof raw === 'string' ? raw : JSON.stringify(raw),
-        }
       }
     }
 
-    throw new Error(`Tool "${cleanName}" could not be executed in DSH.`)
+    // Tertiary path: direct registered definition execute (e.g. standalone unit tests or PTC-only entries)
+    if (def && typeof def.execute === 'function') {
+      const raw = await def.execute(safeArgs, {
+        agent: agentCtx.agent,
+        callId,
+        signal,
+        deferContext() {},
+        concludeTurn() {},
+      })
+      let output = ''
+      if (typeof def.output?.render === 'function') {
+        try {
+          output = extractTextFromBlocks(def.output.render(safeArgs, raw))
+        } catch { /* fall back to JSON */ }
+      }
+      if (!output) {
+        try {
+          output = typeof raw === 'string' ? raw : JSON.stringify(raw)
+        } catch {
+          output = String(raw)
+        }
+      }
+      return {
+        tool: cleanName,
+        isError: false,
+        output: output || '(completed)',
+      }
+    }
+
+    throw new Error(`Tool "${cleanName}" is not registered in DSH (call dsh_list_tools to see available DSH plugin & MCP tools).`)
   }
 
   /**

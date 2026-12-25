@@ -14,7 +14,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **Codex** | `codex` | `codex app-server` | 实时 RPC + 本地缓存 | 订阅档次 + 5h / 7d 进度条 |
 | **Kimi CLI** | `kimi` | `kimi acp` | `provider list` + `config.toml` 自定义模型 | 订阅额度窗口 |
-| **Pi** | `pi` | `pi --mode json` | `pi --list-models` | 多供应商 BYOK |
+| **Pi** | `pi` | `pi --mode rpc` | `pi --list-models` | 多供应商 BYOK |
 | **Antigravity** | `agy` | `agy acp` | `agy models` | 5h / 7d 订阅额度窗口 |
 | **WorkBuddy / CodeBuddy** | `codebuddy` | `codebuddy --acp` | ACP 实时模型 + 思考深度 | 积分倍率 + 实时实扣积分 |
 | **MiniMax Code** | `mcode` | `mcode acp` | ACP 实时模型 + 顾问模型（Advisor） | 套餐档次 + 实时剩余积分 + 5h / 7d |
@@ -30,8 +30,10 @@
 - **按需接入与自定义路径（设置 → Agent 管理）**：默认仅自动接入本机已检测到的 CLI，不强迫安装全套工具；可在设置页随时热开关任意 Agent（免重启），或为未在 `PATH` 中的 CLI 填写可执行文件路径。
 - **Agent-First 统一交互**：顶部一键切换 Agent（配官方品牌图标），底部模型选择器自动聚焦当前 Agent 的实时模型与思考深度（支持 MiniMax 顾问模型切换）。
 - **原生权限策略**：输入框左下角权限菜单按当前 Agent 动态切换原生模式（Codex 沙箱×审批矩阵、ACP modes、CLI `--permission-mode` 等），支持单会话覆盖与全局默认。
+- **实时「插话」（Mid-Turn Steering）**：支持在 Agent 执行途中直接发送消息插话（以及通过 `hub_message` 向运行中的子智能体实时插话）；Codex 与 Pi 走原生热插话通道（`turn/steer` / `pi --mode rpc`），ACP / ZCode / Claude / Qoder 走同会话热中断续发。
 - **DSH 原生活动子代理编排**：内置 `dsh-hub` 本地 HTTP MCP 服务，提供 `hub_list_agents`、`hub_delegate`（同步 / 异步并行 / Git Worktree 隔离）、`hub_wait`、`hub_message`、`hub_team_tasks`，委派出的子任务直接以 DSH 活动子会话展示。
-- **MCP 与 DSH 插件工具双向共享**：所有接入的外部 CLI Agent 均可通过 `dsh_list_tools` / `dsh_call_tool` 调用 DSH MCP Manager 及其他已安装 DSH 插件的工具。
+- **DSH 插件工具与 MCP 双向共享**：所有接入的外部 CLI Agent 可直接调用 DSH 内置/第三方插件工具与 MCP Manager 工具（直接暴露为 `dsh__*` 并支持 `dsh_list_tools` / `dsh_call_tool`，经 DSH `ToolExecutionPipeline` 执行）。
+- **移动端与窄屏适配**：窄屏（`<= 640px`）下 Agent/模型/权限/额度/计费弹层自动切换为底部抽屉，输入栏按容器宽度自动收起文字并优化触控热区。
 - **实时额度、实扣积分与 API 等效费用**：会话底栏展示当前会话 Token、缓存命中率、API 等效美元与实扣积分；设置页汇总今日与累计明细。
 - **多轮持久续聊与交付产物**：跨轮次绑定外部会话 ID，跨 Agent 切换自动注入上下文交接，完成文件产出后自动呈递 DSH 交付产物卡片。
 

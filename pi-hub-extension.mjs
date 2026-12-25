@@ -19,9 +19,9 @@ const LABELS = {
   hub_list_agents: '查看可用 Agent',
   hub_delegate: '委派子智能体',
   hub_wait: '等待子智能体',
-  hub_message: '联系子智能体',
-  dsh_list_tools: '查看 DSH MCP 工具',
-  dsh_call_tool: '调用 DSH 工具',
+  hub_message: '实时插话 / 联系子智能体',
+  dsh_list_tools: '发现 DSH 插件与 MCP 工具',
+  dsh_call_tool: '调用 DSH 插件/MCP 工具',
   hub_team_tasks: '共享任务板',
 }
 
@@ -30,9 +30,9 @@ const SNIPPETS = {
   hub_list_agents: 'List locally available agents (codex, kimi, pi, agy, dsh), models, quotas, and active subagent workers.',
   hub_delegate: 'Delegate a task to another agent as a live visible DSH subagent session (supports async parallel fan-out, worker resume, and Git worktree isolation).',
   hub_wait: 'Wait for one or more async delegated subagent workers to complete.',
-  hub_message: 'Send a follow-up / steer message to (or interrupt) a delegated subagent worker.',
-  dsh_list_tools: 'Discover external MCP servers and tools registered in DeepSeek Harness\'s MCP Manager and plugins.',
-  dsh_call_tool: 'Invoke a DSH MCP Manager or plugin tool discovered via dsh_list_tools.',
+  hub_message: 'Send a real-time mid-turn steer message to a running worker, "lead", or sibling (wait: false for non-blocking steer), or interrupt it.',
+  dsh_list_tools: 'Discover DSH built-in & third-party plugin tools plus MCP Manager servers registered in DeepSeek Harness.',
+  dsh_call_tool: 'Invoke any DSH built-in plugin tool, third-party plugin tool, or MCP Manager tool discovered via dsh_list_tools.',
   hub_team_tasks: 'List, create, claim, reassign, or complete tasks on DSH\'s shared Agent Teams task board.',
 }
 
@@ -40,6 +40,23 @@ export default function dshHubExtension(pi) {
   const rpcUrl = process.env.DSH_HUB_RPC_URL
   const token = process.env.DSH_HUB_TOKEN
   if (!rpcUrl || !token || typeof pi?.registerTool !== 'function') return
+
+  const callHubRpc = async (tool, args, signal) => {
+    const resp = await fetch(rpcUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ tool, arguments: args ?? {} }),
+      signal,
+    })
+    const data = await resp.json()
+    if (!resp.ok || data?.ok !== true) {
+      throw new Error(data?.error || `dsh-hub RPC failed (${resp.status})`)
+    }
+    return data.value
+  }
 
   for (const def of HUB_TOOL_DEFINITIONS) {
     pi.registerTool({
@@ -49,24 +66,47 @@ export default function dshHubExtension(pi) {
       promptSnippet: SNIPPETS[def.name] || def.description,
       parameters: def.inputSchema,
       async execute(_toolCallId, params, signal) {
-        const resp = await fetch(rpcUrl, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ tool: def.name, arguments: params ?? {} }),
-          signal,
-        })
-        const data = await resp.json()
-        if (!resp.ok || data?.ok !== true) {
-          throw new Error(data?.error || `dsh-hub RPC failed (${resp.status})`)
-        }
+        const value = await callHubRpc(def.name, params, signal)
         return {
-          content: [{ type: 'text', text: JSON.stringify(data.value) }],
-          details: data.value,
+          content: [{ type: 'text', text: JSON.stringify(value) }],
+          details: value,
         }
       },
     })
+  }
+
+  // Register bridged DSH plugin & MCP tools directly so Pi can call `dsh__*` without indirection
+  const rawPluginTools = process.env.DSH_HUB_PLUGIN_TOOLS
+  if (rawPluginTools) {
+    try {
+      const list = JSON.parse(rawPluginTools)
+      if (Array.isArray(list)) {
+        for (const entry of list) {
+          if (!entry?.name || !entry?.origName) continue
+          const desc = String(entry.description || entry.origName)
+          pi.registerTool({
+            name: entry.name,
+            label: `DSH: ${entry.origName}`,
+            description: desc,
+            promptSnippet: desc.slice(0, 180),
+            parameters: entry.inputSchema || { type: 'object', properties: {} },
+            async execute(_toolCallId, params, signal) {
+              const value = await callHubRpc('dsh_call_tool', {
+                name: entry.origName,
+                arguments: params ?? {},
+              }, signal)
+              const text = typeof value?.output === 'string' ? value.output : JSON.stringify(value)
+              if (value?.isError) {
+                throw new Error(text || `${entry.origName} failed`)
+              }
+              return {
+                content: [{ type: 'text', text }],
+                details: value,
+              }
+            },
+          })
+        }
+      }
+    } catch { /* ignore malformed env */ }
   }
 }

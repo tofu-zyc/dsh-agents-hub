@@ -27,6 +27,56 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 
+export const DIRECT_DSH_TOOL_PREFIX = 'dsh__'
+export const MAX_DIRECT_DSH_TOOLS = 32
+
+export function sanitizeMcpInputSchema(raw) {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    if (raw.type === 'object' && raw.properties && typeof raw.properties === 'object') {
+      return raw
+    }
+    const properties = {}
+    const required = []
+    for (const [k, spec] of Object.entries(raw)) {
+      if (k === 'type' || k === 'additionalProperties' || k === 'required') continue
+      if (!spec || typeof spec !== 'object' || Array.isArray(spec)) continue
+      const { required: isReq, ...rest } = spec
+      properties[k] = rest
+      if (isReq === true) required.push(k)
+    }
+    if (Object.keys(properties).length > 0) {
+      return {
+        type: 'object',
+        properties,
+        ...(required.length > 0 ? { required } : {}),
+      }
+    }
+  }
+  return { type: 'object', properties: {} }
+}
+
+export function buildDirectDshToolName(origName, usedSet = new Set()) {
+  const safe = String(origName || 'tool')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '') || 'tool'
+  const base = `${DIRECT_DSH_TOOL_PREFIX}${safe}`.slice(0, 64)
+  if (!usedSet.has(base)) {
+    usedSet.add(base)
+    return base
+  }
+  for (let i = 2; i < 100; i += 1) {
+    const suffix = `_${i}`
+    const candidate = `${base.slice(0, 64 - suffix.length)}${suffix}`
+    if (!usedSet.has(candidate)) {
+      usedSet.add(candidate)
+      return candidate
+    }
+  }
+  usedSet.add(base)
+  return base
+}
+
 export const HUB_TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'ask_user_question',
@@ -155,21 +205,23 @@ export const HUB_TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'hub_message',
     description:
-      'Send a follow-up / steer message to an existing live or completed delegated subagent worker, or interrupt a running worker.',
+      'Send a real-time mid-turn steer message to a running delegated subagent worker, "lead", or sibling agent, '
+      + 'follow up on a completed worker, or interrupt a running worker with interrupt: true. '
+      + 'Use wait: false for non-blocking live mid-turn steering.',
     inputSchema: {
       type: 'object',
       properties: {
         workerId: {
           type: 'string',
-          description: 'Target workerId, childSessionId, or subagent name returned by hub_delegate.',
+          description: 'Target workerId, childSessionId, "lead", or subagent name returned by hub_delegate.',
         },
         message: {
           type: 'string',
-          description: 'Follow-up instruction or steer message to send to the worker (omit when interrupt: true).',
+          description: 'Follow-up instruction or real-time mid-turn steer message to send to the agent (omit when interrupt: true).',
         },
         wait: {
           type: 'boolean',
-          description: 'When true (default), wait for the worker\'s next turn to finish and return its reply.',
+          description: 'When true (default), wait for the target turn to finish and return its reply. Set false to steer live without blocking.',
         },
         interrupt: {
           type: 'boolean',
@@ -182,18 +234,19 @@ export const HUB_TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'dsh_list_tools',
     description:
-      'Discover external MCP servers and tools configured in DeepSeek Harness\'s MCP Manager (`ctx.mcpManager`) and installed DSH plugins. '
-      + 'Call this to find shared tools (e.g. GitHub, Notion, Linear, custom MCP servers, DSH plugins) and invoke them with dsh_call_tool.',
+      'Discover DeepSeek Harness built-in & third-party plugin tools (e.g. web_search, web_fetch, computer_*, schedule_*, office_*, custom dsh-plugin-*) '
+      + 'AND external MCP servers configured in DSH\'s MCP Manager (`ctx.mcpManager`). '
+      + 'Many plugin tools are also exposed directly as `dsh__<toolName>`; use dsh_call_tool to invoke any discovered tool (including built-ins with includeBuiltin: true).',
     inputSchema: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
-          description: 'Optional keyword filter matching tool name or description.',
+          description: 'Optional keyword filter matching tool name, source ("plugin"|"mcp"|"builtin"), or description.',
         },
         includeBuiltin: {
           type: 'boolean',
-          description: 'Include DSH built-in local tools (default false — focuses on MCP Manager and plugin tools).',
+          description: 'Include DSH built-in local coding tools as well (default false — returns plugin and MCP tools).',
         },
       },
     },
@@ -201,13 +254,13 @@ export const HUB_TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'dsh_call_tool',
     description:
-      'Invoke a tool registered in DeepSeek Harness (discovered via dsh_list_tools, including MCP Manager servers and DSH plugins).',
+      'Invoke ANY tool registered in DeepSeek Harness (discovered via dsh_list_tools: DSH built-in plugin tools, third-party plugin tools, and MCP Manager tools).',
     inputSchema: {
       type: 'object',
       properties: {
         name: {
           type: 'string',
-          description: 'Exact tool name from dsh_list_tools.',
+          description: 'Exact original tool name from dsh_list_tools.',
         },
         arguments: {
           type: 'object',
@@ -282,7 +335,10 @@ export function normalizeHubToolName(rawName) {
   if (typeof rawName !== 'string' || !rawName) return rawName
   if (HUB_TOOL_NAMES.has(rawName)) return rawName
   const match = rawName.match(/(?:^|__|\/|:|\.)((?:ask_user_question|hub_list_agents|hub_delegate|hub_wait|hub_message|dsh_list_tools|dsh_call_tool|hub_team_tasks))$/)
-  return match ? match[1] : rawName
+  if (match) return match[1]
+  const directMatch = rawName.match(/(?:^|__|\/|:|\.)(dsh__[a-zA-Z0-9_-]+)$/)
+  if (directMatch) return directMatch[1]
+  return rawName
 }
 
 function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
@@ -387,7 +443,7 @@ export class HubMcpServer {
   }
 
   /**
-   * Register a scoped per-turn token and return `{ token, mcpUrl, rpcUrl, dispose }`.
+   * Register a scoped per-turn token and return `{ token, mcpUrl, rpcUrl, getDirectPluginTools, dispose }`.
    * @param {object} scope
    */
   async openTurnScope(scope) {
@@ -401,7 +457,45 @@ export class HubMcpServer {
       token,
       mcpUrl: this.mcpUrl,
       rpcUrl: this.rpcUrl,
+      getDirectPluginTools: () => this.getDirectPluginToolsForScope(token),
       dispose,
+    }
+  }
+
+  async _buildDirectTools(scope) {
+    if (scope.bridgeDshTools === false || typeof scope.listDshTools !== 'function') {
+      scope._directToolMap = new Map()
+      return []
+    }
+    const listed = await scope.listDshTools({ includeBuiltin: false })
+    const rawTools = Array.isArray(listed?.tools) ? listed.tools.slice(0, MAX_DIRECT_DSH_TOOLS) : []
+    const usedNames = new Set(HUB_TOOL_NAMES)
+    const map = new Map()
+    const defs = []
+    for (const t of rawTools) {
+      if (!t?.name) continue
+      const mcpName = buildDirectDshToolName(t.name, usedNames)
+      map.set(mcpName, t.name)
+      const badge = t.source === 'mcp' ? 'DSH MCP' : 'DSH 插件工具'
+      defs.push({
+        name: mcpName,
+        origName: t.name,
+        source: t.source || 'plugin',
+        description: `[${badge}] ${t.description || t.name}`,
+        inputSchema: sanitizeMcpInputSchema(t.parameters),
+      })
+    }
+    scope._directToolMap = map
+    return defs
+  }
+
+  async getDirectPluginToolsForScope(token) {
+    const scope = token ? this.scopes.get(token) : undefined
+    if (!scope) return []
+    try {
+      return await this._buildDirectTools(scope)
+    } catch {
+      return []
     }
   }
 
@@ -533,6 +627,23 @@ export class HubMcpServer {
       })
     }
 
+    if (typeof toolName === 'string' && toolName.startsWith(DIRECT_DSH_TOOL_PREFIX)) {
+      if (typeof scope.callDshTool !== 'function') {
+        throw new Error('DSH tool bridge is unavailable in this context')
+      }
+      if (!scope._directToolMap || !scope._directToolMap.has(toolName)) {
+        try { await this._buildDirectTools(scope) } catch { /* ignore */ }
+      }
+      const origName = scope._directToolMap?.get(toolName)
+      if (!origName) {
+        throw new Error(`Unknown direct DSH tool: ${toolName}`)
+      }
+      return await scope.callDshTool({
+        name: origName,
+        arguments: args,
+      })
+    }
+
     if (toolName === 'hub_team_tasks') {
       if (typeof scope.teamTasks !== 'function') {
         throw new Error('DSH Agent Teams task board is unavailable in this context')
@@ -613,8 +724,8 @@ export class HubMcpServer {
               instructions:
                 'dsh-hub connects you to DeepSeek Harness host capabilities: '
                 + 'use ask_user_question for interactive UI questions; '
-                + 'use hub_list_agents, hub_delegate (sync/async/worktree live DSH subagents), hub_wait, and hub_message to orchestrate other agents (codex, kimi, pi, agy, dsh); '
-                + 'use dsh_list_tools and dsh_call_tool to access MCP servers configured in DeepSeek Harness\'s MCP Manager; '
+                + 'use hub_list_agents, hub_delegate (sync/async/worktree live DSH subagents), hub_wait, and hub_message (real-time mid-turn steering of running workers, "lead", or siblings; wait: false for non-blocking steer) to orchestrate other agents; '
+                + 'DSH built-in & third-party plugin tools plus MCP Manager tools are exposed directly as `dsh__*` and via dsh_list_tools / dsh_call_tool; '
                 + 'use hub_team_tasks to coordinate on DSH\'s shared Agent Teams task board.',
             },
           }, { 'mcp-session-id': String(sessionHeader) })
@@ -633,10 +744,18 @@ export class HubMcpServer {
             if (scope.bridgeDshTools === false && (t.name === 'dsh_list_tools' || t.name === 'dsh_call_tool')) return false
             return true
           })
+          let directTools = []
+          try {
+            directTools = (await this._buildDirectTools(scope)).map(({ name, description, inputSchema }) => ({
+              name,
+              description,
+              inputSchema,
+            }))
+          } catch { /* non-fatal */ }
           sendJson(res, 200, {
             jsonrpc: '2.0',
             id: rpcId,
-            result: { tools },
+            result: { tools: [...tools, ...directTools] },
           })
           return
         }
@@ -645,12 +764,13 @@ export class HubMcpServer {
           const toolName = String(params.name || '')
           try {
             const value = await this.executeTool(scope, toolName, params.arguments)
+            const isErr = Boolean(value && typeof value === 'object' && value.isError === true)
             sendJson(res, 200, {
               jsonrpc: '2.0',
               id: rpcId,
               result: {
                 content: [{ type: 'text', text: JSON.stringify(value) }],
-                isError: false,
+                isError: isErr,
               },
             })
           } catch (err) {

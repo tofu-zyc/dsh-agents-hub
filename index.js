@@ -418,6 +418,7 @@ export async function apply(ctx, config) {
 
   // 0. Register Remote RPC service (`cliAgents`) & Unified Host MCP control plane (`dsh-hub`)
   let orchestrator = null
+  let toolsInjectedCtx = null
   const rpcService = new CliAgentsService(
     ctx,
     getEnabledRuntimes,
@@ -444,11 +445,13 @@ export async function apply(ctx, config) {
     getCustomPricing,
     isDshToolBridgeEnabled: () => config?.bridgeDshTools !== false,
     readDshSessionPermissions,
+    getToolsCtx: () => toolsInjectedCtx ?? ctx.get('tools')?.ctx ?? ctx,
   })
 
   // Expose orchestration tools (`hub_list_agents`, `hub_delegate`, `hub_wait`, `hub_message`)
   // as native DSH tools so DSH native models can also orchestrate live CLI subagents!
   ctx.inject(['tools'], (toolCtx) => {
+    toolsInjectedCtx = toolCtx
     const makeAgentCtx = (exec) => {
       const wd = ctx.get('workingDirectory')
       const sessionCwd = (exec.agent && typeof wd?.get === 'function' ? wd.get(exec.agent.session) : undefined)
@@ -532,11 +535,11 @@ export async function apply(ctx, config) {
 
     const disposeMessage = toolCtx.tools.register(defineTool({
       name: 'hub_message',
-      description: 'Send a follow-up/steer message to an existing delegated subagent worker, or interrupt it with interrupt: true.',
+      description: 'Send a real-time mid-turn steer message to a running delegated subagent worker (set wait: false for non-blocking live steer), follow up on a completed worker, or interrupt it with interrupt: true.',
       parameters: {
-        workerId: { type: 'string', required: true, description: 'Target workerId, childSessionId, or subagent name.' },
-        message: { type: 'string', description: 'Follow-up instruction (omit when interrupt is true).' },
-        wait: { type: 'boolean', description: 'Wait for the worker reply (default true).' },
+        workerId: { type: 'string', required: true, description: 'Target workerId, childSessionId, "lead", or subagent name.' },
+        message: { type: 'string', description: 'Follow-up instruction or live mid-turn steer message (omit when interrupt is true).' },
+        wait: { type: 'boolean', description: 'Wait for the worker reply (default true; set false to steer live without blocking).' },
         interrupt: { type: 'boolean', description: 'Stop the running worker instead of sending a message.' },
       },
       output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
@@ -554,6 +557,7 @@ export async function apply(ctx, config) {
     }))
 
     toolCtx.effect(() => () => {
+      if (toolsInjectedCtx === toolCtx) toolsInjectedCtx = null
       disposeList()
       disposeDelegate()
       disposeWait()

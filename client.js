@@ -542,8 +542,8 @@ window.__ModuleLoader__.load({
     }
 
     function computePopoverStyle(anchorRect, panelWidth, align = 'right', prefer = 'top', maxCap = 520) {
-      const vw = window.innerWidth
-      const vh = window.innerHeight
+      const vw = window.visualViewport?.width || window.innerWidth
+      const vh = window.visualViewport?.height || window.innerHeight
       const width = Math.min(panelWidth, vw - VIEWPORT_MARGIN * 2)
       let left = align === 'left' ? anchorRect.left : anchorRect.right - width
       left = Math.max(VIEWPORT_MARGIN, Math.min(left, vw - width - VIEWPORT_MARGIN))
@@ -568,6 +568,74 @@ window.__ModuleLoader__.load({
         bottom: `${Math.round(vh - anchorRect.top + POPOVER_GAP)}px`,
         maxHeight: `${Math.round(Math.min(maxCap, spaceAbove))}px`,
       }
+    }
+
+    // Safe responsive hooks compatible with BOTH DSH `rc` (no uiResponsive prop)
+    // and DSH `alpha` (standard `useMediaQuery` / `useMobile` props).
+    const MOBILE_SHEET_QUERY = '(max-width: 640px)'
+    function useFallbackMediaQuery(query) {
+      const subscribe = React.useCallback((listener) => {
+        if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return () => {}
+        const mq = window.matchMedia(query)
+        if (typeof mq.addEventListener === 'function') {
+          mq.addEventListener('change', listener)
+          return () => mq.removeEventListener('change', listener)
+        }
+        return () => {}
+      }, [query])
+      const getSnapshot = React.useCallback(() => {
+        if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+        return window.matchMedia(query).matches
+      }, [query])
+      return React.useSyncExternalStore(subscribe, getSnapshot, () => false)
+    }
+
+    function useNarrowSheet(useMediaQueryProp) {
+      const fallback = useFallbackMediaQuery(MOBILE_SHEET_QUERY)
+      if (typeof useMediaQueryProp === 'function') return Boolean(useMediaQueryProp(MOBILE_SHEET_QUERY))
+      return fallback
+    }
+
+    function useTouchMobile(useMobileProp) {
+      if (typeof useMobileProp === 'function') return Boolean(useMobileProp())
+      if (typeof window === 'undefined') return false
+      if (window.matchMedia?.('(pointer: coarse)')?.matches) return true
+      return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '')
+    }
+
+    function renderResponsivePopover({ open, isSheet, onClose, panelRef, className, desktopStyle, role, ariaLabel, children }) {
+      if (!open) return null
+      if (isSheet) {
+        return ReactDOM.createPortal(
+          h(React.Fragment, null,
+            h('div', {
+              className: 'ca-sheet-backdrop',
+              'aria-hidden': 'true',
+              onClick: () => { if (typeof onClose === 'function') onClose() },
+            }),
+            h('div', {
+              ref: panelRef,
+              className: `${className} ca-bottom-sheet`,
+              role,
+              'aria-label': ariaLabel,
+            },
+              h('div', { className: 'ca-sheet-handle', 'aria-hidden': 'true' }),
+              ...children,
+            ),
+          ),
+          document.body,
+        )
+      }
+      return ReactDOM.createPortal(
+        h('div', {
+          ref: panelRef,
+          className,
+          role,
+          'aria-label': ariaLabel,
+          style: desktopStyle,
+        }, ...children),
+        document.body,
+      )
     }
 
     // ------------------------------------------------------------------------
@@ -815,6 +883,8 @@ window.__ModuleLoader__.load({
         mcpServers: [],
         tools: [],
         totalTools: 0,
+        pluginToolCount: 0,
+        mcpToolCount: 0,
         updatedAt: 0,
       }
       const listeners = new Set()
@@ -843,6 +913,8 @@ window.__ModuleLoader__.load({
                 mcpServers: Array.isArray(val.mcpServers) ? val.mcpServers : [],
                 tools: Array.isArray(val.tools) ? val.tools : [],
                 totalTools: Number(val.totalTools ?? 0),
+                pluginToolCount: Number(val.pluginToolCount ?? 0),
+                mcpToolCount: Number(val.mcpToolCount ?? 0),
                 updatedAt: Date.now(),
               })
             }
@@ -1233,7 +1305,8 @@ window.__ModuleLoader__.load({
     // (`conversation.input.permission`, priority -10)
     // ------------------------------------------------------------------------
 
-    function AgentAwarePermissionPicker({ sessionId, locked, useProjection, permissionStore, ctx }) {
+    function AgentAwarePermissionPicker({ sessionId, locked, useProjection, permissionStore, ctx, useMediaQuery }) {
+      const isSheet = useNarrowSheet(useMediaQuery)
       const permState = useStore(permissionStore)
       const modelSel = useProjection ? useProjection(MODEL_PROJECTION_KEY) : null
       const binding = useProjection ? useProjection(BINDING_PROJECTION_KEY) : null
@@ -1348,14 +1421,16 @@ window.__ModuleLoader__.load({
         ? `${agentInfo.name} 实际生效权限：${cliSummary.flagsText}（点击修改 ${agentInfo.name} 权限策略）`
         : `DSH 当前会话权限：${dshLabel}`
 
-      const popover = open && panelStyle ? ReactDOM.createPortal(
-        h('div', {
-          ref: panelRef,
-          className: 'ca-perm-panel',
-          style: panelStyle,
-          role: 'dialog',
-          'aria-label': isCli ? `${agentInfo.name} 权限设置` : 'DSH 会话权限设置',
-        },
+      const popover = renderResponsivePopover({
+        open: Boolean(open && (isSheet || panelStyle)),
+        isSheet,
+        onClose: () => setOpen(false),
+        panelRef,
+        className: 'ca-perm-panel',
+        desktopStyle: panelStyle,
+        role: 'dialog',
+        ariaLabel: isCli ? `${agentInfo.name} 权限设置` : 'DSH 会话权限设置',
+        children: [
           h('div', { className: 'ca-perm-head' },
             h('div', { className: 'ca-perm-head-left' },
               h(AgentIcon, { runtime: activeRuntime, size: 14 }),
@@ -1490,9 +1565,8 @@ window.__ModuleLoader__.load({
                 }),
               ),
           permState.error ? h('div', { className: 'ca-err-bar' }, permState.error) : null,
-        ),
-        document.body,
-      ) : null
+        ],
+      })
 
       return h('span', { className: 'ca-perm-anchor', 'data-cli-agents-permission': '' },
         h('button', {
@@ -1700,7 +1774,9 @@ window.__ModuleLoader__.load({
       quotaStore,
       presetStore,
       balanceStore,
+      useMediaQuery,
     }) {
+      const isSheet = useNarrowSheet(useMediaQuery)
       const dirState = React.useSyncExternalStore(
         React.useCallback(fn => (directory ? directory.subscribe(fn) : NOOP_SUBSCRIBE()), [directory]),
         React.useCallback(() => (directory ? directory.getSnapshot() : EMPTY_DIR_STATE), [directory]),
@@ -1838,14 +1914,16 @@ window.__ModuleLoader__.load({
         ? presetState.presets
         : [{ id: 'standard' }, { id: 'chat' }]).filter(p => !runtimeFromProvider(p.id))
 
-      const menu = open ? ReactDOM.createPortal(
-        h('div', {
-          ref: panelRef,
-          className: 'ca-agent-menu',
-          role: 'menu',
-          'aria-label': '切换 Agent',
-          style: panelStyle,
-        },
+      const menu = renderResponsivePopover({
+        open,
+        isSheet,
+        onClose: () => setOpen(false),
+        panelRef,
+        className: 'ca-agent-menu',
+        desktopStyle: panelStyle,
+        role: 'menu',
+        ariaLabel: '切换 Agent',
+        children: [
           h('div', { className: 'ca-menu-sec-label' }, '本地 CLI Agent'),
           cliAgents.length === 0
             ? h('div', { className: 'ca-empty' }, dirState.status === 'loading' ? '正在探测本地 CLI…' : '未检测到已启用的 CLI Agent')
@@ -1918,9 +1996,8 @@ window.__ModuleLoader__.load({
                   isNative ? h('span', { className: 'ca-row-check' }, h(CheckIcon)) : null,
                 ),
           ) : null,
-        ),
-        document.body,
-      ) : null
+        ],
+      })
 
       const cls = variant === 'hero'
         ? `ca-hero-agent-btn ${open ? 'ca-hero-agent-open' : ''}`
@@ -1959,7 +2036,9 @@ window.__ModuleLoader__.load({
     // Strictly scoped to the currently active Agent (no duplicate Agent tabs!)
     // ------------------------------------------------------------------------
 
-    function AgentScopedModelPicker({ sessionId, locked, available, directory, load, select, permissionStore }) {
+    function AgentScopedModelPicker({ sessionId, locked, available, directory, load, select, permissionStore, useMediaQuery, useMobile }) {
+      const isSheet = useNarrowSheet(useMediaQuery)
+      const isTouchMobile = useTouchMobile(useMobile)
       const state = React.useSyncExternalStore(
         React.useCallback(fn => directory.subscribe(fn), [directory]),
         React.useCallback(() => directory.getSnapshot(), [directory]),
@@ -2103,10 +2182,10 @@ window.__ModuleLoader__.load({
       }, [open])
 
       React.useEffect(() => {
-        if (open && totalScopedModels > 4) {
+        if (open && totalScopedModels > 4 && !isTouchMobile && !isSheet) {
           requestAnimationFrame(() => searchRef.current?.focus())
         }
-      }, [open, totalScopedModels])
+      }, [open, totalScopedModels, isTouchMobile, isSheet])
 
       React.useEffect(() => {
         if (!toastText) return
@@ -2229,14 +2308,16 @@ window.__ModuleLoader__.load({
 
       let rowCounter = 0
 
-      const popover = open ? ReactDOM.createPortal(
-        h('div', {
-          ref: panelRef,
-          className: 'ca-picker-panel',
-          role: 'dialog',
-          'aria-label': `${currentAgent.name} 模型选择`,
-          style: panelStyle,
-        },
+      const popover = renderResponsivePopover({
+        open,
+        isSheet,
+        onClose: () => setOpen(false),
+        panelRef,
+        className: 'ca-picker-panel',
+        desktopStyle: panelStyle,
+        role: 'dialog',
+        ariaLabel: `${currentAgent.name} 模型选择`,
+        children: [
           // Clean scoped header (no duplicate Agent tabs!)
           h('div', { className: 'ca-picker-head' },
             h(AgentIcon, { runtime: activeAgentKey, size: 14, colored: true }),
@@ -2357,9 +2438,8 @@ window.__ModuleLoader__.load({
               }),
             ),
           ) : null,
-        ),
-        document.body,
-      ) : null
+        ],
+      })
 
       return h('div', { className: 'ca-picker-root', 'data-cli-agent-picker': '' },
         h('button', {
@@ -2390,7 +2470,8 @@ window.__ModuleLoader__.load({
     // (`conversation.hero.options` & `conversation.composer.dock`)
     // ------------------------------------------------------------------------
 
-    function ActiveAgentQuotaPill({ useProjection, quotaStore, balanceStore, align = 'left', prefer = 'top' }) {
+    function ActiveAgentQuotaPill({ useProjection, quotaStore, balanceStore, align = 'left', prefer = 'top', useMediaQuery }) {
+      const isSheet = useNarrowSheet(useMediaQuery)
       const quotas = useStore(quotaStore)
       const balance = useStore(balanceStore)
       const modelSel = useProjection(MODEL_PROJECTION_KEY)
@@ -2457,14 +2538,16 @@ window.__ModuleLoader__.load({
       const isRefreshing = isNative ? balance.status === 'loading' : quotas.status === 'loading'
       const updatedAt = isNative ? balance.updatedAt : (activeCard?.updatedAt || quotas.updatedAt)
 
-      const popover = open ? ReactDOM.createPortal(
-        h('div', {
-          ref: panelRef,
-          className: 'ca-quota-panel',
-          role: 'dialog',
-          'aria-label': isNative ? 'DeepSeek 账号余额' : `${activeCard?.name || 'CLI'} 订阅额度`,
-          style: panelStyle,
-        },
+      const popover = renderResponsivePopover({
+        open,
+        isSheet,
+        onClose: () => setOpen(false),
+        panelRef,
+        className: 'ca-quota-panel',
+        desktopStyle: panelStyle,
+        role: 'dialog',
+        ariaLabel: isNative ? 'DeepSeek 账号余额' : `${activeCard?.name || 'CLI'} 订阅额度`,
+        children: [
           h('div', { className: 'ca-quota-head' },
             h('div', { className: 'ca-quota-head-left' },
               h(AgentIcon, { runtime: activeRuntime || 'native', size: 15 }),
@@ -2518,9 +2601,8 @@ window.__ModuleLoader__.load({
             h('span', { className: 'ca-quota-foot-hint' }, '全部订阅档次、积分与统计可在「设置 → Agent 管理」查看'),
             updatedAt ? h('span', { className: 'ca-quota-age' }, formatUpdatedAge(updatedAt)) : null,
           ),
-        ),
-        document.body,
-      ) : null
+        ],
+      })
 
       // Collapsed pill label for current agent only
       let pillContent
@@ -2574,7 +2656,8 @@ window.__ModuleLoader__.load({
     // Surface 3b: Per-Session Cost & Token Card (`conversation.composer.dock`)
     // ------------------------------------------------------------------------
 
-    function SessionCostPill({ useProjection, quotaStore, usageStore }) {
+    function SessionCostPill({ useProjection, quotaStore, usageStore, useMediaQuery }) {
+      const isSheet = useNarrowSheet(useMediaQuery)
       const data = useProjection(USAGE_PROJECTION_KEY)
       const [open, setOpen] = React.useState(false)
       const [panelStyle, setPanelStyle] = React.useState({})
@@ -2646,14 +2729,16 @@ window.__ModuleLoader__.load({
         ? `${formatCredits(totals.creditsUsed)}${hasPriced ? ` · ${formatUsd(totals.estimatedUsd)}` : ''}`
         : (hasPriced ? formatUsd(totals.estimatedUsd) : `${formatTokens(totals.totalTokens)} tok`)
 
-      const popover = open ? ReactDOM.createPortal(
-        h('div', {
-          ref: panelRef,
-          className: 'ca-quota-panel',
-          role: 'dialog',
-          'aria-label': '本次会话费用、积分与 Token 明细',
-          style: panelStyle,
-        },
+      const popover = renderResponsivePopover({
+        open,
+        isSheet,
+        onClose: () => setOpen(false),
+        panelRef,
+        className: 'ca-quota-panel',
+        desktopStyle: panelStyle,
+        role: 'dialog',
+        ariaLabel: '本次会话费用、积分与 Token 明细',
+        children: [
           h('div', { className: 'ca-quota-head' },
             h('div', { className: 'ca-quota-head-left' },
               h(CoinIcon, { size: 15 }),
@@ -2721,9 +2806,8 @@ window.__ModuleLoader__.load({
           h('div', { className: 'ca-quota-foot' },
             h('span', { className: 'ca-quota-foot-hint' }, '按公开 API 参考价折算（订阅套餐内不额外扣费）'),
           ),
-        ),
-        document.body,
-      ) : null
+        ],
+      })
 
       return h('span', { className: 'ca-dock-anchor', 'data-cli-agents-cost': '' },
         h('button', {
@@ -3222,12 +3306,12 @@ window.__ModuleLoader__.load({
           ),
         ),
 
-        // 5. DSH MCP Manager -> All CLIs Bidirectional Bridge Card
+        // 5. DSH Built-in/Plugin Tools & MCP Manager -> All CLIs Bidirectional Bridge Card
         h('div', { className: 'ca-set-card' },
           h('div', { className: 'ca-set-card-head' },
             h('div', { className: 'ca-set-card-id' },
               h(AgentIcon, { runtime: 'native', size: 16 }),
-              h('span', { className: 'ca-set-card-name' }, 'MCP 工具共享桥（DSH → 全部 CLI）'),
+              h('span', { className: 'ca-set-card-name' }, 'DSH 工具共享桥（插件工具 + MCP → 全部 CLI）'),
             ),
             h('div', { className: 'ca-qcard-badges' },
               h('span', { className: 'ca-qcard-plan' },
@@ -3235,7 +3319,22 @@ window.__ModuleLoader__.load({
             ),
           ),
           h('div', { className: 'ca-qcard-note' },
-            '在 DSH 连接器 / MCP 管理器中配置的外部 MCP 服务器与插件工具，会通过宿主控制面 dsh-hub（dsh_list_tools / dsh_call_tool）按需共享给 Codex、Kimi CLI、Pi 与 Antigravity，无需在 4 个 CLI 中重复配置。'),
+            'DSH 内置插件工具、已安装的第三方 DSH 插件工具与 MCP 管理器中的外部服务器工具，都会通过 dsh-hub（直接暴露为 dsh__* + dsh_list_tools / dsh_call_tool）统一共享给全部已启用的本地 CLI Agent，无需逐个重复配置。'),
+          (() => {
+            const pluginTools = (mcpTools.tools || []).filter(t => t.source === 'plugin')
+            if (pluginTools.length === 0) return null
+            return h('div', { className: 'ca-set-sublist' },
+              h('div', { className: 'ca-cost-sec-title' }, `已共享的 DSH 插件工具（${mcpTools.pluginToolCount || pluginTools.length}）`),
+              h('div', { className: 'ca-plugin-tool-chips' },
+                pluginTools.slice(0, 24).map(t =>
+                  h('span', { key: t.name, className: 'ca-tool-chip', title: t.description || t.name }, t.name),
+                ),
+                pluginTools.length > 24
+                  ? h('span', { className: 'ca-tool-chip' }, `+${pluginTools.length - 24}`)
+                  : null,
+              ),
+            )
+          })(),
           mcpTools.mcpServers.length > 0
             ? h('div', { className: 'ca-set-sublist' },
                 h('div', { className: 'ca-cost-sec-title' }, `DSH MCP 管理器中的服务器（${mcpTools.mcpServers.length}）`),
@@ -3480,9 +3579,9 @@ window.__ModuleLoader__.load({
     const COMPACT_HUB_TOOL_LABELS = {
       hub_list_agents: '查看可用 Agent 与额度',
       hub_wait: '等待子智能体完成',
-      hub_message: '联系子智能体',
-      dsh_list_tools: '发现 DSH MCP 工具',
-      dsh_call_tool: '调用 DSH MCP 工具',
+      hub_message: '实时插话 / 联系子智能体',
+      dsh_list_tools: '发现 DSH 插件与 MCP 工具',
+      dsh_call_tool: '调用 DSH 插件/MCP 工具',
       hub_team_tasks: '协作共享任务板',
     }
 
@@ -3889,6 +3988,61 @@ window.__ModuleLoader__.load({
 .ca-empty{padding:14px 12px;text-align:center;color:var(--dsw-alias-label-tertiary);font-size:12px}
 .ca-err-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:4px 6px;padding:6px 8px;border-radius:var(--dsw-radius-md,8px);background:var(--dsw-alias-interactive-bg-hover-danger,rgba(220,38,38,.08));color:var(--dsw-alias-state-error-primary,#dc2626);font-size:11.5px}
 .ca-link-btn{border:none;background:transparent;color:inherit;text-decoration:underline;cursor:pointer;font:inherit;font-weight:500}
+.ca-plugin-tool-chips{display:flex;flex-wrap:wrap;gap:5px}
+
+/* Mobile Responsive & Bottom Sheet Adaptation */
+@keyframes ca-fade-in{from{opacity:0}to{opacity:1}}
+@keyframes ca-sheet-up{from{transform:translateY(100%)}to{transform:translateY(0)}}
+.ca-sheet-backdrop{position:fixed;inset:0;z-index:1190;background:rgba(0,0,0,.38);backdrop-filter:blur(2px);-webkit-backdrop-filter:blur(2px);animation:ca-fade-in .14s ease;touch-action:none}
+.ca-bottom-sheet{position:fixed !important;left:0 !important;right:0 !important;top:auto !important;bottom:0 !important;width:100% !important;max-width:100vw !important;max-height:min(78dvh,calc(100dvh - 56px)) !important;border-radius:16px 16px 0 0 !important;padding-bottom:max(12px,env(safe-area-inset-bottom)) !important;z-index:1200;box-sizing:border-box;animation:ca-sheet-up .18s cubic-bezier(.22,1,.36,1)}
+.ca-sheet-handle{width:36px;height:4px;border-radius:999px;background:var(--dsw-alias-border-l3,rgba(128,128,128,.35));margin:4px auto 8px;flex:none}
+
+/* Honor DSH composer compact CSS custom property when the row runs out of space */
+.ca-trigger-model{display:var(--dsh-composer-model-text-display,inline-block)}
+.ca-trigger-effort{display:var(--dsh-composer-model-text-display,inline-block)}
+.ca-trigger-advisor{display:var(--dsh-composer-model-text-display,inline-block)}
+
+@container (max-width: 460px){
+  .ca-perm-trigger-label{display:none}
+  .ca-perm-trigger{padding:0 5px 0 6px;max-width:none}
+  .ca-trigger-effort,.ca-trigger-advisor{display:none}
+  .ca-trigger{max-width:156px;padding:0 5px 0 6px}
+}
+
+@media (max-width: 640px),(pointer: coarse){
+  .ca-agent-opt,.ca-model-row,.ca-perm-opt{min-height:44px;padding:9px 10px}
+  .ca-effort-pill{height:30px;padding:0 11px;font-size:12.5px}
+  .ca-search-input,.ca-rt-input,.ca-advisor-select{font-size:16px}
+}
+
+@media (max-width: 640px){
+  .ca-header-badge{max-width:118px;padding:0 5px 0 6px;font-size:12px}
+  .ca-hero-agent-btn{max-width:156px;padding:0 5px 0 6px;font-size:13px}
+  .ca-dock-pill{padding:2px 5px;gap:4px;max-width:100%}
+  .ca-dock-text{max-width:138px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px}
+  .ca-tool-head{flex-wrap:wrap;row-gap:4px;padding:7px 9px}
+  .ca-tool-summary{order:3;flex:1 1 100%}
+  .ca-tool-right{margin-left:auto}
+  .ca-tool-open-btn{height:26px;padding:0 9px;font-size:11.5px}
+  .ca-set-head{flex-direction:column;align-items:stretch;gap:8px}
+  .ca-set-head-actions{display:flex;justify-content:flex-start}
+  .ca-set-card{padding:13px 14px;border-radius:12px}
+  .ca-set-card-head{flex-wrap:wrap;gap:6px}
+  .ca-rt-main{flex-wrap:wrap;row-gap:8px}
+  .ca-rt-actions{margin-left:auto}
+  .ca-rt-editor{padding-left:0;flex-wrap:wrap}
+  .ca-rt-input{flex:1 1 100%;height:36px}
+  .ca-rt-save-btn,.ca-rt-path-btn{height:32px}
+  .ca-agent-usage-row{flex-wrap:wrap;gap:6px}
+  .ca-set-perm-head,.ca-set-advisor-row{flex-wrap:wrap;gap:6px}
+  .ca-perm-flag{max-width:100%}
+  .ca-advisor-select{max-width:100% !important;width:100%;height:34px}
+  .ca-perm-foot{flex-wrap:wrap;gap:6px}
+}
+
+@media (max-width: 420px){
+  .ca-mini-bar{display:none}
+}
 `
 
     return {
