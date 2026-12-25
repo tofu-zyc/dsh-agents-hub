@@ -291,9 +291,9 @@ export class CliAgentsService extends TypertRemoteService {
     return this.browserManager.forwardHumanInput({ kind, x, y, button, deltaX, deltaY, text, key })
   }
 
-  browserConfig(patch) {
+  async browserConfig(patch) {
     if (!this.browserManager) return this.browserStatus()
-    return this.browserManager.updateConfig(patch && typeof patch === 'object' ? patch : {})
+    return await this.browserManager.updateConfig(patch && typeof patch === 'object' ? patch : {})
   }
 
   browserResolveHuman(resolution) {

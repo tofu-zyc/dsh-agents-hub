@@ -2893,7 +2893,14 @@ window.__ModuleLoader__.load({
       const [cmdDraft, setCmdDraft] = React.useState('')
       const [editingBrowserPath, setEditingBrowserPath] = React.useState(false)
       const [browserPathDraft, setBrowserPathDraft] = React.useState('')
+      const [proxyServerDraft, setProxyServerDraft] = React.useState('')
       const [confirmClearProfile, setConfirmClearProfile] = React.useState(false)
+
+      React.useEffect(() => {
+        if (typeof browserState?.config?.proxyServer === 'string') {
+          setProxyServerDraft(prev => prev || browserState.config.proxyServer)
+        }
+      }, [browserState?.config?.proxyServer])
 
       React.useEffect(() => {
         void runtimeStatusStore.load()
@@ -3505,6 +3512,58 @@ window.__ModuleLoader__.load({
                 onClick: () => void aiBrowserStore.updateConfig({ autoOpenSidebar: !(browserState.config?.autoOpenSidebar !== false) }),
               }, h('span', { className: 'ca-switch-thumb' })),
             ),
+
+            h('div', { className: 'ca-ab-set-row' },
+              h('div', { className: 'ca-agent-usage-copy' },
+                h('span', { className: 'ca-agent-usage-name' }, '代理设置（自动绕过本机与 Tailscale）'),
+                h('span', { className: 'ca-agent-usage-meta' }, (() => {
+                  const p = browserState.proxy
+                  if (!p) return '当前生效：自动探测环境变量 / 系统代理'
+                  if (p.mode === 'direct') return '当前生效：强制直连（--no-proxy-server）'
+                  if (p.mode === 'manual') {
+                    return p.server ? `当前生效：手动 · ${p.server}` : '当前生效：未填写代理地址（点击保存后生效）'
+                  }
+                  if (p.server) {
+                    const src = p.source === 'env' ? '环境变量' : (p.source === 'windows-system' ? 'Windows 系统代理' : '自动')
+                    return `当前生效：${src} · ${p.server}`
+                  }
+                  return '当前生效：未检测到代理（跟随系统默认）'
+                })()),
+              ),
+              h('select', {
+                className: 'ca-advisor-select ca-ab-idle-select',
+                value: browserState.config?.proxyMode || 'auto',
+                onChange: (e) => {
+                  const nextMode = e.target.value
+                  if (nextMode === 'manual') {
+                    setProxyServerDraft(browserState.config?.proxyServer || browserState.proxy?.server || '')
+                  }
+                  void aiBrowserStore.updateConfig({ proxyMode: nextMode })
+                },
+              },
+                h('option', { value: 'auto' }, '自动'),
+                h('option', { value: 'manual' }, '手动指定'),
+                h('option', { value: 'direct' }, '强制直连'),
+              ),
+            ),
+
+            (browserState.config?.proxyMode === 'manual') ? h('div', { className: 'ca-rt-editor ca-ab-set-editor' },
+              h('input', {
+                type: 'text',
+                className: 'ca-rt-input',
+                value: proxyServerDraft,
+                placeholder: '如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891',
+                onChange: (e) => setProxyServerDraft(e.target.value),
+              }),
+              h('button', {
+                type: 'button',
+                className: 'ca-rt-save-btn',
+                onClick: () => void aiBrowserStore.updateConfig({
+                  proxyMode: 'manual',
+                  proxyServer: proxyServerDraft.trim(),
+                }),
+              }, '保存'),
+            ) : null,
 
             h('div', { className: 'ca-ab-set-row' },
               h('span', { className: 'ca-agent-usage-name' }, '空闲自动回收'),

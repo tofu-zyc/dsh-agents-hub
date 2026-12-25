@@ -35,6 +35,97 @@ export const MAX_NETWORK_FAILURES = 80
 export const MAX_ANIM_EVENTS = 160
 export const SCREENCAST_IDLE_STOP_MS = 10_000
 export const DEFAULT_IDLE_TIMEOUT_MIN = 15
+export const DEFAULT_PROXY_BYPASS_LIST = 'localhost;127.0.0.1;[::1];*.local;100.64.0.0/10'
+const PROXY_MODES = new Set(['auto', 'manual', 'direct'])
+
+let cachedWinProxy = { value: '', checkedAt: 0 }
+
+export function normalizeProxyUrl(raw) {
+  const input = String(raw ?? '').trim()
+  if (!input) return ''
+  // Chromium protocol-scoped mapping string (e.g. "http=127.0.0.1:7890;https=127.0.0.1:7890")
+  if (input.includes('=') && input.includes(';') || /^(http|https|socks4|socks5|ftp)=/i.test(input)) {
+    return input
+  }
+  if (/^socks5h:\/\//i.test(input)) {
+    return `socks5://${input.slice('socks5h://'.length)}`
+  }
+  if (/^(https?|socks4|socks5):\/\//i.test(input)) {
+    return input
+  }
+  if (/^[^/\s:]+:\d{1,5}$/.test(input) || /^\[[^\]]+\]:\d{1,5}$/.test(input)) {
+    return `http://${input}`
+  }
+  return input
+}
+
+export function detectWindowsSystemProxy({ force = false } = {}) {
+  if (process.platform !== 'win32') return ''
+  const now = Date.now()
+  if (!force && now - cachedWinProxy.checkedAt < 10_000) {
+    return cachedWinProxy.value
+  }
+  let value = ''
+  try {
+    const res = spawnSync(
+      'reg.exe',
+      ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
+      { encoding: 'utf8', timeout: 2500, windowsHide: true },
+    )
+    if (res.status === 0 && res.stdout) {
+      const enabledMatch = res.stdout.match(/ProxyEnable\s+REG_DWORD\s+0x([0-9a-fA-F]+)/i)
+      const isEnabled = enabledMatch && parseInt(enabledMatch[1], 16) === 1
+      if (isEnabled) {
+        const serverMatch = res.stdout.match(/ProxyServer\s+REG_SZ\s+(.+)/i)
+        if (serverMatch?.[1]) {
+          value = normalizeProxyUrl(serverMatch[1].trim())
+        }
+      }
+    }
+  } catch { /* ignore */ }
+  cachedWinProxy = { value, checkedAt: now }
+  return value
+}
+
+export function resolveBrowserProxy(config = {}, {
+  env = process.env,
+  platform = process.platform,
+  windowsSystemProxy = undefined,
+} = {}) {
+  const mode = PROXY_MODES.has(config.proxyMode) ? config.proxyMode : 'auto'
+  if (mode === 'direct') {
+    return { mode: 'direct', server: '', source: 'manual-direct' }
+  }
+  if (mode === 'manual') {
+    const server = normalizeProxyUrl(config.proxyServer)
+    return server
+      ? { mode: 'manual', server, source: 'manual' }
+      : { mode: 'manual', server: '', source: 'manual-empty' }
+  }
+  const envProxy = env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy || ''
+  if (envProxy && String(envProxy).trim()) {
+    return { mode: 'auto', server: normalizeProxyUrl(envProxy), source: 'env' }
+  }
+  if (platform === 'win32') {
+    const sysProxy = windowsSystemProxy !== undefined ? normalizeProxyUrl(windowsSystemProxy) : detectWindowsSystemProxy()
+    if (sysProxy) {
+      return { mode: 'auto', server: sysProxy, source: 'windows-system' }
+    }
+  }
+  return { mode: 'auto', server: '', source: 'system-default' }
+}
+
+function buildProxyBypassList(env = process.env) {
+  const base = DEFAULT_PROXY_BYPASS_LIST.split(';')
+  const rawNoProxy = env.NO_PROXY || env.no_proxy || ''
+  if (rawNoProxy) {
+    for (const part of String(rawNoProxy).split(/[;,]/)) {
+      const entry = part.trim()
+      if (entry && !base.includes(entry)) base.push(entry)
+    }
+  }
+  return base.join(';')
+}
 
 const BLOCKED_SCHEMES = new Set([
   'file:',
@@ -65,12 +156,15 @@ export function normalizeBrowserConfig(raw = {}) {
   const idleTimeoutMinutes = Number.isFinite(idleRaw)
     ? Math.min(240, Math.max(1, Math.round(idleRaw)))
     : DEFAULT_IDLE_TIMEOUT_MIN
+  const proxyMode = PROXY_MODES.has(raw.proxyMode) ? raw.proxyMode : 'auto'
   return {
     customExecutable: typeof raw.customExecutable === 'string' ? raw.customExecutable.trim() : '',
     persistProfile: typeof raw.persistProfile === 'boolean' ? raw.persistProfile : true,
     animationsEnabled: typeof raw.animationsEnabled === 'boolean' ? raw.animationsEnabled : true,
     autoOpenSidebar: typeof raw.autoOpenSidebar === 'boolean' ? raw.autoOpenSidebar : true,
     idleTimeoutMinutes,
+    proxyMode,
+    proxyServer: typeof raw.proxyServer === 'string' ? raw.proxyServer.trim() : '',
   }
 }
 
@@ -264,6 +358,8 @@ export function buildChromiumLaunchArgs({
   platform = process.platform,
   isRoot = typeof process.getuid === 'function' ? process.getuid() === 0 : false,
   isContainer = isContainerEnvironment(),
+  proxy = null,
+  env = process.env,
 } = {}) {
   const args = [
     '--headless=new',
@@ -280,6 +376,12 @@ export function buildChromiumLaunchArgs({
     '--autoplay-policy=no-user-gesture-required',
     '--hide-scrollbars',
   ]
+  if (proxy && proxy.mode === 'direct') {
+    args.push('--no-proxy-server')
+  } else if (proxy && proxy.server) {
+    args.push(`--proxy-server=${proxy.server}`)
+    args.push(`--proxy-bypass-list=${buildProxyBypassList(env)}`)
+  }
   if (userDataDir) {
     args.push(`--user-data-dir=${userDataDir}`)
   }
@@ -699,6 +801,7 @@ export class AiBrowserManager {
       isContainer: isContainerEnvironment(),
       cjkFonts: cjk,
       profileDir: this.config.persistProfile ? this.profileDir : '(临时无痕目录)',
+      proxy: resolveBrowserProxy(this.config),
       config: { ...this.config },
       viewport: { width: this.viewportWidth, height: this.viewportHeight },
       tabs: running ? this._publicTabs() : [],
@@ -713,10 +816,17 @@ export class AiBrowserManager {
     }
   }
 
-  updateConfig(patch = {}) {
-    const next = normalizeBrowserConfig({ ...this.config, ...patch })
-    const restartNeeded = next.customExecutable !== this.config.customExecutable || next.persistProfile !== this.config.persistProfile
+  async updateConfig(patch = {}) {
+    const prev = this.config
+    const next = normalizeBrowserConfig({ ...prev, ...patch })
+    const proxyChanged = next.proxyMode !== prev.proxyMode || next.proxyServer !== prev.proxyServer
+    const restartNeeded = next.customExecutable !== prev.customExecutable
+      || next.persistProfile !== prev.persistProfile
+      || proxyChanged
     this.config = saveBrowserConfig(next, this.configPath)
+    if (proxyChanged && this.proc) {
+      await this.stop()
+    }
     this._bumpState()
     return { ...this.status(), restartNeeded }
   }
@@ -772,10 +882,12 @@ export class AiBrowserManager {
       this.tempUserDataDir = userDataDir
     }
 
+    const resolvedProxy = resolveBrowserProxy(this.config)
     const args = buildChromiumLaunchArgs({
       userDataDir,
       viewportWidth: this.viewportWidth,
       viewportHeight: this.viewportHeight,
+      proxy: resolvedProxy,
     })
 
     const proc = spawn(detected.executable, args, {

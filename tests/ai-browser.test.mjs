@@ -8,6 +8,8 @@ import {
   AiBrowserManager,
   buildChromiumLaunchArgs,
   detectBrowserExecutable,
+  normalizeProxyUrl,
+  resolveBrowserProxy,
   sanitizeUserAgent,
   validateNavigationUrl,
 } from '../browser-engine.js'
@@ -46,6 +48,50 @@ test('buildChromiumLaunchArgs adds container/root flags on headless Linux and st
   const cleanUa = sanitizeUserAgent('Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/134.0.0.0 Safari/537.36')
   assert.equal(cleanUa.includes('HeadlessChrome'), false)
   assert.ok(cleanUa.includes('Chrome/134.0.0.0'))
+})
+
+test('normalizeProxyUrl, resolveBrowserProxy, and proxy launch args handle auto/manual/direct modes', () => {
+  assert.equal(normalizeProxyUrl('127.0.0.1:7890'), 'http://127.0.0.1:7890')
+  assert.equal(normalizeProxyUrl('socks5h://127.0.0.1:7891'), 'socks5://127.0.0.1:7891')
+  assert.equal(normalizeProxyUrl('http://proxy.local:8080'), 'http://proxy.local:8080')
+  assert.equal(normalizeProxyUrl('http=127.0.0.1:7890;https=127.0.0.1:7890'), 'http=127.0.0.1:7890;https=127.0.0.1:7890')
+
+  const autoEnv = resolveBrowserProxy(
+    { proxyMode: 'auto' },
+    { env: { HTTPS_PROXY: 'http://127.0.0.1:7890' }, platform: 'linux' },
+  )
+  assert.deepEqual(autoEnv, { mode: 'auto', server: 'http://127.0.0.1:7890', source: 'env' })
+
+  const autoWin = resolveBrowserProxy(
+    { proxyMode: 'auto' },
+    { env: {}, platform: 'win32', windowsSystemProxy: '127.0.0.1:7890' },
+  )
+  assert.deepEqual(autoWin, { mode: 'auto', server: 'http://127.0.0.1:7890', source: 'windows-system' })
+
+  const manual = resolveBrowserProxy(
+    { proxyMode: 'manual', proxyServer: 'socks5h://127.0.0.1:1080' },
+    { env: { HTTP_PROXY: 'http://ignored:80' }, platform: 'linux' },
+  )
+  assert.deepEqual(manual, { mode: 'manual', server: 'socks5://127.0.0.1:1080', source: 'manual' })
+
+  const direct = resolveBrowserProxy(
+    { proxyMode: 'direct', proxyServer: 'http://127.0.0.1:7890' },
+    { env: { HTTPS_PROXY: 'http://127.0.0.1:7890' }, platform: 'win32', windowsSystemProxy: '127.0.0.1:7890' },
+  )
+  assert.deepEqual(direct, { mode: 'direct', server: '', source: 'manual-direct' })
+
+  const proxyArgs = buildChromiumLaunchArgs({
+    proxy: autoWin,
+    env: { NO_PROXY: 'internal.corp' },
+    platform: 'win32',
+  })
+  assert.ok(proxyArgs.includes('--proxy-server=http://127.0.0.1:7890'))
+  const bypass = proxyArgs.find(a => a.startsWith('--proxy-bypass-list='))
+  assert.ok(bypass && bypass.includes('127.0.0.1') && bypass.includes('100.64.0.0/10') && bypass.includes('internal.corp'))
+
+  const directArgs = buildChromiumLaunchArgs({ proxy: direct, platform: 'win32' })
+  assert.ok(directArgs.includes('--no-proxy-server'))
+  assert.equal(directArgs.some(a => a.startsWith('--proxy-server=')), false)
 })
 
 test('hub-mcp forwards browser screenshot images as native MCP image content blocks', async () => {
@@ -130,7 +176,7 @@ test('AiBrowserManager drives real headless Chromium/Edge end-to-end with virtua
 
   try {
     // Use temporary incognito mode for test hygiene
-    manager.updateConfig({ persistProfile: false, animationsEnabled: true })
+    await manager.updateConfig({ persistProfile: false, animationsEnabled: true, proxyMode: 'direct' })
 
     const opened = await manager.open({ url, sessionId: 'test-session' })
     assert.equal(opened.title, 'AI 浏览器测试页')
