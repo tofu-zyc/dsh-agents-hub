@@ -670,6 +670,8 @@ export class AiBrowserManager {
     this.idleCheckTimer = null
 
     this.tabs = new Map() // tabId -> tabState
+    this.tabQueue = Promise.resolve()
+    this.environmentInfo = null
     this.activeTabId = null
     this.tabOrder = []
 
@@ -773,10 +775,10 @@ export class AiBrowserManager {
     }
   }
 
-  _publicTabs() {
+  _publicTabs(ownerId) {
     return this.tabOrder
       .map(id => this.tabs.get(id))
-      .filter(Boolean)
+      .filter(tab => tab && (!ownerId || tab.ownerId === ownerId))
       .map(t => ({
         id: t.id,
         url: t.url || 'about:blank',
@@ -788,8 +790,16 @@ export class AiBrowserManager {
   }
 
   status() {
-    const detected = detectBrowserExecutable(this.config.customExecutable)
-    const cjk = checkLinuxCjkFonts()
+    // Polling frames must not spawn fc-list or probe the filesystem on every frame.
+    if (!this.environmentInfo || Date.now() >= this.environmentInfo.expiresAt) {
+      this.environmentInfo = {
+        detected: detectBrowserExecutable(this.config.customExecutable),
+        cjk: checkLinuxCjkFonts(),
+        isContainer: isContainerEnvironment(),
+        expiresAt: Date.now() + 60_000,
+      }
+    }
+    const { detected, cjk, isContainer } = this.environmentInfo
     const running = Boolean(this.proc && this.cdp && !this.cdp.closed)
     return {
       running,
@@ -798,7 +808,7 @@ export class AiBrowserManager {
       browserName: detected?.name || '',
       executableSource: detected?.source || '',
       platform: process.platform,
-      isContainer: isContainerEnvironment(),
+      isContainer,
       cjkFonts: cjk,
       profileDir: this.config.persistProfile ? this.profileDir : '(临时无痕目录)',
       proxy: resolveBrowserProxy(this.config),
@@ -823,10 +833,12 @@ export class AiBrowserManager {
     const restartNeeded = next.customExecutable !== prev.customExecutable
       || next.persistProfile !== prev.persistProfile
       || proxyChanged
-    this.config = saveBrowserConfig(next, this.configPath)
-    if (proxyChanged && this.proc) {
-      await this.stop()
+    if (restartNeeded) {
+      if (this.launchPromise) await this.launchPromise.catch(() => {})
+      if (this.proc || this.cdp) await this.stop()
+      this.environmentInfo = null
     }
+    this.config = saveBrowserConfig(next, this.configPath)
     this._bumpState()
     return { ...this.status(), restartNeeded }
   }
@@ -846,11 +858,11 @@ export class AiBrowserManager {
 
   async ensureRunning() {
     this._touch()
-    if (this.proc && this.cdp && !this.cdp.closed && this.activeTabId && this.tabs.has(this.activeTabId)) {
-      return this.tabs.get(this.activeTabId)
-    }
     if (this.launchPromise) {
       await this.launchPromise
+      return this.tabs.get(this.activeTabId)
+    }
+    if (this.proc && this.cdp && !this.cdp.closed && this.activeTabId && this.tabs.has(this.activeTabId)) {
       return this.tabs.get(this.activeTabId)
     }
 
@@ -970,6 +982,7 @@ export class AiBrowserManager {
       }
       if (!params?.data || sessionId !== this.screencastSessionId) return
       const tab = this.tabs.get(this.activeTabId)
+      if (tab?.sessionId !== sessionId) return
       this.frameSeq += 1
       this.lastFrameReceivedAt = Date.now()
       this.latestFrame = {
@@ -989,6 +1002,7 @@ export class AiBrowserManager {
       const tab = this._findTabBySession(sessionId)
       if (!tab) return
       tab.url = params.frame.url || tab.url
+      tab.refMap.clear()
       this._bumpState()
     })
 
@@ -1054,6 +1068,7 @@ export class AiBrowserManager {
     cdp.on('Target.detachedFromTarget', (params) => {
       const tab = this._findTabBySession(params.sessionId)
       if (!tab) return
+      if (this.humanWait?.tabId === tab.id) this.resolveHuman('closed')
       this.tabs.delete(tab.id)
       this.tabOrder = this.tabOrder.filter(id => id !== tab.id)
       if (this.activeTabId === tab.id) {
@@ -1074,11 +1089,12 @@ export class AiBrowserManager {
     return null
   }
 
-  async _attachTab(targetId) {
+  async _attachTab(targetId, ownerId = '') {
     const { sessionId } = await this.cdp.send('Target.attachToTarget', { targetId, flatten: true })
     const tabId = `tab-${randomUUID().slice(0, 8)}`
     const tab = {
       id: tabId,
+      ownerId,
       targetId,
       sessionId,
       url: 'about:blank',
@@ -1122,13 +1138,14 @@ export class AiBrowserManager {
     return tab
   }
 
-  async _createTab(url = 'about:blank') {
+  async _createTab(url = 'about:blank', ownerId = '') {
     if (this.tabs.size >= MAX_TABS) {
-      const oldestId = this.tabOrder[0]
-      if (oldestId) await this._closeTab(oldestId)
+      const oldestId = this.tabOrder.find(id => this.tabs.get(id)?.ownerId === ownerId)
+      if (!oldestId) throw new Error('浏览器标签页已满，请先关闭不用的标签页。')
+      await this._closeTab(oldestId)
     }
     const { targetId } = await this.cdp.send('Target.createTarget', { url: 'about:blank' })
-    const tab = await this._attachTab(targetId)
+    const tab = await this._attachTab(targetId, ownerId)
     if (url && url !== 'about:blank') {
       await this.cdp.send('Page.navigate', { url }, tab.sessionId)
       tab.url = url
@@ -1143,6 +1160,7 @@ export class AiBrowserManager {
   async _closeTab(tabId) {
     const tab = this.tabs.get(tabId)
     if (!tab) return
+    if (this.humanWait?.tabId === tabId) this.resolveHuman('closed')
     this.tabs.delete(tabId)
     this.tabOrder = this.tabOrder.filter(id => id !== tabId)
     if (this.cdp && !this.cdp.closed) {
@@ -1214,6 +1232,7 @@ export class AiBrowserManager {
     }
 
     // Immediate bootstrap frame so newly opened sidebar shows pixels right away
+    if (this.screencastSessionId !== tab.sessionId) return
     void this._captureFallbackFrame(tab)
 
     // Keep-alive fallback ONLY if native screencast stops pushing frames while viewer active
@@ -1358,13 +1377,51 @@ export class AiBrowserManager {
 
   // ── Public AI Tool Operations ─────────────────────────────────────────────
 
+  // Serialize allocation and selection only. Navigation and CDP calls retain
+  // their own tab object so another session can work concurrently.
+  _selectTab(ownerId, action = 'use', tabId = '') {
+    const select = async () => {
+      if (this.humanWait && ownerId) throw new Error('浏览器正在等待人工接管，请稍后重试。')
+      const active = await this.ensureRunning()
+      const owned = [...this.tabs.values()].filter(tab => !ownerId || tab.ownerId === ownerId)
+      let tab = !ownerId ? active : owned.find(t => t.selected) ?? owned.at(-1)
+      if (action === 'list') return tab
+      if ((action === 'switch' || action === 'close') && tabId) {
+        tab = owned.find(t => t.id === tabId)
+        if (!tab) throw new Error(`未找到标签页：${tabId}`)
+      }
+      if (action === 'close') {
+        if (tab) await this._closeTab(tab.id)
+        return ownerId ? owned.find(t => t.selected && t !== tab) ?? owned.filter(t => t !== tab).at(-1)
+          : this.tabs.get(this.activeTabId)
+      }
+      if (action === 'switch' && !tabId) throw new Error('请提供标签页 ID。')
+      if (!tab && ownerId && !active?.ownerId && active?.url === 'about:blank') {
+        tab = active
+        tab.ownerId = ownerId
+      } else if (!tab || action === 'new') {
+        tab = await this._createTab('about:blank', ownerId)
+      }
+      for (const t of this.tabs.values()) {
+        if (t.ownerId === tab.ownerId) t.selected = t === tab
+      }
+      if (this.activeTabId !== tab.id) {
+        this.activeTabId = tab.id
+        if (this._hasActiveViewer()) void this._ensureScreencast()
+        this._bumpState()
+      }
+      return tab
+    }
+    const selected = this.tabQueue.then(select)
+    this.tabQueue = selected.then(() => {}, () => {})
+    return selected
+  }
+
   async open({ url, newTab = false, sessionId = '' } = {}) {
     const check = validateNavigationUrl(url, this._getBlockedOriginsList())
     if (!check.ok) throw new Error(check.error)
 
-    const tab = await this.ensureRunning()
-    const targetTab = newTab ? await this._createTab('about:blank') : tab
-    this.activeTabId = targetTab.id
+    const targetTab = await this._selectTab(sessionId, newTab ? 'new' : 'use')
     this._triggerAutoOpen(sessionId, `正在打开 ${check.url}`, check.url)
 
     targetTab.loading = true
@@ -1377,7 +1434,7 @@ export class AiBrowserManager {
       void this._captureFallbackFrame(targetTab)
     }
 
-    const snap = await this.snapshot({ includeText: true, silent: true })
+    const snap = await this.snapshot({ includeText: true, silent: true }, targetTab)
     return {
       tabId: targetTab.id,
       url: targetTab.url,
@@ -1388,8 +1445,8 @@ export class AiBrowserManager {
     }
   }
 
-  async snapshot({ includeText = true, maxElements = 120, silent = false } = {}) {
-    const tab = await this.ensureRunning()
+  async snapshot({ includeText = true, maxElements = 120, silent = false, sessionId = '' } = {}, pinnedTab) {
+    const tab = pinnedTab ?? await this._selectTab(sessionId)
     if (!silent) {
       this._emitAnim('scan', { label: '扫描页面结构' })
     }
@@ -1501,8 +1558,8 @@ export class AiBrowserManager {
     await sleep(this.config.animationsEnabled ? 220 : 20)
   }
 
-  async click({ ref, x, y, button = 'left', clickCount = 1 } = {}) {
-    const tab = await this.ensureRunning()
+  async click({ ref, x, y, button = 'left', clickCount = 1, sessionId = '' } = {}) {
+    const tab = await this._selectTab(sessionId)
     const target = this._resolveTargetCoords(tab, { ref, x, y })
     const btn = button === 'right' || button === 'middle' ? button : 'left'
     const count = Math.max(1, Math.min(3, Number(clickCount) || 1))
@@ -1511,6 +1568,7 @@ export class AiBrowserManager {
     await this._moveVirtualCursor(tab, target.x, target.y, `${actionWord} · ${target.label}`, target.rect)
 
     this._emitAnim('click', {
+      tabId: tab.id,
       x: target.x,
       y: target.y,
       rect: target.rect,
@@ -1528,7 +1586,7 @@ export class AiBrowserManager {
     await this._waitForSettle(tab, 550)
     if (this._hasActiveViewer()) void this._captureFallbackFrame(tab)
 
-    const snap = await this.snapshot({ includeText: false, maxElements: 60, silent: true })
+    const snap = await this.snapshot({ includeText: false, maxElements: 60, silent: true }, tab)
     return {
       ok: true,
       action: `${actionWord} ${target.label}`,
@@ -1538,8 +1596,8 @@ export class AiBrowserManager {
     }
   }
 
-  async type({ ref, text, clear = true, submit = false } = {}) {
-    const tab = await this.ensureRunning()
+  async type({ ref, text, clear = true, submit = false, sessionId = '' } = {}) {
+    const tab = await this._selectTab(sessionId)
     const str = String(text ?? '')
     let target = null
     if (ref) {
@@ -1552,6 +1610,7 @@ export class AiBrowserManager {
     }
 
     this._emitAnim('type', {
+      tabId: tab.id,
       x: target?.x ?? tab.cursor.x,
       y: target?.y ?? tab.cursor.y,
       rect: target?.rect ?? null,
@@ -1573,7 +1632,7 @@ export class AiBrowserManager {
 
     if (submit) {
       await sleep(60)
-      await this.press({ key: 'Enter' })
+      await this.press({ key: 'Enter' }, tab)
     } else {
       await sleep(160)
       if (this._hasActiveViewer()) void this._captureFallbackFrame(tab)
@@ -1588,8 +1647,8 @@ export class AiBrowserManager {
     }
   }
 
-  async press({ key = 'Enter' } = {}) {
-    const tab = await this.ensureRunning()
+  async press({ key = 'Enter', sessionId = '' } = {}, pinnedTab) {
+    const tab = pinnedTab ?? await this._selectTab(sessionId)
     const combo = parseKeyCombo(key)
     await this.cdp.send('Input.dispatchKeyEvent', {
       type: combo.text ? 'keyDown' : 'rawKeyDown',
@@ -1611,8 +1670,8 @@ export class AiBrowserManager {
     return { ok: true, key: String(key), url: tab.url, title: tab.title }
   }
 
-  async scroll({ direction = 'down', amount = 480 } = {}) {
-    const tab = await this.ensureRunning()
+  async scroll({ direction = 'down', amount = 480, sessionId = '' } = {}) {
+    const tab = await this._selectTab(sessionId)
     const dist = Math.max(80, Math.min(2400, Number(amount) || 480))
     const dir = String(direction || 'down').toLowerCase()
     const deltaX = dir === 'left' ? -dist : (dir === 'right' ? dist : 0)
@@ -1631,15 +1690,15 @@ export class AiBrowserManager {
 
     await sleep(300)
     if (this._hasActiveViewer()) void this._captureFallbackFrame(tab)
-    const snap = await this.snapshot({ includeText: false, maxElements: 50, silent: true })
+    const snap = await this.snapshot({ includeText: false, maxElements: 50, silent: true }, tab)
     return { ok: true, direction: dir, amount: dist, url: tab.url, title: tab.title, snapshot: snap.snapshot }
   }
 
-  async screenshot({ annotate = false, fullPage = false } = {}) {
-    const tab = await this.ensureRunning()
+  async screenshot({ annotate = false, fullPage = false, sessionId = '' } = {}) {
+    const tab = await this._selectTab(sessionId)
     let injected = false
     if (annotate) {
-      if (tab.refMap.size === 0) await this.snapshot({ includeText: false, silent: true })
+      if (tab.refMap.size === 0) await this.snapshot({ includeText: false, silent: true }, tab)
       const boxes = [...tab.refMap.values()].slice(0, 80).map(e => ({ ref: e.ref, rect: e.rect }))
       try {
         await this.cdp.send('Runtime.evaluate', {
@@ -1696,35 +1755,24 @@ export class AiBrowserManager {
     }
   }
 
-  async manageTabs({ action = 'list', url = '', tabId = '' } = {}) {
-    await this.ensureRunning()
+  async manageTabs({ action = 'list', url = '', tabId = '', sessionId = '' } = {}) {
     const act = String(action || 'list').toLowerCase()
-    if (act === 'new') {
-      if (url) {
-        const check = validateNavigationUrl(url, this._getBlockedOriginsList())
-        if (!check.ok) throw new Error(check.error)
-        const created = await this._createTab(check.url)
-        await this._waitForSettle(created, 800)
-      } else {
-        await this._createTab('about:blank')
-      }
-    } else if (act === 'switch') {
-      if (!this.tabs.has(tabId)) throw new Error(`未找到标签页：${tabId}`)
-      this.activeTabId = tabId
-      if (this._hasActiveViewer()) void this._ensureScreencast()
-      this._bumpState()
-    } else if (act === 'close') {
-      const targetId = tabId || this.activeTabId
-      if (targetId) await this._closeTab(targetId)
+    const check = act === 'new' && url ? validateNavigationUrl(url, this._getBlockedOriginsList()) : null
+    if (check && !check.ok) throw new Error(check.error)
+    const tab = await this._selectTab(sessionId, act, tabId)
+    if (check) {
+      await this.cdp.send('Page.navigate', { url: check.url }, tab.sessionId)
+      tab.url = check.url
+      await this._waitForSettle(tab, 800)
     }
     return {
-      activeTabId: this.activeTabId,
-      tabs: this._publicTabs(),
+      activeTabId: tab?.id ?? null,
+      tabs: this._publicTabs(sessionId),
     }
   }
 
-  async inspect({ evalJs = '', includeConsole = true, includeNetwork = true } = {}) {
-    const tab = await this.ensureRunning()
+  async inspect({ evalJs = '', includeConsole = true, includeNetwork = true, sessionId = '' } = {}) {
+    const tab = await this._selectTab(sessionId)
     await this._refreshTabMeta(tab)
     const out = {
       tabId: tab.id,
@@ -1752,11 +1800,10 @@ export class AiBrowserManager {
     return out
   }
 
-  async waitForHuman({ reason = '请完成登录、扫码或验证码操作后点击「继续」', timeoutSec = 300, sessionId = '' } = {}) {
-    const tab = await this.ensureRunning()
-    if (this.humanWait) {
-      this.resolveHuman('replaced')
-    }
+  async waitForHuman({ reason = '请完成登录、扫码或验证码操作后点击「继续」', timeoutSec = 300, sessionId = '', signal } = {}) {
+    const tab = await this._selectTab(sessionId)
+    signal?.throwIfAborted()
+    if (this.humanWait) throw new Error('已有人工接管请求，请稍后重试。')
     this._triggerAutoOpen(sessionId, reason, tab.url)
     this._emitAnim('human_wait', { label: String(reason).slice(0, 48) })
 
@@ -1764,8 +1811,11 @@ export class AiBrowserManager {
     const timeoutMs = Math.max(15_000, Math.min(900_000, (Number(timeoutSec) || 300) * 1000))
 
     return new Promise((resolve) => {
+      const onAbort = () => this.resolveHuman('aborted')
+      signal?.addEventListener('abort', onAbort, { once: true })
       const timer = setTimeout(() => {
         if (this.humanWait?.id === waitId) {
+          signal?.removeEventListener('abort', onAbort)
           this.humanWait = null
           this._bumpState()
           resolve({ status: 'timeout', reason: '等待用户接管超时', url: tab.url, title: tab.title })
@@ -1774,10 +1824,12 @@ export class AiBrowserManager {
 
       this.humanWait = {
         id: waitId,
+        tabId: tab.id,
         reason: String(reason),
         url: tab.url,
         startedAt: Date.now(),
         resolve: async (resolution) => {
+          signal?.removeEventListener('abort', onAbort)
           clearTimeout(timer)
           await this._refreshTabMeta(tab)
           resolve({ status: resolution, url: tab.url, title: tab.title })
@@ -1829,8 +1881,8 @@ export class AiBrowserManager {
       })
     }
 
-    const newEvents = this.events.filter(e => e.seq > lastEventSeq)
-    const sendFrame = includeFrame && this.latestFrame && this.latestFrame.seq > lastFrameSeq
+    const newEvents = this.events.filter(e => e.seq > lastEventSeq && e.tabId === this.activeTabId)
+    const sendFrame = includeFrame && this.latestFrame && this.latestFrame.tabId === this.activeTabId && this.latestFrame.seq > lastFrameSeq
       ? {
           seq: this.latestFrame.seq,
           tabId: this.latestFrame.tabId,
@@ -1905,6 +1957,7 @@ export class AiBrowserManager {
 
   async forwardHumanInput(payload = {}) {
     if (!this.proc || !this.cdp || this.cdp.closed || !this.activeTabId) return { ok: false }
+    if (payload.tabId && payload.tabId !== this.activeTabId) return { ok: false }
     const tab = this.tabs.get(this.activeTabId)
     if (!tab) return { ok: false }
     this._touch()
@@ -1939,7 +1992,7 @@ export class AiBrowserManager {
       return { ok: true }
     }
     if (kind === 'key' && typeof payload.key === 'string' && payload.key) {
-      await this.press({ key: payload.key })
+      await this.press({ key: payload.key }, tab)
       return { ok: true }
     }
     return { ok: false }

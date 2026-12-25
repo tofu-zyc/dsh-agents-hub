@@ -419,6 +419,7 @@ export function createHubOrchestrator({
   adapterByRuntime,
   getEnabledRuntimes,
   getRuntimeConfig,
+  isRuntimeEnabled = runtime => getRuntimeConfig(runtime).enabled !== false,
   getCommand,
   getCustomPricing,
   isDshToolBridgeEnabled = () => true,
@@ -488,7 +489,7 @@ export function createHubOrchestrator({
       }
     } catch { /* ignore */ }
 
-    const activeWorkers = hubMcp.listWorkersForParent(parentSessionId).map(w => ({
+    const activeWorkers = hubMcp.listWorkersForParent(parentSessionId ?? null).map(w => ({
       workerId: w.workerId,
       childSessionId: w.childSessionId ?? null,
       name: w.name ?? w.workerId,
@@ -533,22 +534,22 @@ export function createHubOrchestrator({
   }) => {
     const targetKind = resolveTargetAgentKind(targetRaw)
     if (!targetKind) {
-      throw new Error(`Unsupported target agent: ${String(targetRaw)}. Choose one of: codex, kimi, pi, agy, dsh.`)
+      throw new Error(`Unsupported target agent: ${String(targetRaw)}. Call hub_list_agents for available agents.`)
     }
     if (typeof task !== 'string' || !task.trim()) {
       throw new Error('hub_delegate requires a non-empty task description.')
     }
 
-    if (targetKind !== 'dsh') {
-      const rtCfg = getRuntimeConfig(targetKind)
-      if (rtCfg.enabled === false) {
-        throw new Error(`${RUNTIME_META[targetKind].name} is disabled in plugin configuration.`)
-      }
+    if (targetKind !== 'dsh' && !isRuntimeEnabled(targetKind)) {
+      throw new Error(`${RUNTIME_META[targetKind].name} is disabled or unavailable.`)
     }
 
-    const existingWorker = workerId ? hubMcp.getWorker(workerId) : null
-    const baseCwd = requestedCwd || existingWorker?.cwd || agentCtx.cwd || process.cwd()
     const parentAgent = agentCtx.agent
+    const existingWorker = workerId ? hubMcp.getWorker(workerId, parentAgent?.id ?? null) : null
+    if (workerId && !existingWorker) throw new Error(`Unknown worker "${workerId}" in this session.`)
+    if (existingWorker && existingWorker.runtime !== targetKind) throw new Error(`Resume this worker with agent="${existingWorker.runtime}".`)
+    if (existingWorker?.pendingPromise) throw new Error('Worker is already running. Use hub_message to steer it.')
+    const baseCwd = existingWorker?.worktree?.worktreePath || requestedCwd || existingWorker?.cwd || agentCtx.cwd || process.cwd()
     const subagents = ctx.get('subagents')
     const canUseNativeSubagent = Boolean(
       subagents
@@ -562,19 +563,18 @@ export function createHubOrchestrator({
       // A1. Resume an existing live/persisted DSH child session
       if (existingWorker?.kind === 'subagent' && existingWorker.childSessionId) {
         const childId = existingWorker.childSessionId
-        await subagents.sendMessage(
-          parentAgent,
-          childId,
-          [{ type: 'text', text: task }],
-          { signal: agentCtx.signal ?? new AbortController().signal },
-        )
+        // Subscribe before dispatch: a fast child can finish inside sendMessage.
+        const watcher = new AbortController()
+        const signal = runAsync || !agentCtx.signal
+          ? watcher.signal : AbortSignal.any([watcher.signal, agentCtx.signal])
+        signal.throwIfAborted()
         const pendingPromise = waitForChildTurnEnd(ctx, childId, {
-          signal: runAsync ? undefined : agentCtx.signal,
+          signal,
           timeoutMs: 600_000,
         }).then(async (turnRes) => {
           const artifacts = readChildSessionArtifacts(ctx, childId)
           const wtSummary = existingWorker.worktree?.worktreePath
-            ? await summarizeWorktreeChanges(existingWorker.worktree.worktreePath)
+            ? await summarizeWorktreeChanges(existingWorker.worktree.worktreePath, existingWorker.worktree.baseRef)
             : null
           const status = turnRes.timedOut ? 'timeout' : (turnRes.stopReason === 'completed' ? 'completed' : turnRes.stopReason)
           const finalPayload = {
@@ -592,9 +592,26 @@ export function createHubOrchestrator({
           }
           hubMcp.saveWorker(existingWorker.workerId, { status, lastResult: finalPayload, pendingPromise: null })
           return finalPayload
+        }).catch(err => {
+          const status = agentCtx.signal?.aborted ? 'aborted' : 'error'
+          const lastResult = {
+            workerId: existingWorker.workerId, childSessionId: childId, status,
+            error: String(watcher.signal.reason?.message ?? err.message ?? err),
+          }
+          hubMcp.saveWorker(existingWorker.workerId, { status, lastResult, pendingPromise: null })
+          return lastResult
         })
 
         hubMcp.saveWorker(existingWorker.workerId, { status: 'running', pendingPromise })
+        try {
+          await subagents.sendMessage(parentAgent, childId, [{ type: 'text', text: task }], {
+            signal: agentCtx.signal ?? watcher.signal,
+          })
+        } catch (err) {
+          watcher.abort(err)
+          await pendingPromise
+          throw err
+        }
 
         if (runAsync) {
           return {
@@ -611,7 +628,9 @@ export function createHubOrchestrator({
               : {}),
           }
         }
-        return await pendingPromise
+        const result = await pendingPromise
+        if (result.status === 'aborted' || result.status === 'error') throw new Error(result.error || result.status)
+        return result
       }
 
       // A2. Spawn a brand-new live DSH child session
@@ -689,7 +708,7 @@ export function createHubOrchestrator({
         const rawOutput = extractTextFromBlocks(subResult?.output)
         const artifacts = readChildSessionArtifacts(ctx, activation.childId, rawOutput)
         const wtSummary = worktreeInfo?.worktreePath
-          ? await summarizeWorktreeChanges(worktreeInfo.worktreePath)
+          ? await summarizeWorktreeChanges(worktreeInfo.worktreePath, worktreeInfo.baseRef)
           : null
         const status = subResult?.stopReason === 'completed'
           ? 'completed'
@@ -768,9 +787,9 @@ export function createHubOrchestrator({
     const rtCfg = getRuntimeConfig(targetKind)
     const effectiveModel = model || existingWorker?.model || DEFAULT_MODEL_ID
     let externalSessionId = existingWorker?.runtime === targetKind ? existingWorker.externalSessionId : undefined
-    let worktreeInfo = null
+    let worktreeInfo = existingWorker?.worktree ?? null
     let effectiveCwd = baseCwd
-    if (useWorktree) {
+    if (useWorktree && !worktreeInfo) {
       worktreeInfo = await createWorkerWorktree({ cwd: baseCwd, workerName: requestedName || targetKind })
       effectiveCwd = worktreeInfo.worktreePath
     }
@@ -843,8 +862,9 @@ export function createHubOrchestrator({
       }
     }
 
-    const savedWorkerId = hubMcp.saveWorker(workerId, {
+    const savedWorkerId = hubMcp.saveWorker(existingWorker?.workerId, {
       kind: 'headless',
+      parentSessionId: parentAgent?.id ?? null,
       runtime: targetKind,
       externalSessionId: externalSessionId ?? null,
       model: effectiveModel,
@@ -885,7 +905,7 @@ export function createHubOrchestrator({
     })
 
     const wtSummary = worktreeInfo?.worktreePath
-      ? await summarizeWorktreeChanges(worktreeInfo.worktreePath)
+      ? await summarizeWorktreeChanges(worktreeInfo.worktreePath, worktreeInfo.baseRef)
       : null
 
     if (errorMessage && !outputText.trim()) {
@@ -913,11 +933,11 @@ export function createHubOrchestrator({
     let targets = []
     if (Array.isArray(workerIds) && workerIds.length > 0) {
       for (const id of workerIds) {
-        const w = hubMcp.getWorker(id)
+        const w = hubMcp.getWorker(id, parentId ?? null)
         if (w) targets.push(w)
       }
     } else {
-      targets = hubMcp.listWorkersForParent(parentId).filter(w => w.status === 'running' || w.pendingPromise)
+      targets = hubMcp.listWorkersForParent(parentId ?? null).filter(w => w.status === 'running' || w.pendingPromise)
     }
 
     if (targets.length === 0) {
@@ -956,15 +976,17 @@ export function createHubOrchestrator({
       timer.unref?.()
     })
 
+    let onAbort
     const abortPromise = agentCtx.signal
       ? new Promise((resolve) => {
           if (agentCtx.signal.aborted) { resolve('__abort__'); return }
-          agentCtx.signal.addEventListener('abort', () => resolve('__abort__'), { once: true })
+          onAbort = () => resolve('__abort__')
+          agentCtx.signal.addEventListener('abort', onAbort, { once: true })
         })
       : new Promise(() => {})
 
     try {
-      if (mode === 'any') {
+      if (mode === 'any' && completed.length === 0) {
         const raced = await Promise.race([
           ...runningEntries.map(e => e.promise.then(res => ({ done: true, workerId: e.worker.workerId, res }))),
           timeoutPromise,
@@ -973,7 +995,7 @@ export function createHubOrchestrator({
         if (raced && typeof raced === 'object' && raced.done) {
           completed.push(raced.res)
         }
-      } else {
+      } else if (mode !== 'any') {
         const settledList = new Map()
         const allDone = Promise.all(
           runningEntries.map(e => e.promise.then((res) => { settledList.set(e.worker.workerId, res) })),
@@ -987,6 +1009,7 @@ export function createHubOrchestrator({
       }
     } finally {
       if (timer) clearTimeout(timer)
+      if (onAbort) agentCtx.signal.removeEventListener('abort', onAbort)
     }
 
     const completedIds = new Set(completed.map(c => c.workerId))
@@ -1008,7 +1031,7 @@ export function createHubOrchestrator({
     if (!workerId) throw new Error('hub_message requires workerId.')
     const parentAgent = agentCtx.agent
     const subagents = ctx.get('subagents')
-    const worker = hubMcp.getWorker(workerId)
+    const worker = hubMcp.getWorker(workerId, parentAgent?.id ?? null)
 
     let childId = worker?.childSessionId ?? null
     if (!childId && subagents && parentAgent && typeof subagents.resolveName === 'function') {
@@ -1436,7 +1459,7 @@ export function createHubOrchestrator({
       let ownerSessionId
       if (typeof args.owner === 'string' && args.owner.trim()) {
         const rawOwner = args.owner.trim()
-        const wk = hubMcp.getWorker(rawOwner)
+        const wk = hubMcp.getWorker(rawOwner, caller.id)
         if (wk?.childSessionId) {
           ownerSessionId = wk.childSessionId
         } else if (subagents && typeof subagents.resolveName === 'function') {

@@ -138,6 +138,7 @@ export class CliAgentsService extends TypertRemoteService {
   invalidateQuotas() {
     this.quotaCache = null
     this.quotaCacheTime = 0
+    this.quotaInflight = null
   }
 
   async quotas(force) {
@@ -148,18 +149,21 @@ export class CliAgentsService extends TypertRemoteService {
     }
     if (this.quotaInflight) return this.quotaInflight
 
-    this.quotaInflight = fetchAllQuotas({
+    const request = fetchAllQuotas({
       enabledRuntimes: this.getEnabledRuntimes(),
       getCommand: this.getCommand,
     }).then((result) => {
-      this.quotaCache = result
-      this.quotaCacheTime = Date.now()
+      if (this.quotaInflight === request) {
+        this.quotaCache = result
+        this.quotaCacheTime = Date.now()
+      }
       return result
     }).finally(() => {
-      this.quotaInflight = null
+      if (this.quotaInflight === request) this.quotaInflight = null
     })
 
-    return this.quotaInflight
+    this.quotaInflight = request
+    return request
   }
 
   status() {
@@ -286,9 +290,9 @@ export class CliAgentsService extends TypertRemoteService {
     return this.browserManager.handleAction({ action, url, tabId })
   }
 
-  async browserInput(kind, x, y, button, deltaX, deltaY, text, key) {
+  async browserInput(kind, x, y, button, deltaX, deltaY, text, key, tabId) {
     if (!this.browserManager) return { ok: false }
-    return this.browserManager.forwardHumanInput({ kind, x, y, button, deltaX, deltaY, text, key })
+    return this.browserManager.forwardHumanInput({ kind, x, y, button, deltaX, deltaY, text, key, tabId })
   }
 
   async browserConfig(patch) {
@@ -513,6 +517,7 @@ export async function apply(ctx, config) {
     ledger,
     adapterByRuntime,
     getEnabledRuntimes,
+    isRuntimeEnabled,
     getRuntimeConfig,
     getCommand,
     getCustomPricing,
@@ -541,7 +546,7 @@ export async function apply(ctx, config) {
 
     const disposeList = toolCtx.tools.register(defineTool({
       name: 'hub_list_agents',
-      description: 'List all enabled agents (codex, kimi, pi, agy, dsh), live models, subscription quotas, and active subagent workers.',
+      description: 'List all enabled CLI agents and native DSH, live models, subscription quotas, and active subagent workers.',
       parameters: {},
       output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
       isConcurrencySafe: () => true,
@@ -552,9 +557,9 @@ export async function apply(ctx, config) {
 
     const disposeDelegate = toolCtx.tools.register(defineTool({
       name: 'hub_delegate',
-      description: 'Delegate a task to a local CLI agent (codex, kimi, pi, agy, or dsh) as a live visible DSH subagent session. Supports sync wait, async parallel fan-out, worker resume, and isolated Git worktrees.',
+      description: 'Delegate a task to an agent from hub_list_agents as a live visible DSH subagent session. Supports sync wait, async parallel fan-out, worker resume, and isolated Git worktrees.',
       parameters: {
-        agent: { type: 'string', required: true, description: 'Target agent: codex | kimi | pi | agy | dsh' },
+        agent: { type: 'string', required: true, description: `Target agent: ${RUNTIME_IDS.join(' | ')} | dsh` },
         task: { type: 'string', required: true, description: 'Clear task prompt for the worker agent.' },
         name: { type: 'string', description: 'Optional readable subagent name (lowercase letters/digits/hyphens, e.g. "kimi-ui").' },
         model: { type: 'string', description: 'Optional model id from hub_list_agents.' },
@@ -630,6 +635,8 @@ export async function apply(ctx, config) {
     }))
 
     // Built-in AI Browser tools (shared to DSH native AND all 10 CLI agents via `dsh__*` bridge)
+    // The caller comes from DSH, never from tool arguments.
+    const browserSession = exec => exec.agent?.id || 'dsh-anonymous'
     const browserDisposers = [
       toolCtx.tools.register(defineTool({
         name: 'browser_open',
@@ -641,7 +648,7 @@ export async function apply(ctx, config) {
         output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
         timeoutMs: 60_000,
         async execute(args, exec) {
-          return browserManager.open({ url: args.url, newTab: args.newTab === true, sessionId: exec.agent?.id })
+          return browserManager.open({ url: args.url, newTab: args.newTab === true, sessionId: browserSession(exec) })
         },
       })),
       toolCtx.tools.register(defineTool({
@@ -653,8 +660,8 @@ export async function apply(ctx, config) {
         },
         output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
         timeoutMs: 30_000,
-        async execute(args) {
-          return browserManager.snapshot({ includeText: args.includeText !== false, maxElements: args.maxElements })
+        async execute(args, exec) {
+          return browserManager.snapshot({ includeText: args.includeText !== false, maxElements: args.maxElements, sessionId: browserSession(exec) })
         },
       })),
       toolCtx.tools.register(defineTool({
@@ -669,8 +676,8 @@ export async function apply(ctx, config) {
         },
         output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
         timeoutMs: 30_000,
-        async execute(args) {
-          return browserManager.click(args)
+        async execute(args, exec) {
+          return browserManager.click({ ...args, sessionId: browserSession(exec) })
         },
       })),
       toolCtx.tools.register(defineTool({
@@ -684,8 +691,8 @@ export async function apply(ctx, config) {
         },
         output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
         timeoutMs: 30_000,
-        async execute(args) {
-          return browserManager.type(args)
+        async execute(args, exec) {
+          return browserManager.type({ ...args, sessionId: browserSession(exec) })
         },
       })),
       toolCtx.tools.register(defineTool({
@@ -696,8 +703,8 @@ export async function apply(ctx, config) {
         },
         output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
         timeoutMs: 20_000,
-        async execute(args) {
-          return browserManager.press(args)
+        async execute(args, exec) {
+          return browserManager.press({ ...args, sessionId: browserSession(exec) })
         },
       })),
       toolCtx.tools.register(defineTool({
@@ -709,8 +716,8 @@ export async function apply(ctx, config) {
         },
         output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
         timeoutMs: 20_000,
-        async execute(args) {
-          return browserManager.scroll(args)
+        async execute(args, exec) {
+          return browserManager.scroll({ ...args, sessionId: browserSession(exec) })
         },
       })),
       toolCtx.tools.register(defineTool({
@@ -729,8 +736,9 @@ export async function apply(ctx, config) {
           },
         },
         timeoutMs: 30_000,
-        async execute(args) {
+        async execute(args, exec) {
           const shot = await browserManager.screenshot({
+            sessionId: browserSession(exec),
             annotate: args.annotate === true,
             fullPage: args.fullPage === true,
           })
@@ -773,8 +781,8 @@ export async function apply(ctx, config) {
         },
         output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
         timeoutMs: 25_000,
-        async execute(args) {
-          return browserManager.manageTabs(args)
+        async execute(args, exec) {
+          return browserManager.manageTabs({ ...args, sessionId: browserSession(exec) })
         },
       })),
       toolCtx.tools.register(defineTool({
@@ -787,8 +795,8 @@ export async function apply(ctx, config) {
         },
         output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
         timeoutMs: 25_000,
-        async execute(args) {
-          return browserManager.inspect(args)
+        async execute(args, exec) {
+          return browserManager.inspect({ ...args, sessionId: browserSession(exec) })
         },
       })),
       toolCtx.tools.register(defineTool({
@@ -804,7 +812,8 @@ export async function apply(ctx, config) {
           return browserManager.waitForHuman({
             reason: args.reason,
             timeoutSec: args.timeoutSec,
-            sessionId: exec.agent?.id,
+            sessionId: browserSession(exec),
+            signal: exec.signal,
           })
         },
       })),

@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { getEventListeners } from 'node:events'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -8,6 +9,79 @@ import { HubMcpServer, normalizeHubToolName } from '../hub-mcp.js'
 import { buildCrossAgentHandoff } from '../handoff.js'
 import { createWorkerWorktree, summarizeWorktreeChanges, removeWorkerWorktree } from '../worktree.js'
 import { createHubOrchestrator } from '../orchestrator.js'
+
+test('same worker names are local to the parent, including waits, resume and interrupt', async t => {
+  const hubMcp = new HubMcpServer()
+  t.after(() => hubMcp.close())
+  const interrupted = []
+  const agentCtx = { agent: { id: 'B' } }
+  const ctx = { get: () => ({ interrupt: id => interrupted.push(id) }) }
+  const hub = createHubOrchestrator({ ctx, hubMcp, getRuntimeConfig: () => ({}) })
+  for (const id of ['A', 'B']) {
+    hubMcp.saveWorker(id, {
+      parentSessionId: id, childSessionId: id + '-child', name: 'review', runtime: 'kimi',
+      status: 'completed', lastResult: { workerId: id, output: id },
+    })
+  }
+  const result = await hub.waitWorkers({ workerIds: ['review', 'A', 'A-child'], agentCtx })
+  assert.deepEqual(result.completed.map(r => r.output), ['B'])
+  await hub.messageWorker({ workerId: 'review', interrupt: true, agentCtx })
+  assert.deepEqual(interrupted, ['B-child'])
+  await assert.rejects(hub.delegateToAgent({ workerId: 'A', task: 'resume', agent: 'kimi', agentCtx }), /Unknown worker/)
+  const disabled = createHubOrchestrator({ ctx, hubMcp, isRuntimeEnabled: () => false })
+  await assert.rejects(disabled.delegateToAgent({ task: 'new', agent: 'kimi', agentCtx }), /disabled/)
+})
+
+test('wait any uses an existing completion, cleans up abort listeners and retains live workers', async t => {
+  const hubMcp = new HubMcpServer()
+  t.after(() => hubMcp.close())
+  const signal = new AbortController().signal
+  const agentCtx = { agent: { id: 'parent' }, signal }
+  const hub = createHubOrchestrator({ hubMcp })
+  hubMcp.saveWorker('done', { parentSessionId: 'parent', lastResult: { workerId: 'done' } })
+  const { promise, resolve } = Promise.withResolvers()
+  hubMcp.saveWorker('live', { parentSessionId: 'parent', status: 'running', pendingPromise: promise })
+  const timer = setTimeout(() => resolve({ workerId: 'live' }), 100)
+  t.after(() => clearTimeout(timer))
+  const result = await hub.waitWorkers({ workerIds: ['done', 'live'], mode: 'any', agentCtx })
+  assert.deepEqual(result.completed, [{ workerId: 'done' }])
+  assert.deepEqual(result.stillRunning.map(w => w.workerId), ['live'])
+  assert.equal(result.timedOut, false)
+  resolve({ workerId: 'live' })
+  await hub.waitWorkers({ workerIds: ['live'], agentCtx })
+  assert.equal(getEventListeners(signal, 'abort').length, 0)
+  for (let i = 0; i < 205; i++) hubMcp.saveWorker(String(i), { status: 'completed' })
+  assert.equal(hubMcp.getWorker('live').pendingPromise, promise)
+})
+
+test('resume handles fast completion, send failure and cancellation without a stuck worker', async t => {
+  const hubMcp = new HubMcpServer()
+  t.after(() => hubMcp.close())
+  const agent = { id: 'parent' }
+  const ctl = new AbortController()
+  const listeners = new Map()
+  const subagents = { startActivation() {}, async sendMessage() {} }
+  const ctx = {
+    agents: new Map([[agent.id, agent]]),
+    get: key => key === 'subagents' ? subagents : null,
+    on(key, fn) { listeners.set(key, fn); return () => listeners.delete(key) },
+  }
+  const hub = createHubOrchestrator({ ctx, hubMcp, getRuntimeConfig: () => ({}) })
+  hubMcp.saveWorker('wk', { kind: 'subagent', runtime: 'kimi', parentSessionId: agent.id, childSessionId: 'child' })
+  const resume = signal => hub.delegateToAgent({ workerId: 'wk', task: 'resume', agent: 'kimi', agentCtx: { agent, signal } })
+  const pending = resume(ctl.signal)
+  ctl.abort()
+  await assert.rejects(pending, /Aborted/)
+  const waited = await hub.waitWorkers({ workerIds: ['wk'], agentCtx: { agent } })
+  assert.equal(waited.completed[0].status, 'aborted')
+  assert.equal(hubMcp.getWorker('wk').pendingPromise, null)
+  subagents.sendMessage = async () => { throw new Error('offline') }
+  await assert.rejects(resume(), /offline/)
+  assert.equal(hubMcp.getWorker('wk').status, 'error')
+  subagents.sendMessage = async () => listeners.get('session/event')({ id: 'child' }, { type: 'turn/end' })
+  assert.equal((await resume()).status, 'completed')
+  assert.equal(listeners.size, 0)
+})
 
 test('normalizeHubToolName strips MCP server prefixes cleanly', () => {
   assert.equal(normalizeHubToolName('hub_delegate'), 'hub_delegate')
@@ -91,8 +165,15 @@ test('Git worktree helper creates isolated branch, hides .dsh-worktrees, summari
     writeFileSync(join(wt.worktreePath, 'app.txt'), 'hello from kimi\n', 'utf8')
     assert.equal(readFileSync(join(repoDir, 'app.txt'), 'utf8'), 'hello\n')
 
-    const summary = await summarizeWorktreeChanges(wt.worktreePath)
+    const summary = await summarizeWorktreeChanges(wt.worktreePath, wt.baseRef)
     assert.ok(summary.changedFiles.some(l => l.includes('app.txt')))
+
+    execFileSync('git', ['commit', '-am', 'worker changes'], { cwd: wt.worktreePath, stdio: 'ignore' })
+    writeFileSync(join(wt.worktreePath, 'new.txt'), 'untracked')
+    const committed = await summarizeWorktreeChanges(wt.worktreePath, wt.baseRef)
+    assert.match(committed.diffStat, /app\.txt/)
+    assert.ok(committed.changedFiles.some(line => line.includes('app.txt')))
+    assert.ok(committed.changedFiles.includes('?? new.txt'))
 
     await removeWorkerWorktree(wt)
   } finally {

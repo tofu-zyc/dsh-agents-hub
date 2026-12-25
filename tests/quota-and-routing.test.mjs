@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import vm from 'node:vm'
 import { join, dirname } from 'node:path'
@@ -304,6 +304,39 @@ test('resolveModelPricing & estimateUsageUsd compute API-equivalent USD accurate
   const unpriced = estimateUsageUsd({ inputTokens: 1000, outputTokens: 500 }, unknown)
   assert.equal(unpriced.priced, false)
   assert.equal(unpriced.usd, 0)
+})
+
+test('stale ledger instances merge token and credit deltas and do not resurrect a reset', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-usage-'))
+  try {
+    const path = join(dir, 'usage.json')
+    const a = new UsageLedger(path)
+    const b = new UsageLedger(path)
+    const source = { provider: 'cli-minimax', model: 'test' }
+    for (const [ledger, inputTokens] of [[a, 10], [b, 20]]) {
+      ledger.recordSessionEvent(null, { type: 'assistant/message', message: { source }, usage: { inputTokens } })
+      ledger.recordCreditsEvent(null, { type: 'plugin:cli-agents/credits', data: { ...source, creditsUsed: 0.5 } })
+      if (ledger === b) {
+        mkdirSync(path + '.lock')
+        ledger.flush()
+        assert.equal(new UsageLedger(path).snapshot().totals.inputTokens, 10)
+        rmdirSync(path + '.lock')
+      }
+      ledger.flush()
+    }
+    a.flush()
+    const snap = new UsageLedger(path).snapshot()
+    for (const bucket of [snap.totals, snap.today, snap.agents[0], snap.routes[0]]) {
+      assert.equal(bucket.inputTokens, 30)
+      assert.equal(bucket.requests, 2)
+      assert.equal(bucket.creditsUsed, 1)
+    }
+    a.reset()
+    b.flush()
+    assert.equal(new UsageLedger(path).snapshot().totals.inputTokens, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('createUsageProjection and UsageLedger track per-session and persistent cross-session usage with dedupe', () => {

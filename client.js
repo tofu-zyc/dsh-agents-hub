@@ -3474,7 +3474,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'ca-ab-set-row' },
               h('div', { className: 'ca-agent-usage-copy' },
                 h('span', { className: 'ca-agent-usage-name' }, '持久化登录态（Profile）'),
-                h('span', { className: 'ca-agent-usage-meta' }, browserState.profileDir || '默认保存 Cookie 与登录状态'),
+                h('span', { className: 'ca-agent-usage-meta' }, (browserState.profileDir || '默认保存 Cookie 与登录状态') + ' · 切换会关闭当前浏览器，保留已保存的登录数据'),
               ),
               h('button', {
                 type: 'button',
@@ -3745,7 +3745,8 @@ window.__ModuleLoader__.load({
           config: { ...state.config, ...(status.config || {}) },
           viewport: status.viewport || state.viewport,
           tabs: Array.isArray(status.tabs) ? status.tabs : [],
-          frame: frame !== undefined ? (frame || state.frame) : (status.running ? state.frame : null),
+          frame: status.running && (frame ?? state.frame)?.tabId === status.activeTabId
+            ? (frame ?? state.frame) : null,
           localAnimationsEnabled: typeof status.config?.animationsEnabled === 'boolean'
             ? status.config.animationsEnabled
             : state.localAnimationsEnabled,
@@ -3851,7 +3852,8 @@ window.__ModuleLoader__.load({
 
       const sendInput = async (payload) => {
         try {
-          await callRpc('cliAgents/browserInput', payload)
+          if (!state.frame?.tabId) return
+          await callRpc('cliAgents/browserInput', { ...payload, tabId: state.frame.tabId })
         } catch { /* ignore */ }
       }
 
@@ -4007,14 +4009,19 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         const frame = state.frame
-        if (!frame?.data || frame.seq === lastDrawnSeqRef.current) return
-        lastDrawnSeqRef.current = frame.seq
+        if (!frame?.data) {
+          imgObjRef.current = null
+          return
+        }
+        if (frame.seq === lastDrawnSeqRef.current) return
         const img = new Image()
         img.onload = () => {
+          lastDrawnSeqRef.current = frame.seq
           imgObjRef.current = img
           paintLatestFrame()
         }
         img.src = `data:${frame.mimeType || 'image/jpeg'};base64,${frame.data}`
+        return () => { img.onload = null }
       }, [state.frame, paintLatestFrame])
 
       React.useEffect(() => {

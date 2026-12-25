@@ -121,7 +121,7 @@ export const HUB_TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'hub_list_agents',
     description:
-      'List all locally available agents (codex, kimi, pi, agy, dsh), their live discovered models, subscription quota health, '
+      'List all locally available CLI agents and native DSH, their live discovered models, subscription quota health, '
       + 'active subagent workers in this session, and whether DSH Agent Teams is active.',
     inputSchema: {
       type: 'object',
@@ -131,7 +131,7 @@ export const HUB_TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'hub_delegate',
     description:
-      'Delegate a task to another agent (codex, kimi, pi, agy, or dsh) as a live DeepSeek Harness subagent session visible in the user\'s Session Panel and right sidebar. '
+      'Delegate a task to an agent from hub_list_agents as a live DeepSeek Harness subagent session visible in the user\'s Session Panel and right sidebar. '
       + 'Supports sync execution (default) or parallel non-blocking execution (async: true, then wait with hub_wait), resumable workers (pass workerId), '
       + 'and isolated Git worktrees (worktree: true) for safe parallel code edits.',
     inputSchema: {
@@ -502,14 +502,15 @@ export class HubMcpServer {
   /**
    * Look up a worker by workerId, childSessionId, or readable subagent name.
    */
-  getWorker(key) {
+  getWorker(key, parentSessionId) {
     if (!key) return null
     const needle = String(key).trim()
     if (!needle) return null
     const direct = this.workers.get(needle)
-    if (direct) return direct
+    const inScope = record => parentSessionId === undefined || record.parentSessionId === parentSessionId
+    if (direct && inScope(direct)) return direct
     for (const record of this.workers.values()) {
-      if (record.childSessionId === needle || record.name === needle) {
+      if (inScope(record) && (record.childSessionId === needle || record.name === needle)) {
         return record
       }
     }
@@ -519,7 +520,7 @@ export class HubMcpServer {
   listWorkersForParent(parentSessionId) {
     const out = []
     for (const [workerId, record] of this.workers.entries()) {
-      if (!parentSessionId || record.parentSessionId === parentSessionId) {
+      if (parentSessionId === undefined || record.parentSessionId === parentSessionId) {
         out.push({ workerId, ...record })
       }
     }
@@ -529,10 +530,15 @@ export class HubMcpServer {
   saveWorker(workerId, entry) {
     const id = workerId || `wk-${randomUUID().slice(0, 8)}`
     const prev = this.workers.get(id) ?? {}
+    this.workers.delete(id)
     this.workers.set(id, { ...prev, ...entry, workerId: id, updatedAt: Date.now() })
+    // Bound history without evicting live promises, even during large fan-outs.
     if (this.workers.size > 200) {
-      const oldest = this.workers.keys().next().value
-      if (oldest) this.workers.delete(oldest)
+      for (const [key, record] of this.workers) {
+        if (record.pendingPromise || record.status === 'running' || key === id) continue
+        this.workers.delete(key)
+        if (this.workers.size <= 200) break
+      }
     }
     return id
   }

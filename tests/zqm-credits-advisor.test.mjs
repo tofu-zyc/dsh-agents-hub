@@ -151,6 +151,7 @@ test('Usage projection & UsageLedger record real-time creditsUsed cleanly', () =
     assert.equal(snap.totals.creditsUsed, 12.5)
     assert.equal(snap.today.creditsUsed, 12.5)
     assert.equal(snap.agents[0].creditsUsed, 12.5)
+    ledger.flush()
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

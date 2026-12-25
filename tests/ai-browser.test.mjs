@@ -227,6 +227,8 @@ test('AiBrowserManager drives real headless Chromium/Edge end-to-end with virtua
     const waitPromise = manager.waitForHuman({ reason: '请完成测试确认', timeoutSec: 20, sessionId: 'test-session' })
     await new Promise(r => setTimeout(r, 30))
     assert.equal(manager.status().humanWait?.reason, '请完成测试确认')
+    await assert.rejects(manager.waitForHuman({ sessionId: 'other' }), /接管/)
+    await assert.rejects(manager.open({ sessionId: 'other', url }), /接管/)
     const resolved = manager.resolveHuman('continued')
     assert.equal(resolved.ok, true)
     const waitOutcome = await waitPromise
@@ -235,6 +237,41 @@ test('AiBrowserManager drives real headless Chromium/Edge end-to-end with virtua
     // Viewer poll returns live frame + animation events
     const polled = await manager.poll({ lastFrameSeq: 0, lastEventSeq: 0, lastStateSeq: 0, waitMs: 400, includeFrame: true })
     assert.ok(polled.events.length >= 3)
+
+    const [first, second] = await Promise.all(['test-session', 'other'].map(sessionId =>
+      manager.open({ url: url + sessionId, sessionId })))
+    assert.notEqual(first.tabId, second.tabId)
+    assert.match(first.snapshot, /\/test-session/)
+    assert.match(second.snapshot, /\/other/)
+    const firstSession = { sessionId: 'test-session' }
+    const otherSession = { sessionId: 'other' }
+    const tabs = await manager.manageTabs(firstSession)
+    assert.deepEqual(tabs.tabs.map(tab => tab.id), [first.tabId])
+    for (const action of ['switch', 'close']) {
+      await assert.rejects(manager.manageTabs({ ...firstSession, action, tabId: second.tabId }), /未找到/)
+    }
+    assert.equal((await manager.snapshot(firstSession)).tabId, first.tabId)
+    assert.deepEqual(await manager.forwardHumanInput({ tabId: second.tabId, kind: 'text', text: 'stale' }), { ok: false })
+    await manager.type({ ...otherSession, ref: inputRef, text: 'second' })
+    const evalJs = 'document.querySelector("input").value'
+    assert.equal((await manager.inspect({ ...firstSession, evalJs })).evalResult, '')
+    assert.equal((await manager.inspect({ ...otherSession, evalJs })).evalResult, 'second')
+    const ctl = new AbortController()
+    const pending = manager.waitForHuman({ ...firstSession, signal: ctl.signal })
+    await new Promise(r => setTimeout(r, 30))
+    ctl.abort()
+    assert.equal((await pending).status, 'aborted')
+    assert.equal(manager.status().humanWait, null)
+
+    const changed = await manager.updateConfig({ persistProfile: true })
+    assert.equal(changed.running, false)
+    await manager.open({ ...firstSession, url })
+    assert.ok(manager.proc.spawnargs.includes('--user-data-dir=' + manager.profileDir))
+    const off = await manager.updateConfig({ persistProfile: false })
+    assert.equal(off.running, false)
+    await manager.open({ ...firstSession, url })
+    assert.ok(manager.tempUserDataDir)
+    assert.ok(manager.proc.spawnargs.includes('--user-data-dir=' + manager.tempUserDataDir))
   } finally {
     await manager.dispose()
     server.close()

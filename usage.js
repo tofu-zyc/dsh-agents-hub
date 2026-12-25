@@ -8,7 +8,7 @@
  *
  * @module dsh-plugin-cli-agents/usage
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -445,6 +445,8 @@ export class UsageLedger {
     this.getCustomPricing = getCustomPricing
     this.seen = new Set()
     this.saveTimer = null
+    this.pending = []
+    this.resetPending = false
     this.data = this._load()
   }
 
@@ -459,7 +461,7 @@ export class UsageLedger {
     }
   }
 
-  _load() {
+  _load(strict = false) {
     try {
       if (!existsSync(this.filePath)) return this._emptyData()
       const parsed = JSON.parse(readFileSync(this.filePath, 'utf8'))
@@ -473,7 +475,9 @@ export class UsageLedger {
           daily: parsed.daily && typeof parsed.daily === 'object' ? parsed.daily : {},
         }
       }
-    } catch { /* corrupt file starts fresh */ }
+    } catch (err) {
+      if (strict && err.code !== 'ENOENT') throw err
+    }
     return this._emptyData()
   }
 
@@ -487,12 +491,39 @@ export class UsageLedger {
   }
 
   flush() {
+    clearTimeout(this.saveTimer)
+    this.saveTimer = null
+    if (!this.resetPending && !this.pending.length) return
+    // DSH instances sharing a home can have stale snapshots. Lock only the
+    // read/merge/rename, and retry later on contention without blocking DSH.
+    const lock = `${this.filePath}.lock`
+    let locked = false
     try {
       mkdirSync(dirname(this.filePath), { recursive: true })
+      try {
+        mkdirSync(lock)
+      } catch (err) {
+        if (err.code !== 'EEXIST') throw err
+        if (Date.now() - statSync(lock).mtimeMs > 60_000) rmdirSync(lock)
+        this._scheduleSave()
+        return
+      }
+      locked = true
+      const next = this.resetPending ? this._emptyData() : this._load(true)
+      for (const delta of this.pending) this._apply(next, delta)
       const tmp = `${this.filePath}.tmp`
-      writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8')
+      writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
       renameSync(tmp, this.filePath)
-    } catch { /* non-fatal */ }
+      this.data = next
+      this.pending.length = 0
+      this.resetPending = false
+    } catch (err) {
+      if (['EBUSY', 'EPERM', 'ENOENT'].includes(err.code)) this._scheduleSave()
+    } finally {
+      if (locked) {
+        try { rmdirSync(lock) } catch { /* stale lock is reclaimed on retry */ }
+      }
+    }
   }
 
   /**
@@ -514,47 +545,7 @@ export class UsageLedger {
 
     const pricing = resolveModelPricing(rec.provider, rec.model, this.getCustomPricing())
     const { usd, priced } = estimateUsageUsd(rec, pricing)
-    const delta = { ...rec, estimatedUsd: usd }
-    const now = rec.time || Date.now()
-
-    this.data.updatedAt = now
-    this.data.totals = addIntoBucket(this.data.totals, delta)
-
-    const prevAgent = this.data.byAgent[rec.agent] ?? emptyBucket()
-    this.data.byAgent[rec.agent] = {
-      ...addIntoBucket(prevAgent, delta),
-      lastUsedAt: now,
-    }
-
-    const routeKey = `${rec.provider}/${rec.model}`
-    const prevRoute = this.data.byRoute[routeKey] ?? {
-      ...emptyBucket(),
-      provider: rec.provider,
-      model: rec.model,
-      agent: rec.agent,
-      priced,
-    }
-    this.data.byRoute[routeKey] = {
-      ...addIntoBucket(prevRoute, delta),
-      provider: rec.provider,
-      model: rec.model,
-      agent: rec.agent,
-      priced: prevRoute.priced || priced,
-      lastUsedAt: now,
-    }
-
-    const dayKey = localDateKey(now)
-    const prevDay = this.data.daily[dayKey] ?? emptyBucket()
-    this.data.daily[dayKey] = addIntoBucket(prevDay, delta)
-
-    // Keep last 60 days in daily rollup
-    const dayKeys = Object.keys(this.data.daily).sort()
-    while (dayKeys.length > 60) {
-      delete this.data.daily[dayKeys.shift()]
-    }
-
-    this._scheduleSave()
-    return true
+    return this._record({ ...rec, estimatedUsd: usd, priced })
   }
 
   /**
@@ -568,35 +559,37 @@ export class UsageLedger {
       const dedupeKey = `credits:${sessionId}:${rec.seq}`
       if (this.seen.has(dedupeKey)) return false
       this.seen.add(dedupeKey)
+      if (this.seen.size > 4000) this.seen.delete(this.seen.values().next().value)
     }
-    const now = rec.time || Date.now()
-    this.data.updatedAt = now
-    this.data.totals = addCreditsOnly(this.data.totals, rec.creditsUsed)
+    return this._record({ ...rec, creditsOnly: true })
+  }
 
-    const prevAgent = this.data.byAgent[rec.agent] ?? emptyBucket()
-    this.data.byAgent[rec.agent] = {
-      ...addCreditsOnly(prevAgent, rec.creditsUsed),
-      lastUsedAt: now,
-    }
-
-    const routeKey = `${rec.provider}/${rec.model}`
-    const prevRoute = this.data.byRoute[routeKey] ?? {
-      ...emptyBucket(),
-      provider: rec.provider,
-      model: rec.model,
-      agent: rec.agent,
-      priced: false,
-    }
-    this.data.byRoute[routeKey] = {
-      ...addCreditsOnly(prevRoute, rec.creditsUsed),
-      lastUsedAt: now,
-    }
-
-    const dayKey = localDateKey(now)
-    const prevDay = this.data.daily[dayKey] ?? emptyBucket()
-    this.data.daily[dayKey] = addCreditsOnly(prevDay, rec.creditsUsed)
+  _record(delta) {
+    this.pending.push(delta)
+    this._apply(this.data, delta)
     this._scheduleSave()
     return true
+  }
+
+  _apply(data, delta) {
+    const { time, agent, provider, model } = delta
+    const add = (bucket = emptyBucket()) => delta.creditsOnly
+      ? addCreditsOnly(bucket, delta.creditsUsed) : addIntoBucket(bucket, delta)
+    data.updatedAt = Math.max(data.updatedAt, time)
+    data.totals = add(data.totals)
+    const byAgent = add(data.byAgent[agent])
+    byAgent.lastUsedAt = Math.max(byAgent.lastUsedAt || 0, time)
+    data.byAgent[agent] = byAgent
+    const key = `${provider}/${model}`
+    const route = add(data.byRoute[key])
+    data.byRoute[key] = {
+      ...route, provider, model, agent, priced: Boolean(route.priced || delta.priced),
+      lastUsedAt: Math.max(route.lastUsedAt || 0, time),
+    }
+    const day = localDateKey(time)
+    data.daily[day] = add(data.daily[day])
+    const days = Object.keys(data.daily).sort()
+    while (days.length > 60) delete data.daily[days.shift()]
   }
 
   snapshot() {
@@ -621,6 +614,8 @@ export class UsageLedger {
 
   reset() {
     this.seen.clear()
+    this.pending.length = 0
+    this.resetPending = true
     this.data = this._emptyData()
     this.flush()
     return this.snapshot()

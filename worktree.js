@@ -73,7 +73,7 @@ async function ensureLocalExclude(repoRoot) {
 
 /**
  * Create an isolated Git worktree for a delegated worker.
- * Returns `{ repoRoot, worktreePath, branch }` or throws if `cwd` is not a Git repo.
+ * Pin the starting commit so summaries include commits made by the worker.
  */
 export async function createWorkerWorktree({ cwd, workerName }) {
   const repoRoot = await resolveGitRoot(cwd)
@@ -89,11 +89,14 @@ export async function createWorkerWorktree({ cwd, workerName }) {
   mkdirSync(baseDir, { recursive: true })
   const worktreePath = join(baseDir, `${slug}-${suffix}`)
 
-  const res = await runGit(['worktree', 'add', '-b', branch, worktreePath, 'HEAD'], repoRoot, 30_000)
+  const base = await runGit(['rev-parse', '--verify', 'HEAD'], repoRoot)
+  if (!base.ok) throw new Error(`Cannot resolve worktree base: ${base.stderr}`)
+  const baseRef = base.stdout
+  const res = await runGit(['worktree', 'add', '-b', branch, worktreePath, baseRef], repoRoot, 30_000)
   if (!res.ok) {
     throw new Error(`Failed to create Git worktree: ${res.stderr || res.stdout || 'unknown git error'}`)
   }
-  return { repoRoot, worktreePath, branch }
+  return { repoRoot, worktreePath, branch, baseRef }
 }
 
 /**
@@ -102,15 +105,16 @@ export async function createWorkerWorktree({ cwd, workerName }) {
  */
 export async function summarizeWorktreeChanges(worktreePath, baseRef = 'HEAD') {
   if (!worktreePath || !existsSync(worktreePath)) return null
-  const [statusRes, diffStatRes] = await Promise.all([
-    runGit(['status', '--short'], worktreePath),
-    runGit(['diff', '--stat', baseRef], worktreePath),
+  const [tracked, untracked, diffStatRes] = await Promise.all([
+    runGit(['diff', '--name-status', baseRef, '--'], worktreePath),
+    runGit(['ls-files', '--others', '--exclude-standard'], worktreePath),
+    runGit(['diff', '--stat', baseRef, '--'], worktreePath),
   ])
-  const changedFiles = statusRes.ok && statusRes.stdout
-    ? statusRes.stdout.split(/\r?\n/).map(l => l.trim()).filter(Boolean).slice(0, 40)
-    : []
+  const lines = result => result.ok && result.stdout ? result.stdout.split(/\r?\n/) : []
+  const changedFiles = [...lines(tracked), ...lines(untracked).map(file => `?? ${file}`)].slice(0, 40)
   return {
     worktreePath,
+    baseRef,
     changedFiles,
     diffStat: diffStatRes.ok ? diffStatRes.stdout.slice(0, 2000) : '',
   }
