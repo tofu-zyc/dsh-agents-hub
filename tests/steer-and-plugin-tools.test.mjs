@@ -548,12 +548,15 @@ test('listDshTools falls back to agentPresets.generations scope key on cold boot
   hubMcp.close()
 })
 
-test('client.js includes mobile bottom-sheet, responsive breakpoints, and DSH plugin tool card strings', () => {
+test('client.js includes mobile bottom-sheet, responsive breakpoints, hero/dock wrapping, and DSH plugin tool card strings', () => {
   const src = readFileSync(join(PLUGIN_DIR, 'client.js'), 'utf8')
   assert.ok(src.includes('.ca-bottom-sheet'))
   assert.ok(src.includes('.ca-sheet-backdrop'))
   assert.ok(src.includes('--dsh-composer-model-text-display'))
   assert.ok(src.includes('@container (max-width: 460px)'))
   assert.ok(src.includes('@media (max-width: 640px)'))
+  assert.ok(src.includes('[data-slot="conversation.hero.agentPreset"]'))
+  assert.ok(src.includes('[data-slot="conversation.hero.options"]'))
+  assert.ok(src.includes('[data-slot="conversation.composer.dock"]'))
   assert.ok(src.includes('DSH 工具共享桥（插件工具 + MCP → 全部 CLI）'))
 })
