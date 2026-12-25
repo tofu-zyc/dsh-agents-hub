@@ -39,29 +39,43 @@
 
 ## 安装方式
 
-### 方式一：直接从 GitHub 一键安装（推荐）
+### 方式一：在 DSH 桌面端 / Web 界面中直接安装（推荐）
 
-`dsh plugin` 底层通过 pnpm 安装依赖，可直接拉取 GitHub 仓库（无需手动 clone）：
+无需命令行，直接在 DSH 界面内粘贴 GitHub 地址即可完成安装：
+
+1. 打开 DeepSeek Harness，在左侧栏点击 **插件**（或进入 **设置 → 插件管理**）。
+2. 点击右上角 **添加插件**（或在下拉箭头中选择 **安装第三方插件**）。
+3. 在包名输入框中粘贴下面任意一种地址，点击 **安装**：
+   - `github:tofu-zyc/dsh-agents-hub`
+   - 或完整仓库链接：`https://github.com/tofu-zyc/dsh-agents-hub.git`
+4. 等待安装完成后，点击 **立即启用**（如提示需要重启，重启一次 DSH 即可生效）。
+5. 进入 **设置 → Agent 管理**，即可看到本机已自动检测到的 CLI Agent，按需开启、停用或配置自定义命令路径。
+
+> **本地离线安装**：如果网络无法直连 GitHub，也可以先 `git clone` 或下载源码解压到本地，在 **添加插件** 输入框中直接填入**本地绝对路径**（例如 `D:\plugins\dsh-agents-hub` 或 `/Users/you/plugins/dsh-agents-hub`）安装。
+>
+> **升级 / 卸载**：在插件详情页卸载后重新安装即可获取最新提交；或直接点击开关停用 / 卸载。
+
+### 方式二：通过 DSH CLI 安装
+
+`dsh plugin` 底层通过 pnpm 管理 profile 插件，可直接拉取 GitHub 仓库：
 
 ```bash
 dsh plugin --profile <your-profile> add github:tofu-zyc/dsh-agents-hub
 ```
 
-> 例如常见 profile 名称为 `desktop`（桌面端）或 `web`（网页端）。安装完成后重启 DSH，打开 **设置 → Agent 管理** 即可看到本机自动检测到的 CLI Agent，按需启用或配置自定义命令路径即可开始使用。
+> 常见 profile 名称为 `desktop`（桌面端）或 `web`（网页端）。
 
-更新到最新提交：
+更新与卸载：
 
 ```bash
+# 更新到最新提交
 dsh plugin --profile <your-profile> add github:tofu-zyc/dsh-agents-hub
-```
 
-卸载插件：
-
-```bash
+# 卸载插件
 dsh plugin --profile <your-profile> remove dsh-agents-hub
 ```
 
-### 方式二：克隆源码本地链接安装（适合开发调试）
+### 方式三：克隆源码本地链接安装（适合开发调试）
 
 macOS / Linux：
 
