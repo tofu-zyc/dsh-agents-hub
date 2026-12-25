@@ -39,35 +39,43 @@
 
 ## 安装方式
 
-### 方式一：从 npm 安装（推荐）
+### 方式一：直接从 GitHub 一键安装（推荐）
 
-使用 DSH 插件命令直接安装到你的 profile：
-
-```bash
-dsh plugin add dsh-agents-hub
-```
-
-如果你使用的是指定 profile（例如 `web` 或自定义 profile）：
+`dsh plugin` 底层通过 pnpm 安装依赖，可直接拉取 GitHub 仓库（无需手动 clone）：
 
 ```bash
-dsh plugin --profile <your-profile> add dsh-agents-hub
+dsh plugin --profile <your-profile> add github:tofu-zyc/dsh-agents-hub
 ```
 
-安装完成后重启 DSH，打开 **设置 → Agent 管理** 即可看到本机自动检测到的 CLI Agent，按需启用或配置自定义命令路径即可开始使用。
+> 例如常见 profile 名称为 `desktop`（桌面端）或 `web`（网页端）。安装完成后重启 DSH，打开 **设置 → Agent 管理** 即可看到本机自动检测到的 CLI Agent，按需启用或配置自定义命令路径即可开始使用。
 
-### 方式二：从 GitHub 源码本地链接安装
+更新到最新提交：
+
+```bash
+dsh plugin --profile <your-profile> add github:tofu-zyc/dsh-agents-hub
+```
+
+卸载插件：
+
+```bash
+dsh plugin --profile <your-profile> remove dsh-agents-hub
+```
+
+### 方式二：克隆源码本地链接安装（适合开发调试）
+
+macOS / Linux：
 
 ```bash
 git clone https://github.com/tofu-zyc/dsh-agents-hub.git
 cd dsh-agents-hub
-dsh plugin add "link:$(pwd)"
+dsh plugin --profile <your-profile> add "link:$(pwd)"
 ```
 
 Windows PowerShell：
 
 ```powershell
 git clone https://github.com/tofu-zyc/dsh-agents-hub.git
-dsh plugin add "link:$((Resolve-Path .\dsh-agents-hub).Path)"
+dsh plugin --profile <your-profile> add "link:$((Resolve-Path .\dsh-agents-hub).Path)"
 ```
 
 ---
