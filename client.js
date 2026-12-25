@@ -603,7 +603,21 @@ window.__ModuleLoader__.load({
       return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '')
     }
 
-    function renderResponsivePopover({ open, isSheet, onClose, panelRef, className, desktopStyle, role, ariaLabel, children }) {
+    function SheetCloseBtn({ onClick }) {
+      return h('button', {
+        type: 'button',
+        className: 'ca-sheet-close',
+        'aria-label': '关闭',
+        onPointerDown: (e) => { e.stopPropagation() },
+        onClick: (e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          if (typeof onClick === 'function') onClick(e)
+        },
+      }, '×')
+    }
+
+    function renderResponsivePopover({ open, isSheet, onClose, panelRef, className, desktopStyle, role, ariaLabel, sheetTitle, sheetIcon, children }) {
       if (!open) return null
       if (isSheet) {
         return ReactDOM.createPortal(
@@ -620,6 +634,13 @@ window.__ModuleLoader__.load({
               'aria-label': ariaLabel,
             },
               h('div', { className: 'ca-sheet-handle', 'aria-hidden': 'true' }),
+              sheetTitle ? h('div', { className: 'ca-sheet-top' },
+                h('div', { className: 'ca-sheet-title-wrap' },
+                  sheetIcon || null,
+                  h('span', { className: 'ca-sheet-title' }, sheetTitle),
+                ),
+                h(SheetCloseBtn, { onClick: () => { if (typeof onClose === 'function') onClose() } }),
+              ) : null,
               ...children,
             ),
           ),
@@ -1436,18 +1457,23 @@ window.__ModuleLoader__.load({
               h(AgentIcon, { runtime: activeRuntime, size: 14 }),
               h('span', { className: 'ca-perm-title' }, isCli ? `${agentInfo.name} 权限策略` : 'DSH 会话权限'),
             ),
-            isCli
-              ? h('div', { className: 'ca-scope-track', role: 'group', 'aria-label': '生效范围' },
-                  h('button', {
-                    type: 'button',
-                    className: `ca-scope-btn ${scopeMode === 'session' ? 'ca-scope-btn-on' : ''}`,
-                    onClick: () => setScopeMode('session'),
-                  }, '本会话'),
-                  h('button', {
-                    type: 'button',
-                    className: `ca-scope-btn ${scopeMode === 'default' ? 'ca-scope-btn-on' : ''}`,
-                    onClick: () => setScopeMode('default'),
-                  }, '全局默认'),
+            (isCli || isSheet)
+              ? h('div', { className: 'ca-perm-head-right' },
+                  isCli
+                    ? h('div', { className: 'ca-scope-track', role: 'group', 'aria-label': '生效范围' },
+                        h('button', {
+                          type: 'button',
+                          className: `ca-scope-btn ${scopeMode === 'session' ? 'ca-scope-btn-on' : ''}`,
+                          onClick: () => setScopeMode('session'),
+                        }, '本会话'),
+                        h('button', {
+                          type: 'button',
+                          className: `ca-scope-btn ${scopeMode === 'default' ? 'ca-scope-btn-on' : ''}`,
+                          onClick: () => setScopeMode('default'),
+                        }, '全局默认'),
+                      )
+                    : null,
+                  isSheet ? h(SheetCloseBtn, { onClick: () => setOpen(false) }) : null,
                 )
               : null,
           ),
@@ -1925,79 +1951,88 @@ window.__ModuleLoader__.load({
         desktopStyle: panelStyle,
         role: 'menu',
         ariaLabel: '切换 Agent',
+        sheetTitle: '切换 Agent',
         children: [
-          h('div', { className: 'ca-menu-sec-label' }, '本地 CLI Agent'),
-          cliAgents.length === 0
-            ? h('div', { className: 'ca-empty' }, dirState.status === 'loading' ? '正在探测本地 CLI…' : '未检测到已启用的 CLI Agent')
-            : cliAgents.map(({ runtime, agent }) => {
-                const selected = currentRuntime === runtime
-                const qCard = quotas.byRuntime[runtime]
-                const qSum = compactQuotaSummary(qCard)
-                const minPct = worstRemaining(qCard)
-                return h('button', {
-                  key: runtime,
-                  type: 'button',
-                  role: 'menuitemradio',
-                  'aria-checked': selected,
-                  disabled: busy,
-                  className: `ca-agent-opt ${selected ? 'ca-agent-opt-sel' : ''}`,
-                  onClick: () => void pickCliAgent(runtime),
-                },
-                  h(AgentIcon, { runtime, size: 15, colored: true }),
-                  h('span', { className: 'ca-agent-opt-copy' },
-                    h('span', { className: 'ca-agent-opt-head' },
-                      h('span', { className: 'ca-agent-opt-name' }, agent.name),
-                      qSum ? h('span', { className: `ca-agent-opt-quota ca-qtag-${quotaTone(minPct)}` }, qSum) : null,
-                    ),
-                    h('span', { className: 'ca-agent-opt-desc' }, agent.subtitle),
-                  ),
-                  selected ? h('span', { className: 'ca-row-check' }, h(CheckIcon)) : null,
-                )
-              }),
-
-          hasNativeModels ? h(React.Fragment, null,
-            h('div', { className: 'ca-menu-divider' }),
-            h('div', { className: 'ca-menu-sec-label ca-menu-sec-row' },
-              h('span', null, variant === 'hero' ? 'DSH 原生模式' : '切换回 DSH 原生'),
-              balance.primaryText ? h('span', { className: 'ca-menu-sec-meta' }, `余额 ${balance.primaryText}`) : null,
-            ),
-            variant === 'hero'
-              ? visiblePresets.map((preset) => {
-                  const selected = isNative && activePresetId === preset.id
-                  const info = presetLabelFor(preset)
+          h('div', { className: 'ca-agent-menu-scroll' },
+            h('div', { className: 'ca-menu-sec-label' }, '本地 CLI Agent'),
+            cliAgents.length === 0
+              ? h('div', { className: 'ca-empty' }, dirState.status === 'loading' ? '正在探测本地 CLI…' : '未检测到已启用的 CLI Agent')
+              : cliAgents.map(({ runtime, agent }) => {
+                  const selected = currentRuntime === runtime
+                  const qCard = quotas.byRuntime[runtime]
+                  const qSum = compactQuotaSummary(qCard)
+                  const minPct = worstRemaining(qCard)
                   return h('button', {
-                    key: preset.id,
+                    key: runtime,
                     type: 'button',
                     role: 'menuitemradio',
                     'aria-checked': selected,
                     disabled: busy,
                     className: `ca-agent-opt ${selected ? 'ca-agent-opt-sel' : ''}`,
-                    onClick: () => void pickNativePreset(preset.id),
+                    onClick: () => void pickCliAgent(runtime),
                   },
-                    h(AgentIcon, { runtime: 'native', size: 15, colored: selected }),
+                    h('span', { className: 'ca-agent-opt-ico' },
+                      h(AgentIcon, { runtime, size: isSheet ? 18 : 15, colored: true }),
+                    ),
                     h('span', { className: 'ca-agent-opt-copy' },
-                      h('span', { className: 'ca-agent-opt-name' }, info.name),
-                      h('span', { className: 'ca-agent-opt-desc' }, info.desc),
+                      h('span', { className: 'ca-agent-opt-head' },
+                        h('span', { className: 'ca-agent-opt-name' }, agent.name),
+                        qSum ? h('span', { className: `ca-agent-opt-quota ca-qtag-${quotaTone(minPct)}` }, qSum) : null,
+                      ),
+                      h('span', { className: 'ca-agent-opt-desc' }, agent.subtitle),
                     ),
                     selected ? h('span', { className: 'ca-row-check' }, h(CheckIcon)) : null,
                   )
-                })
-              : h('button', {
-                  type: 'button',
-                  role: 'menuitemradio',
-                  'aria-checked': isNative,
-                  disabled: busy,
-                  className: `ca-agent-opt ${isNative ? 'ca-agent-opt-sel' : ''}`,
-                  onClick: () => void pickNativePreset(activePresetId),
-                },
-                  h(AgentIcon, { runtime: 'native', size: 15, colored: isNative }),
-                  h('span', { className: 'ca-agent-opt-copy' },
-                    h('span', { className: 'ca-agent-opt-name' }, `DSH 原生（${currentPresetInfo.name}）`),
-                    h('span', { className: 'ca-agent-opt-desc' }, currentPresetInfo.desc),
+                }),
+
+            hasNativeModels ? h(React.Fragment, null,
+              h('div', { className: 'ca-menu-divider' }),
+              h('div', { className: 'ca-menu-sec-label ca-menu-sec-row' },
+                h('span', null, variant === 'hero' ? 'DSH 原生模式' : '切换回 DSH 原生'),
+                balance.primaryText ? h('span', { className: 'ca-menu-sec-meta' }, `余额 ${balance.primaryText}`) : null,
+              ),
+              variant === 'hero'
+                ? visiblePresets.map((preset) => {
+                    const selected = isNative && activePresetId === preset.id
+                    const info = presetLabelFor(preset)
+                    return h('button', {
+                      key: preset.id,
+                      type: 'button',
+                      role: 'menuitemradio',
+                      'aria-checked': selected,
+                      disabled: busy,
+                      className: `ca-agent-opt ${selected ? 'ca-agent-opt-sel' : ''}`,
+                      onClick: () => void pickNativePreset(preset.id),
+                    },
+                      h('span', { className: 'ca-agent-opt-ico' },
+                        h(AgentIcon, { runtime: 'native', size: isSheet ? 18 : 15, colored: selected }),
+                      ),
+                      h('span', { className: 'ca-agent-opt-copy' },
+                        h('span', { className: 'ca-agent-opt-name' }, info.name),
+                        h('span', { className: 'ca-agent-opt-desc' }, info.desc),
+                      ),
+                      selected ? h('span', { className: 'ca-row-check' }, h(CheckIcon)) : null,
+                    )
+                  })
+                : h('button', {
+                    type: 'button',
+                    role: 'menuitemradio',
+                    'aria-checked': isNative,
+                    disabled: busy,
+                    className: `ca-agent-opt ${isNative ? 'ca-agent-opt-sel' : ''}`,
+                    onClick: () => void pickNativePreset(activePresetId),
+                  },
+                    h('span', { className: 'ca-agent-opt-ico' },
+                      h(AgentIcon, { runtime: 'native', size: isSheet ? 18 : 15, colored: isNative }),
+                    ),
+                    h('span', { className: 'ca-agent-opt-copy' },
+                      h('span', { className: 'ca-agent-opt-name' }, `DSH 原生（${currentPresetInfo.name}）`),
+                      h('span', { className: 'ca-agent-opt-desc' }, currentPresetInfo.desc),
+                    ),
+                    isNative ? h('span', { className: 'ca-row-check' }, h(CheckIcon)) : null,
                   ),
-                  isNative ? h('span', { className: 'ca-row-check' }, h(CheckIcon)) : null,
-                ),
-          ) : null,
+            ) : null,
+          ),
         ],
       })
 
@@ -2322,9 +2357,10 @@ window.__ModuleLoader__.load({
         children: [
           // Clean scoped header (no duplicate Agent tabs!)
           h('div', { className: 'ca-picker-head' },
-            h(AgentIcon, { runtime: activeAgentKey, size: 14, colored: true }),
+            h(AgentIcon, { runtime: activeAgentKey, size: isSheet ? 16 : 14, colored: true }),
             h('span', { className: 'ca-picker-head-title' }, `${currentAgent.name} 模型`),
             h('span', { className: 'ca-picker-head-count' }, String(totalScopedModels)),
+            isSheet ? h(SheetCloseBtn, { onClick: () => setOpen(false) }) : null,
           ),
 
           totalScopedModels > 4 ? h('div', { className: 'ca-search-wrap' },
@@ -2559,17 +2595,20 @@ window.__ModuleLoader__.load({
                 ? h('span', { className: 'ca-qcard-plan' }, activeCard.plan)
                 : null,
             ),
-            h('button', {
-              type: 'button',
-              className: 'ca-refresh-btn',
-              disabled: isRefreshing,
-              onClick: () => {
-                if (isNative) void balanceStore.load(true)
-                else void quotaStore.load(true)
+            h('div', { className: 'ca-quota-head-actions' },
+              h('button', {
+                type: 'button',
+                className: 'ca-refresh-btn',
+                disabled: isRefreshing,
+                onClick: () => {
+                  if (isNative) void balanceStore.load(true)
+                  else void quotaStore.load(true)
+                },
               },
-            },
-              h(RefreshIcon, { spinning: isRefreshing }),
-              h('span', null, '刷新'),
+                h(RefreshIcon, { spinning: isRefreshing }),
+                h('span', null, '刷新'),
+              ),
+              isSheet ? h(SheetCloseBtn, { onClick: () => setOpen(false) }) : null,
             ),
           ),
 
@@ -2607,27 +2646,24 @@ window.__ModuleLoader__.load({
       })
 
       // Collapsed pill label for current agent only
-      let pillContent
+      let pillLabel
+      let pillBar = null
       if (isNative) {
-        const label = balance.primaryText
+        pillLabel = balance.primaryText
           ? `余额 ${balance.primaryText}`
           : (balance.status === 'loading' ? '查询余额…' : 'DSH 余额')
-        pillContent = h('span', { className: 'ca-dock-text' }, label)
       } else if (summaryText) {
-        pillContent = h(React.Fragment, null,
-          h('span', { className: 'ca-dock-text' }, summaryText),
-          primaryWindow ? h('span', { className: 'ca-mini-bar' },
-            h('span', {
-              className: `ca-mini-fill ca-qbar-fill-${pillTone}`,
-              style: { width: `${Math.max(4, primaryWindow.remainingPercent)}%` },
-            }),
-          ) : null,
-        )
+        pillLabel = summaryText
+        pillBar = primaryWindow ? h('span', { className: 'ca-mini-bar' },
+          h('span', {
+            className: `ca-mini-fill ca-qbar-fill-${pillTone}`,
+            style: { width: `${Math.max(4, primaryWindow.remainingPercent)}%` },
+          }),
+        ) : null
       } else {
-        const planText = activeCard?.plan && activeCard.plan !== activeCard.name
+        pillLabel = activeCard?.plan && activeCard.plan !== activeCard.name
           ? `${activeCard.name} · ${activeCard.plan}`
           : (activeCard?.name || AGENTS[activeRuntime]?.name || '订阅额度')
-        pillContent = h('span', { className: 'ca-dock-text' }, planText)
       }
 
       return h('span', { className: 'ca-dock-anchor', 'data-cli-agents-quota': prefer === 'bottom' ? 'hero' : 'dock' },
@@ -2647,8 +2683,14 @@ window.__ModuleLoader__.load({
             }
           },
         },
-          h(AgentIcon, { runtime: activeRuntime || 'native', size: 13 }),
-          pillContent,
+          h('span', { className: 'ca-dock-pill-main' },
+            h(AgentIcon, { runtime: activeRuntime || 'native', size: 13 }),
+            h('span', { className: 'ca-dock-text' }, pillLabel),
+          ),
+          pillBar,
+          isSheet && prefer === 'bottom'
+            ? h('span', { className: 'ca-dock-hero-chev', 'aria-hidden': 'true' }, '›')
+            : null,
         ),
         popover,
       )
@@ -2746,8 +2788,11 @@ window.__ModuleLoader__.load({
               h(CoinIcon, { size: 15 }),
               h('span', { className: 'ca-quota-title' }, '本次会话消耗'),
             ),
-            h('span', { className: 'ca-cost-hero' },
-              hasCredits ? formatCredits(totals.creditsUsed) : (hasPriced ? formatUsd(totals.estimatedUsd) : '未定价')),
+            h('div', { className: 'ca-quota-head-actions' },
+              h('span', { className: 'ca-cost-hero' },
+                hasCredits ? formatCredits(totals.creditsUsed) : (hasPriced ? formatUsd(totals.estimatedUsd) : '未定价')),
+              isSheet ? h(SheetCloseBtn, { onClick: () => setOpen(false) }) : null,
+            ),
           ),
 
           h('div', { className: 'ca-cost-rows' },
@@ -2962,47 +3007,47 @@ window.__ModuleLoader__.load({
                 ? (item.enabled ? 'ok' : 'muted')
                 : (item.enabled ? 'warn' : 'muted')
               return h('div', { key: item.id, className: `ca-rt-row ${!item.enabled ? 'ca-rt-row-off' : ''}` },
-                h('div', { className: 'ca-rt-main' },
-                  h('div', { className: 'ca-rt-left' },
-                    h(AgentIcon, { runtime: item.id, size: 16 }),
-                    h('div', { className: 'ca-rt-copy' },
-                      h('div', { className: 'ca-rt-title-line' },
-                        h('span', { className: 'ca-rt-name' }, info.name),
-                        h('span', { className: `ca-rt-badge ca-rt-badge-${statusTone}` }, statusLabel),
-                      ),
-                      h('span', { className: 'ca-rt-path', title: item.resolvedPath || item.customCommand || item.defaultCommand },
-                        item.resolvedPath
-                          ? item.resolvedPath
-                          : (item.customCommand
-                              ? `自定义路径：${item.customCommand}（未找到）`
-                              : `默认命令：${item.defaultCommand}（点击“配置路径”可指定可执行文件）`)),
+                h('div', { className: 'ca-rt-top' },
+                  h('div', { className: 'ca-rt-id' },
+                    h('span', { className: 'ca-rt-ico-well' },
+                      h(AgentIcon, { runtime: item.id, size: 16 }),
+                    ),
+                    h('div', { className: 'ca-rt-title-line' },
+                      h('span', { className: 'ca-rt-name' }, info.name),
+                      h('span', { className: `ca-rt-badge ca-rt-badge-${statusTone}` }, statusLabel),
                     ),
                   ),
-                  h('div', { className: 'ca-rt-actions' },
-                    h('button', {
-                      type: 'button',
-                      className: 'ca-rt-path-btn',
-                      disabled: isSaving,
-                      onClick: () => {
-                        if (isEditing) {
-                          setEditingCmdId(null)
-                          setCmdDraft('')
-                        } else {
-                          setEditingCmdId(item.id)
-                          setCmdDraft(item.customCommand || '')
-                        }
-                      },
-                    }, isEditing ? '收起' : (item.customCommand ? '修改路径' : '配置路径')),
-                    h('button', {
-                      type: 'button',
-                      role: 'switch',
-                      'aria-checked': Boolean(item.enabled),
-                      'aria-label': `${item.enabled ? '停用' : '接入'} ${info.name}`,
-                      disabled: isSaving,
-                      className: `ca-switch ${item.enabled ? 'ca-switch-on' : ''}`,
-                      onClick: () => void handleToggleRuntime(item),
-                    }, h('span', { className: 'ca-switch-thumb' })),
-                  ),
+                  h('button', {
+                    type: 'button',
+                    role: 'switch',
+                    'aria-checked': Boolean(item.enabled),
+                    'aria-label': `${item.enabled ? '停用' : '接入'} ${info.name}`,
+                    disabled: isSaving,
+                    className: `ca-switch ${item.enabled ? 'ca-switch-on' : ''}`,
+                    onClick: () => void handleToggleRuntime(item),
+                  }, h('span', { className: 'ca-switch-thumb' })),
+                ),
+                h('div', { className: 'ca-rt-subrow' },
+                  h('span', { className: 'ca-rt-path', title: item.resolvedPath || item.customCommand || item.defaultCommand },
+                    item.resolvedPath
+                      ? item.resolvedPath
+                      : (item.customCommand
+                          ? `自定义路径：${item.customCommand}（未找到）`
+                          : `默认命令：${item.defaultCommand}（点击“配置路径”可指定可执行文件）`)),
+                  h('button', {
+                    type: 'button',
+                    className: 'ca-rt-path-btn',
+                    disabled: isSaving,
+                    onClick: () => {
+                      if (isEditing) {
+                        setEditingCmdId(null)
+                        setCmdDraft('')
+                      } else {
+                        setEditingCmdId(item.id)
+                        setCmdDraft(item.customCommand || '')
+                      }
+                    },
+                  }, isEditing ? '收起' : (item.customCommand ? '修改路径' : '配置路径')),
                 ),
                 isEditing ? h('div', { className: 'ca-rt-editor' },
                   h('input', {
@@ -3992,86 +4037,315 @@ window.__ModuleLoader__.load({
 .ca-link-btn{border:none;background:transparent;color:inherit;text-decoration:underline;cursor:pointer;font:inherit;font-weight:500}
 .ca-plugin-tool-chips{display:flex;flex-wrap:wrap;gap:5px}
 
+/* Desktop-neutral helper wrappers for redesigned mobile UI */
+.ca-agent-menu-scroll{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+.ca-agent-opt-ico{display:contents}
+.ca-dock-pill-main{display:inline-flex;align-items:center;gap:6px;min-width:0;flex:0 1 auto}
+.ca-dock-hero-chev{display:none;flex:none;color:var(--dsw-alias-label-tertiary);font-size:15px;line-height:1;margin-left:4px}
+.ca-quota-head-actions{display:inline-flex;align-items:center;gap:6px;flex:none}
+.ca-perm-head-right{display:inline-flex;align-items:center;gap:6px;flex:none}
+.ca-rt-top{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0}
+.ca-rt-id{display:flex;align-items:center;gap:9px;min-width:0;flex:1}
+.ca-rt-ico-well{display:inline-flex;align-items:center;justify-content:center;flex:none}
+.ca-rt-subrow{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-left:25px;min-width:0}
+.ca-sheet-top{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:2px 16px 10px;border-bottom:0.5px solid var(--dsw-alias-border-l1);margin-bottom:4px;flex:none}
+.ca-sheet-title-wrap{display:inline-flex;align-items:center;gap:8px;min-width:0}
+.ca-sheet-title{font-size:15px;font-weight:600;color:var(--dsw-alias-label-primary)}
+.ca-sheet-close{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:none;border-radius:999px;background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.1));color:var(--dsw-alias-label-secondary);font-size:18px;line-height:1;cursor:pointer;flex:none;transition:background .12s ease,color .12s ease}
+.ca-sheet-close:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+
 /* Mobile Responsive & Bottom Sheet Adaptation */
 @keyframes ca-fade-in{from{opacity:0}to{opacity:1}}
 @keyframes ca-sheet-up{from{transform:translateY(100%)}to{transform:translateY(0)}}
-.ca-sheet-backdrop{position:fixed;inset:0;z-index:1190;background:rgba(0,0,0,.38);backdrop-filter:blur(2px);-webkit-backdrop-filter:blur(2px);animation:ca-fade-in .14s ease;touch-action:none}
-.ca-bottom-sheet{position:fixed !important;left:0 !important;right:0 !important;top:auto !important;bottom:0 !important;width:100% !important;max-width:100vw !important;max-height:min(78dvh,calc(100dvh - 56px)) !important;border-radius:16px 16px 0 0 !important;padding-bottom:max(12px,env(safe-area-inset-bottom)) !important;z-index:1200;box-sizing:border-box;animation:ca-sheet-up .18s cubic-bezier(.22,1,.36,1)}
-.ca-sheet-handle{width:36px;height:4px;border-radius:999px;background:var(--dsw-alias-border-l3,rgba(128,128,128,.35));margin:4px auto 8px;flex:none}
+.ca-sheet-backdrop{position:fixed;inset:0;z-index:1190;background:rgba(0,0,0,.4);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);animation:ca-fade-in .16s ease;touch-action:none}
+.ca-bottom-sheet{position:fixed !important;left:0 !important;right:0 !important;top:auto !important;bottom:0 !important;width:100% !important;max-width:100vw !important;max-height:min(82dvh,calc(100dvh - 48px)) !important;border-radius:20px 20px 0 0 !important;border-top:0.5px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l1)) !important;padding:0 0 max(16px,env(safe-area-inset-bottom)) 0 !important;box-shadow:0 -10px 36px rgba(0,0,0,.18),0 0 0 0.5px var(--dsw-alias-border-l1) !important;z-index:1200;box-sizing:border-box;animation:ca-sheet-up .22s cubic-bezier(.22,1,.36,1)}
+.ca-sheet-handle{width:40px;height:4px;border-radius:999px;background:var(--dsw-alias-border-l3,rgba(128,128,128,.35));margin:9px auto 8px;flex:none}
 
 /* Honor DSH composer compact CSS custom property when the row runs out of space */
-.ca-trigger-model{display:var(--dsh-composer-model-text-display,inline-block)}
+.ca-trigger-model{display:var(--dsh-composer-model-text-display,inline-block);min-width:0;flex:0 1 auto}
 .ca-trigger-effort{display:var(--dsh-composer-model-text-display,inline-block)}
 .ca-trigger-advisor{display:var(--dsh-composer-model-text-display,inline-block)}
 
 @container (max-width: 460px){
   .ca-perm-trigger-label{display:none}
-  .ca-perm-trigger{padding:0 5px 0 6px;max-width:none}
+  .ca-perm-trigger{height:32px;padding:0 7px 0 8px;gap:3px;border-radius:999px;background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.07));max-width:none}
   .ca-trigger-effort,.ca-trigger-advisor{display:none}
-  .ca-trigger{max-width:128px;padding:0 5px 0 6px}
+  .ca-trigger{height:32px;max-width:clamp(116px,52cqi,192px);padding:0 8px 0 9px;gap:4px;border-radius:999px;background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.07));font-size:12.5px}
 }
 
 @media (max-width: 640px),(pointer: coarse){
-  .ca-agent-opt,.ca-model-row,.ca-perm-opt{min-height:44px;padding:9px 10px}
-  .ca-effort-pill{height:30px;padding:0 11px;font-size:12.5px}
+  .ca-agent-opt,.ca-model-row,.ca-perm-opt{min-height:46px;padding:10px 12px}
+  .ca-effort-pill{height:34px;padding:0 12px;font-size:13px}
   .ca-search-input,.ca-rt-input,.ca-advisor-select{font-size:16px}
 }
 
 @media (max-width: 640px){
-  /* Hero workspace row: wrap cleanly into Row 1 (workspace + agent) and Row 2 (worktree + quota/balance) */
+  /* Hero unified context deck — aligned edge-to-edge with composer card */
   :has(> [data-slot="conversation.hero.agentPreset"]){
+    flex:0 0 auto !important;
+    height:auto !important;
+    min-height:max-content !important;
+    margin:10px var(--dsh-composer-side-clearance,16px) 2px !important;
+    padding:0 !important;
+    gap:0 !important;
     flex-wrap:wrap !important;
-    row-gap:4px !important;
-    column-gap:6px !important;
-    padding-left:14px !important;
-    padding-right:14px !important;
+    align-items:stretch !important;
+    border-radius:16px !important;
+    border:0.5px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l1)) !important;
+    background:var(--dsw-alias-bg-layer-1,var(--dsw-specific-input-major,#fff)) !important;
+    box-shadow:0 1px 3px rgba(0,0,0,.03),0 4px 12px rgba(0,0,0,.02) !important;
+    overflow:clip !important;
+  }
+  :has(> [data-slot="conversation.hero.agentPreset"]) > button{
+    flex:1 1 0 !important;
+    min-width:0 !important;
+    max-width:none !important;
+    height:42px !important;
+    padding:0 8px 0 13px !important;
+    border-radius:0 !important;
+    justify-content:flex-start !important;
+    font-size:13.5px !important;
+    font-weight:500 !important;
   }
   :has(> [data-slot="conversation.hero.agentPreset"]) > [data-slot="conversation.hero.agentPreset"] > .ca-agent-anchor{
-    margin-left:auto;
-    max-width:48%;
+    flex:0 1 auto !important;
+    max-width:54% !important;
+    margin-left:auto !important;
+    padding:6px 8px 6px 4px !important;
+    align-self:center;
+  }
+  .ca-hero-agent-btn{
+    height:30px;
+    max-width:100%;
+    padding:0 9px 0 10px;
+    border-radius:999px;
+    background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.08));
+    border:0.5px solid var(--dsw-alias-border-l1);
+    font-size:12.5px;
+    font-weight:500;
+    gap:5px;
   }
   :has(> [data-slot="conversation.hero.options"]){
     flex:1 1 100% !important;
+    width:100% !important;
+    box-sizing:border-box !important;
+    margin-left:0 !important;
+    padding:6px 10px !important;
+    border-top:0.5px solid var(--dsw-alias-border-l1) !important;
+    background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.035)) !important;
+    display:flex !important;
     flex-wrap:wrap !important;
     align-items:center !important;
     justify-content:space-between !important;
-    margin-left:0 !important;
-    gap:4px 8px !important;
+    gap:6px 8px !important;
+    min-height:36px !important;
     max-width:100% !important;
   }
-  /* Active conversation composer dock: wrap cleanly instead of overflowing horizontally */
-  :has(> [data-slot="conversation.composer.dock"]){
-    flex-wrap:wrap !important;
-    row-gap:2px !important;
-    column-gap:8px !important;
-    justify-content:center !important;
-    padding-left:8px !important;
-    padding-right:8px !important;
+  /* Override DSH WorktreeToggle @media (max-width: 600px) column stack */
+  :has(> [data-slot="conversation.hero.options"]) [data-forge-worktree]{
+    display:inline-flex !important;
+    flex-direction:row !important;
+    align-items:center !important;
+    flex-wrap:nowrap !important;
+    gap:4px !important;
+    min-width:0 !important;
+    flex:0 1 auto !important;
+    max-width:100% !important;
   }
-  .ca-header-badge{max-width:108px;padding:0 5px 0 6px;font-size:12px}
-  .ca-hero-agent-btn{max-width:100%;padding:0 5px 0 6px;font-size:12.5px}
-  .ca-dock-pill{padding:2px 5px;gap:4px;max-width:100%}
-  .ca-dock-text{max-width:138px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px}
-  .ca-tool-head{flex-wrap:wrap;row-gap:4px;padding:7px 9px}
+  :has(> [data-slot="conversation.hero.options"]) [data-forge-worktree] [data-forge-current-branch],
+  :has(> [data-slot="conversation.hero.options"]) [data-forge-worktree] [data-forge-base-branch]{
+    height:24px !important;
+    padding:0 7px !important;
+    max-width:96px !important;
+    border-radius:6px !important;
+    background:var(--dsw-alias-bg-layer-1,#fff) !important;
+    border:0.5px solid var(--dsw-alias-border-l1) !important;
+    font-size:12px !important;
+    gap:4px !important;
+    box-sizing:border-box !important;
+  }
+  :has(> [data-slot="conversation.hero.options"]) [data-forge-worktree] label{
+    height:24px !important;
+    padding:0 4px !important;
+    font-size:12px !important;
+    gap:5px !important;
+    flex:none !important;
+  }
+  /* Hero quota/balance pill: compact capsule alongside Worktree */
+  :has(> [data-slot="conversation.hero.options"]) [data-cli-agents-quota="hero"]{
+    margin-left:auto;
+    flex:0 1 auto;
+  }
+  :has(> [data-slot="conversation.hero.options"]) [data-cli-agents-quota="hero"] .ca-dock-pill{
+    height:24px;
+    padding:0 8px;
+    border-radius:999px;
+    background:var(--dsw-alias-bg-layer-1,#fff);
+    border:0.5px solid var(--dsw-alias-border-l1);
+    font-size:11.5px;
+    gap:5px;
+  }
+  :has(> [data-slot="conversation.hero.options"]) [data-cli-agents-quota="hero"] .ca-dock-pill-main{
+    gap:5px;
+  }
+  /* Hero quota/balance strip when NO Worktree is present: full-width clean row */
+  :has(> [data-slot="conversation.hero.options"]):not(:has([data-forge-worktree])) [data-cli-agents-quota="hero"]{
+    width:100%;
+    margin-left:0;
+    flex:1 1 100%;
+  }
+  :has(> [data-slot="conversation.hero.options"]):not(:has([data-forge-worktree])) [data-cli-agents-quota="hero"] .ca-dock-pill{
+    width:100%;
+    justify-content:space-between;
+    background:transparent;
+    border:none;
+    padding:0 2px;
+    height:24px;
+    font-size:12px;
+  }
+  :has(> [data-slot="conversation.hero.options"]):not(:has([data-forge-worktree])) [data-cli-agents-quota="hero"] .ca-dock-hero-chev{
+    display:inline-flex;
+  }
+
+  /* Composer card polish & eliminate empty hero phantom scrollbar */
+  [data-composer-card]{
+    border-radius:20px !important;
+    padding-top:10px !important;
+  }
+  [data-content-phase="hero"] [data-composer-card] [data-input-scroll] [contenteditable]{
+    min-height:60px !important;
+  }
+  [data-content-phase="hero"] [data-composer-card] [data-input-scroll]:has([data-composer-placeholder]){
+    overflow-y:hidden !important;
+  }
+
+  /* Active conversation header pill & single-row scrollable telemetry dock */
+  .ca-header-badge{
+    height:28px;
+    max-width:124px;
+    padding:0 8px 0 7px;
+    border-radius:999px;
+    background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.08));
+    border:0.5px solid var(--dsw-alias-border-l1);
+    font-size:12px;
+    font-weight:500;
+    gap:4px;
+  }
+  [data-composer-dock],
+  :has(> [data-slot="conversation.composer.dock"]){
+    flex-wrap:nowrap !important;
+    justify-content:flex-start !important;
+    overflow-x:auto !important;
+    overflow-y:hidden !important;
+    scrollbar-width:none !important;
+    -webkit-overflow-scrolling:touch !important;
+    width:100% !important;
+    max-width:100% !important;
+    box-sizing:border-box !important;
+    gap:6px !important;
+    padding:6px 2px 2px !important;
+  }
+  [data-composer-dock]::-webkit-scrollbar,
+  :has(> [data-slot="conversation.composer.dock"])::-webkit-scrollbar{
+    display:none !important;
+  }
+  [data-composer-dock] > *,
+  [data-composer-dock] [data-slot="conversation.composer.dock"],
+  [data-composer-dock] [data-slot="conversation.composer.dock"] > *,
+  [data-composer-dock] [data-composer-stat],
+  [data-composer-dock] .ca-dock-anchor,
+  [data-composer-dock] .ca-dock-pill,
+  [data-composer-dock] .ca-dock-text,
+  :has(> [data-slot="conversation.composer.dock"]) > *{
+    flex:0 0 auto !important;
+    white-space:nowrap !important;
+    max-width:none !important;
+  }
+  [data-composer-dock] .ca-dock-pill{
+    height:24px;
+    padding:0 8px;
+    border-radius:999px;
+    background:var(--dsw-alias-bg-layer-1,rgba(128,128,128,.06));
+    border:0.5px solid var(--dsw-alias-border-l1);
+    gap:4px;
+    max-width:none;
+  }
+  [data-composer-dock] [data-composer-stat] > button,
+  [data-composer-dock] [data-composer-stat] > span{
+    white-space:nowrap !important;
+    max-width:none !important;
+  }
+  .ca-dock-pill{padding:2px 6px;gap:4px;max-width:100%}
+  .ca-dock-text{max-width:168px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px}
+
+  /* Native-grade Bottom Sheets */
+  .ca-bottom-sheet.ca-agent-menu{padding-left:0 !important;padding-right:0 !important;overflow:hidden !important}
+  .ca-bottom-sheet .ca-sheet-top{position:sticky;top:0;z-index:2;background:var(--dsw-menu-surface-fill,var(--dsw-alias-bg-layer-1,#fff))}
+  .ca-bottom-sheet .ca-sheet-close{position:relative;z-index:3}
+  .ca-bottom-sheet .ca-menu-sec-label{padding:10px 16px 6px;font-size:11.5px}
+  .ca-bottom-sheet .ca-menu-divider{margin:6px 16px}
+  .ca-bottom-sheet .ca-agent-opt{min-height:52px;margin:1px 8px;width:calc(100% - 16px);padding:8px 10px;border-radius:12px;gap:12px}
+  .ca-bottom-sheet .ca-agent-opt-ico{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;border-radius:9px;background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.09));flex:none}
+  .ca-bottom-sheet .ca-agent-opt-sel{background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#4d6bfe) 9%,transparent)}
+  .ca-bottom-sheet .ca-agent-opt-name{font-size:14px;font-weight:500}
+  .ca-bottom-sheet .ca-agent-opt-desc{font-size:12px}
+
+  .ca-bottom-sheet.ca-picker-panel{padding-left:0 !important;padding-right:0 !important}
+  .ca-bottom-sheet .ca-picker-head{padding:4px 16px 10px;border-bottom:0.5px solid var(--dsw-alias-border-l1);gap:8px}
+  .ca-bottom-sheet .ca-picker-head-title{font-size:15px;font-weight:600;color:var(--dsw-alias-label-primary)}
+  .ca-bottom-sheet .ca-picker-head-count{margin-left:auto;margin-right:2px;font-size:12px}
+  .ca-bottom-sheet .ca-search-wrap{margin:10px 14px 6px;padding:8px 12px;border-bottom:none;border-radius:10px;background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.09))}
+  .ca-bottom-sheet .ca-model-list{padding:4px 8px 8px}
+  .ca-bottom-sheet .ca-model-row{min-height:46px;padding:9px 12px;border-radius:12px}
+  .ca-bottom-sheet .ca-model-row-hl:not(.ca-model-row-selected){background:transparent}
+  .ca-bottom-sheet .ca-model-row-selected{background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#4d6bfe) 9%,transparent)}
+  .ca-bottom-sheet .ca-effort-bar{padding:10px 14px 4px}
+  .ca-bottom-sheet .ca-effort-pills{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:4px;padding:3px;border-radius:10px}
+  .ca-bottom-sheet .ca-effort-pill{height:34px;border-radius:8px;padding:0 6px;text-align:center}
+
+  .ca-bottom-sheet.ca-perm-panel{padding-left:14px !important;padding-right:14px !important}
+  .ca-bottom-sheet .ca-perm-head{padding:2px 2px 10px;border-bottom:0.5px solid var(--dsw-alias-border-l1);margin-bottom:8px;flex-wrap:wrap;gap:8px}
+  .ca-bottom-sheet .ca-perm-title{font-size:15px}
+  .ca-bottom-sheet .ca-scope-btn{height:28px;padding:0 10px;font-size:12px;border-radius:7px}
+  .ca-bottom-sheet .ca-perm-list{gap:6px}
+  .ca-bottom-sheet .ca-perm-opt{min-height:50px;padding:10px 12px;border-radius:12px;border:0.5px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.03))}
+  .ca-bottom-sheet .ca-perm-opt-sel{border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary,#4d6bfe) 45%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#4d6bfe) 8%,transparent)}
+  .ca-bottom-sheet .ca-perm-matrix .ca-effort-pills{display:flex;flex-wrap:wrap;gap:4px}
+
+  .ca-bottom-sheet.ca-quota-panel{padding:0 16px max(16px,env(safe-area-inset-bottom)) 16px !important}
+  .ca-bottom-sheet .ca-quota-head{padding:2px 0 10px;margin-bottom:12px;border-bottom:0.5px solid var(--dsw-alias-border-l1)}
+  .ca-bottom-sheet .ca-quota-title{font-size:15px}
+  .ca-bottom-sheet .ca-cost-hero{font-size:18px;font-weight:700}
+  .ca-bottom-sheet .ca-qbar-track{height:6px}
+  .ca-bottom-sheet .ca-qcard-ext-link{height:36px;padding:0 12px;border-radius:10px;font-size:12.5px}
+
+  /* Hub orchestration tool cards */
+  .ca-tool-head{flex-wrap:wrap;row-gap:4px;padding:8px 10px}
   .ca-tool-summary{order:3;flex:1 1 100%}
   .ca-tool-right{margin-left:auto}
-  .ca-tool-open-btn{height:26px;padding:0 9px;font-size:11.5px}
-  .ca-set-head{flex-direction:column;align-items:stretch;gap:8px}
-  .ca-set-head-actions{display:flex;justify-content:flex-start}
-  .ca-set-card{padding:13px 14px;border-radius:12px}
+  .ca-tool-open-btn{height:28px;padding:0 10px;font-size:12px;border-radius:8px}
+
+  /* Settings -> Agent 管理 mobile polish */
+  .ca-set-head{flex-direction:column;align-items:stretch;gap:10px}
+  .ca-set-head-actions{display:flex;width:100%}
+  .ca-set-refresh{width:100%;height:38px;border-radius:10px;justify-content:center;font-size:13px;font-weight:500}
+  .ca-set-card{padding:14px;border-radius:14px}
   .ca-set-card-head{flex-wrap:wrap;gap:6px}
-  .ca-rt-main{flex-wrap:wrap;row-gap:8px}
-  .ca-rt-left{flex:1 1 100%;min-width:0}
-  .ca-rt-actions{width:100%;justify-content:flex-end;margin-left:0}
+  .ca-rt-list{gap:8px;margin-top:4px}
+  .ca-rt-row,.ca-rt-row:first-child{padding:11px 12px;border-radius:12px;border:0.5px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.04))}
+  .ca-rt-ico-well{width:30px;height:30px;border-radius:8px;background:var(--dsw-alias-bg-layer-1,#fff);border:0.5px solid var(--dsw-alias-border-l1)}
+  .ca-rt-title-line{flex-wrap:wrap;gap:3px 6px}
+  .ca-rt-subrow{padding-left:0;gap:8px}
+  .ca-rt-path{flex:1;min-width:0}
   .ca-rt-editor{padding-left:0;flex-wrap:wrap}
-  .ca-rt-input{flex:1 1 100%;height:36px}
-  .ca-rt-save-btn,.ca-rt-path-btn{height:32px}
+  .ca-rt-input{flex:1 1 100%;height:38px;border-radius:9px}
+  .ca-rt-save-btn,.ca-rt-path-btn{height:30px;border-radius:8px}
   .ca-agent-usage-row{flex-wrap:wrap;gap:6px}
   .ca-set-perm-head{flex-wrap:wrap;gap:6px}
   .ca-set-advisor-row{flex-direction:column;align-items:stretch;gap:6px}
   .ca-advisor-bar{flex-wrap:wrap;gap:6px}
   .ca-perm-flag{max-width:100%}
-  .ca-advisor-select{flex:0 0 auto;max-width:100% !important;width:100%;box-sizing:border-box;height:34px}
+  .ca-advisor-select{flex:0 0 auto;max-width:100% !important;width:100%;box-sizing:border-box;height:38px;border-radius:8px}
   .ca-perm-foot{flex-wrap:wrap;gap:6px}
 }
 
