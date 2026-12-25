@@ -241,6 +241,17 @@ test('client.js registers all 4 UI slots cleanly inside a simulated browser modu
     'tool.call.toolview',
     'tool.call.toolview',
     'tool.call.toolview',
+    // 10 built-in AI Browser tool cards (`browser_*`)
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
   ])
   assert.equal(registered[0].opts.priority, -10)
   assert.equal(registered[1].opts.priority, -10)

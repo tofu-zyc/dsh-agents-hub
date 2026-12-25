@@ -32,8 +32,9 @@
 - **原生权限策略**：输入框左下角权限菜单按当前 Agent 动态切换原生模式（Codex 沙箱×审批矩阵、ACP modes、CLI `--permission-mode` 等），支持单会话覆盖与全局默认。
 - **实时「插话」（Mid-Turn Steering）**：支持在 Agent 执行途中直接发送消息插话（以及通过 `hub_message` 向运行中的子智能体实时插话）；Codex 与 Pi 走原生热插话通道（`turn/steer` / `pi --mode rpc`），ACP / ZCode / Claude / Qoder 走同会话热中断续发。
 - **DSH 原生活动子代理编排**：内置 `dsh-hub` 本地 HTTP MCP 服务，提供 `hub_list_agents`、`hub_delegate`（同步 / 异步并行 / Git Worktree 隔离）、`hub_wait`、`hub_message`、`hub_team_tasks`，委派出的子任务直接以 DSH 活动子会话展示。
+- **内置 AI 浏览器（Chromium CDP + 60 FPS 虚拟鼠标动效）**：零额外下载，直接复用本机 Chrome / Edge / Chromium（后台 `--headless=new` 运行，兼容无桌面 Linux / Docker 与远程手机端，不抢占桌面鼠标）；通过 `dsh__*` 工具桥自动共享给 DSH 原生与全部 10 个 CLI Agent（`browser_open` / `browser_snapshot` / `browser_click` / `browser_type` / `browser_press` / `browser_scroll` / `browser_screenshot` / `browser_tabs` / `browser_inspect` / `browser_wait_for_human`）。右侧栏 **「AI 浏览器」** 实时投屏并叠加 60 FPS 弧线光标、目标聚焦框、点击波纹、滚动提示与扫描光束，遇到登录/验证码可直接点触接管并「已完成，继续」。
 - **DSH 插件工具与 MCP 双向共享**：所有接入的外部 CLI Agent 可直接调用 DSH 内置/第三方插件工具与 MCP Manager 工具（直接暴露为 `dsh__*` 并支持 `dsh_list_tools` / `dsh_call_tool`，经 DSH `ToolExecutionPipeline` 执行）。
-- **移动端与窄屏适配**：窄屏（`<= 640px`）下 Agent/模型/权限/额度/计费弹层自动切换为底部抽屉，输入栏按容器宽度自动收起文字并优化触控热区。
+- **移动端与窄屏适配**：窄屏（`<= 640px`）下 Agent/模型/权限/额度/计费弹层自动切换为底部抽屉，Hero 区升级为统一上下文卡片，活动会话底栏为单行横向胶囊条。
 - **实时额度、实扣积分与 API 等效费用**：会话底栏展示当前会话 Token、缓存命中率、API 等效美元与实扣积分；设置页汇总今日与累计明细。
 - **多轮持久续聊与交付产物**：跨轮次绑定外部会话 ID，跨 Agent 切换自动注入上下文交接，完成文件产出后自动呈递 DSH 交付产物卡片。
 
@@ -124,7 +125,7 @@ dsh plugin --profile <your-profile> add "link:$((Resolve-Path .\dsh-agents-hub).
 npm test
 ```
 
-要求 Node.js >= 20 与 DeepSeek Harness `>=0.2.0-rc.2 <0.5.0-0`。
+要求 Node.js >= 22（内置 AI 浏览器使用 Node 原生 `WebSocket` 与 `fetch`）与 DeepSeek Harness `>=0.2.0-rc.2 <0.5.0-0`。
 
 ---
 

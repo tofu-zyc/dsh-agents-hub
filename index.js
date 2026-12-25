@@ -37,6 +37,7 @@ import {
 import { HubMcpServer } from './hub-mcp.js'
 import { createHubOrchestrator } from './orchestrator.js'
 import { PermissionStore } from './permissions.js'
+import { AiBrowserManager } from './browser-engine.js'
 
 export const name = 'dsh-agents-hub'
 
@@ -120,7 +121,7 @@ export function resolveSessionRuntime(ctx, agent, modelSelection, bindingProject
  * runtime metadata to the browser UI.
  */
 export class CliAgentsService extends TypertRemoteService {
-  constructor(ctx, getEnabledRuntimes, getCommand, ledger, getMcpToolsInfo, permissionStore, syncRuntimes) {
+  constructor(ctx, getEnabledRuntimes, getCommand, ledger, getMcpToolsInfo, permissionStore, syncRuntimes, browserManager) {
     super(ctx, 'cliAgents')
     this.getEnabledRuntimes = getEnabledRuntimes
     this.getCommand = getCommand
@@ -128,6 +129,7 @@ export class CliAgentsService extends TypertRemoteService {
     this.getMcpToolsInfo = getMcpToolsInfo
     this.permissionStore = permissionStore
     this.syncRuntimes = syncRuntimes
+    this.browserManager = browserManager
     this.quotaCache = null
     this.quotaCacheTime = 0
     this.quotaInflight = null
@@ -256,12 +258,64 @@ export class CliAgentsService extends TypertRemoteService {
     })
     return this.permissions()
   }
+
+  // ── Built-in AI Browser RPCs ──────────────────────────────────────────────
+
+  browserStatus() {
+    if (!this.browserManager) {
+      return { running: false, installed: false, tabs: [], config: {}, stateSeq: 0, frameSeq: 0, eventSeq: 0 }
+    }
+    return this.browserManager.status()
+  }
+
+  async browserPoll(lastFrameSeq, lastEventSeq, lastStateSeq, waitMs, includeFrame) {
+    if (!this.browserManager) {
+      return { status: this.browserStatus(), frame: null, events: [] }
+    }
+    return this.browserManager.poll({
+      lastFrameSeq: Number(lastFrameSeq) || 0,
+      lastEventSeq: Number(lastEventSeq) || 0,
+      lastStateSeq: Number(lastStateSeq) || 0,
+      waitMs: waitMs === undefined ? 1200 : Number(waitMs),
+      includeFrame: includeFrame !== false,
+    })
+  }
+
+  async browserAction(action, url, tabId) {
+    if (!this.browserManager) throw new Error('AI 浏览器引擎未初始化。')
+    return this.browserManager.handleAction({ action, url, tabId })
+  }
+
+  async browserInput(kind, x, y, button, deltaX, deltaY, text, key) {
+    if (!this.browserManager) return { ok: false }
+    return this.browserManager.forwardHumanInput({ kind, x, y, button, deltaX, deltaY, text, key })
+  }
+
+  browserConfig(patch) {
+    if (!this.browserManager) return this.browserStatus()
+    return this.browserManager.updateConfig(patch && typeof patch === 'object' ? patch : {})
+  }
+
+  browserResolveHuman(resolution) {
+    if (!this.browserManager) return { ok: false }
+    return this.browserManager.resolveHuman(resolution || 'continued')
+  }
+
+  async browserClearProfile() {
+    if (!this.browserManager) throw new Error('AI 浏览器引擎未初始化。')
+    return this.browserManager.clearProfile()
+  }
 }
 
 Object.defineProperty(CliAgentsService.prototype, '@deepseek-ai/dsh-typert-protocol/remote-methods', {
   value: Object.freeze({
     version: 1,
-    methods: Object.freeze(['quotas', 'status', 'usage', 'resetUsage', 'mcpTools', 'permissions', 'setPermission', 'setMinimaxAdvisor', 'setRuntimeConfig', 'rescanRuntimes'].map(method =>
+    methods: Object.freeze([
+      'quotas', 'status', 'usage', 'resetUsage', 'mcpTools', 'permissions',
+      'setPermission', 'setMinimaxAdvisor', 'setRuntimeConfig', 'rescanRuntimes',
+      'browserStatus', 'browserPoll', 'browserAction', 'browserInput',
+      'browserConfig', 'browserResolveHuman', 'browserClearProfile',
+    ].map(method =>
       Object.freeze({ method, invocation: Object.freeze({ kind: 'direct' }) }))),
   }),
 })
@@ -416,7 +470,25 @@ export async function apply(ctx, config) {
     adapterByRuntime.clear()
   })
 
-  // 0. Register Remote RPC service (`cliAgents`) & Unified Host MCP control plane (`dsh-hub`)
+  // 0. Register Built-in AI Browser (CDP), Remote RPC service (`cliAgents`) & Unified Host MCP control plane (`dsh-hub`)
+  const getBlockedBrowserOrigins = () => {
+    const origins = []
+    try {
+      const server = ctx.get('server') ?? ctx.get('webServer')
+      if (server?.origin) origins.push(server.origin)
+      const port = Number(server?.port ?? ctx.get('gateway')?.port ?? process.env.DSH_PORT ?? 0)
+      if (port > 0) {
+        origins.push(`http://127.0.0.1:${port}`, `http://localhost:${port}`)
+      }
+    } catch { /* ignore */ }
+    return origins
+  }
+  const browserManager = new AiBrowserManager({
+    getBlockedOrigins: getBlockedBrowserOrigins,
+    logger: ctx.logger,
+  })
+  ctx.effect(() => () => { void browserManager.dispose() })
+
   let orchestrator = null
   let toolsInjectedCtx = null
   const rpcService = new CliAgentsService(
@@ -427,6 +499,7 @@ export async function apply(ctx, config) {
     () => orchestrator ? orchestrator.listDshTools({ includeBuiltin: false }) : { bridgeEnabled: config?.bridgeDshTools !== false, mcpServers: [], tools: [], totalTools: 0 },
     permissionStore,
     syncRuntimeAdapters,
+    browserManager,
   )
   const hubMcp = new HubMcpServer()
   ctx.effect(() => () => { hubMcp.close() })
@@ -556,12 +629,196 @@ export async function apply(ctx, config) {
       },
     }))
 
+    // Built-in AI Browser tools (shared to DSH native AND all 10 CLI agents via `dsh__*` bridge)
+    const browserDisposers = [
+      toolCtx.tools.register(defineTool({
+        name: 'browser_open',
+        description: 'Open or navigate the built-in AI Browser (headless/background Chromium CDP, visible live in the DSH right sidebar with virtual pointer animations). Returns a compact snapshot with interactive element refs (e.g. "e1").',
+        parameters: {
+          url: { type: 'string', required: true, description: 'Target HTTP(S) URL (localhost/127.0.0.1 allowed for local dev previews).' },
+          newTab: { type: 'boolean', description: 'Open in a new tab instead of navigating the active tab.' },
+        },
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        timeoutMs: 60_000,
+        async execute(args, exec) {
+          return browserManager.open({ url: args.url, newTab: args.newTab === true, sessionId: exec.agent?.id })
+        },
+      })),
+      toolCtx.tools.register(defineTool({
+        name: 'browser_snapshot',
+        description: 'Capture a token-efficient interactive snapshot of the active AI Browser page with short refs ([e1], [e2], ...) and optional text excerpt.',
+        parameters: {
+          includeText: { type: 'boolean', description: 'Include trimmed visible body text excerpt (default true).' },
+          maxElements: { type: 'number', description: 'Max interactive elements to return (default 120).' },
+        },
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        timeoutMs: 30_000,
+        async execute(args) {
+          return browserManager.snapshot({ includeText: args.includeText !== false, maxElements: args.maxElements })
+        },
+      })),
+      toolCtx.tools.register(defineTool({
+        name: 'browser_click',
+        description: 'Click an element by snapshot ref (e.g. "e1") or viewport coordinates (x, y) in the AI Browser. Shows a smooth curved virtual cursor animation in the sidebar and returns updated page snapshot.',
+        parameters: {
+          ref: { type: 'string', description: 'Element ref from browser_snapshot (e.g. "e1").' },
+          x: { type: 'number', description: 'Fallback viewport X coordinate.' },
+          y: { type: 'number', description: 'Fallback viewport Y coordinate.' },
+          button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button (default left).' },
+          clickCount: { type: 'number', description: '1 for single click (default), 2 for double click.' },
+        },
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        timeoutMs: 30_000,
+        async execute(args) {
+          return browserManager.click(args)
+        },
+      })),
+      toolCtx.tools.register(defineTool({
+        name: 'browser_type',
+        description: 'Type text (supports Chinese/Unicode) into an input element ref or currently focused field in the AI Browser.',
+        parameters: {
+          ref: { type: 'string', description: 'Optional element ref to click and focus first.' },
+          text: { type: 'string', required: true, description: 'Text to type.' },
+          clear: { type: 'boolean', description: 'Clear existing text first (default true).' },
+          submit: { type: 'boolean', description: 'Press Enter after typing (default false).' },
+        },
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        timeoutMs: 30_000,
+        async execute(args) {
+          return browserManager.type(args)
+        },
+      })),
+      toolCtx.tools.register(defineTool({
+        name: 'browser_press',
+        description: 'Press a keyboard key or shortcut (e.g. "Enter", "Escape", "Tab", "Backspace", "Ctrl+L") in the AI Browser.',
+        parameters: {
+          key: { type: 'string', required: true, description: 'Key name or combo.' },
+        },
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        timeoutMs: 20_000,
+        async execute(args) {
+          return browserManager.press(args)
+        },
+      })),
+      toolCtx.tools.register(defineTool({
+        name: 'browser_scroll',
+        description: 'Scroll the active AI Browser page up, down, left, or right and return the refreshed interactive elements.',
+        parameters: {
+          direction: { type: 'string', enum: ['down', 'up', 'left', 'right'], description: 'Scroll direction (default down).' },
+          amount: { type: 'number', description: 'Scroll distance in pixels (default 480).' },
+        },
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        timeoutMs: 20_000,
+        async execute(args) {
+          return browserManager.scroll(args)
+        },
+      })),
+      toolCtx.tools.register(defineTool({
+        name: 'browser_screenshot',
+        description: 'Capture a JPEG screenshot of the active AI Browser page for visual inspection. Set annotate: true to draw numbered @e element boxes (Set-of-Mark).',
+        parameters: {
+          annotate: { type: 'boolean', description: 'Overlay @e element reference boxes onto the screenshot.' },
+          fullPage: { type: 'boolean', description: 'Capture beyond viewport (full page).' },
+        },
+        output: {
+          schema: { type: 'json' },
+          render: (_args, value) => {
+            const parts = [{ type: 'text', text: String(value?.summary || 'Browser screenshot captured.') }]
+            if (value?.image) parts.push({ type: 'image', attachment: value.image })
+            return parts
+          },
+        },
+        timeoutMs: 30_000,
+        async execute(args) {
+          const shot = await browserManager.screenshot({
+            annotate: args.annotate === true,
+            fullPage: args.fullPage === true,
+          })
+          let attachmentRef = null
+          try {
+            const attachments = ctx.get('attachments')
+            if (attachments && typeof attachments.saveImage === 'function') {
+              const saved = await attachments.saveImage({
+                data: shot.buffer,
+                mediaType: shot.mimeType,
+                name: 'ai-browser-screenshot.jpg',
+              })
+              attachmentRef = {
+                attachmentId: saved.attachmentId,
+                mediaType: saved.mediaType,
+                bytes: saved.bytes,
+                width: saved.width || shot.width,
+                height: saved.height || shot.height,
+              }
+            }
+          } catch { /* attachment service optional */ }
+          return {
+            summary: shot.summary,
+            url: shot.url,
+            title: shot.title,
+            width: shot.width,
+            height: shot.height,
+            ...(attachmentRef ? { image: attachmentRef } : {}),
+            _mcpImage: { data: shot.base64, mimeType: shot.mimeType },
+          }
+        },
+      })),
+      toolCtx.tools.register(defineTool({
+        name: 'browser_tabs',
+        description: 'List, create, switch, or close tabs in the built-in AI Browser.',
+        parameters: {
+          action: { type: 'string', enum: ['list', 'new', 'switch', 'close'], description: 'Tab operation (default list).' },
+          url: { type: 'string', description: 'Optional URL when action="new".' },
+          tabId: { type: 'string', description: 'Target tabId for switch or close.' },
+        },
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        timeoutMs: 25_000,
+        async execute(args) {
+          return browserManager.manageTabs(args)
+        },
+      })),
+      toolCtx.tools.register(defineTool({
+        name: 'browser_inspect',
+        description: 'Inspect recent console logs, uncaught errors, failed network requests, and optionally evaluate JS on the active AI Browser page.',
+        parameters: {
+          evalJs: { type: 'string', description: 'Optional JavaScript expression to evaluate in page context.' },
+          includeConsole: { type: 'boolean', description: 'Include recent console logs (default true).' },
+          includeNetwork: { type: 'boolean', description: 'Include recent failed HTTP requests (default true).' },
+        },
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        timeoutMs: 25_000,
+        async execute(args) {
+          return browserManager.inspect(args)
+        },
+      })),
+      toolCtx.tools.register(defineTool({
+        name: 'browser_wait_for_human',
+        description: 'Pause and ask the user to take over inside the DSH right-sidebar AI Browser (e.g. login, QR scan, CAPTCHA, or sensitive confirmation). Resumes when the user clicks "继续".',
+        parameters: {
+          reason: { type: 'string', required: true, description: 'Clear instruction telling the user what to complete.' },
+          timeoutSec: { type: 'number', description: 'Max wait time in seconds (default 300).' },
+        },
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        timeoutMs: 900_000,
+        async execute(args, exec) {
+          return browserManager.waitForHuman({
+            reason: args.reason,
+            timeoutSec: args.timeoutSec,
+            sessionId: exec.agent?.id,
+          })
+        },
+      })),
+    ]
+
     toolCtx.effect(() => () => {
       if (toolsInjectedCtx === toolCtx) toolsInjectedCtx = null
       disposeList()
       disposeDelegate()
       disposeWait()
       disposeMessage()
+      for (const dispose of browserDisposers) {
+        try { dispose() } catch { /* ignore */ }
+      }
     })
   })
 

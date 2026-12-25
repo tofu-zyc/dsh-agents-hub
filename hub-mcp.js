@@ -725,7 +725,7 @@ export class HubMcpServer {
                 'dsh-hub connects you to DeepSeek Harness host capabilities: '
                 + 'use ask_user_question for interactive UI questions; '
                 + 'use hub_list_agents, hub_delegate (sync/async/worktree live DSH subagents), hub_wait, and hub_message (real-time mid-turn steering of running workers, "lead", or siblings; wait: false for non-blocking steer) to orchestrate other agents; '
-                + 'DSH built-in & third-party plugin tools plus MCP Manager tools are exposed directly as `dsh__*` and via dsh_list_tools / dsh_call_tool; '
+                + 'DSH built-in & third-party plugin tools plus MCP Manager tools are exposed directly as `dsh__*` and via dsh_list_tools / dsh_call_tool (including built-in AI Browser tools `dsh__browser_open`, `dsh__browser_snapshot`, `dsh__browser_click`, `dsh__browser_type`, `dsh__browser_screenshot`, `dsh__browser_wait_for_human`); '
                 + 'use hub_team_tasks to coordinate on DSH\'s shared Agent Teams task board.',
             },
           }, { 'mcp-session-id': String(sessionHeader) })
@@ -765,11 +765,27 @@ export class HubMcpServer {
           try {
             const value = await this.executeTool(scope, toolName, params.arguments)
             const isErr = Boolean(value && typeof value === 'object' && value.isError === true)
+            const images = value && typeof value === 'object' && Array.isArray(value.images) ? value.images : []
+            let textPayload = value
+            if (images.length > 0) {
+              const { images: _omit, ...rest } = value
+              textPayload = rest
+            }
+            const content = [{ type: 'text', text: JSON.stringify(textPayload) }]
+            for (const img of images) {
+              if (img && typeof img.data === 'string' && img.data) {
+                content.push({
+                  type: 'image',
+                  data: img.data,
+                  mimeType: img.mimeType || 'image/jpeg',
+                })
+              }
+            }
             sendJson(res, 200, {
               jsonrpc: '2.0',
               id: rpcId,
               result: {
-                content: [{ type: 'text', text: JSON.stringify(value) }],
+                content,
                 isError: isErr,
               },
             })

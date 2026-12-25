@@ -205,11 +205,33 @@ function formatBatchOutcome(cleanName, first) {
   const isError = Boolean(res?.isError || first?.error)
   const contentBlocks = res?.content ?? first?.message?.content
   let text = extractTextFromBlocks(contentBlocks)
-  if (!text && res && !isError && res.value !== undefined) {
+  const rawVal = res?.value
+  const images = []
+  if (rawVal && typeof rawVal === 'object') {
+    if (rawVal._mcpImage && typeof rawVal._mcpImage.data === 'string' && rawVal._mcpImage.data) {
+      images.push({
+        data: rawVal._mcpImage.data,
+        mimeType: rawVal._mcpImage.mimeType || 'image/jpeg',
+      })
+    }
+    if (Array.isArray(rawVal.images)) {
+      for (const img of rawVal.images) {
+        if (img && typeof img.data === 'string' && img.data) {
+          images.push({ data: img.data, mimeType: img.mimeType || 'image/jpeg' })
+        }
+      }
+    }
+  }
+  if (!text && res && !isError && rawVal !== undefined) {
     try {
-      text = typeof res.value === 'string' ? res.value : JSON.stringify(res.value)
+      if (rawVal && typeof rawVal === 'object' && ('_mcpImage' in rawVal || 'images' in rawVal)) {
+        const { _mcpImage: _omit1, images: _omit2, ...rest } = rawVal
+        text = JSON.stringify(rest)
+      } else {
+        text = typeof rawVal === 'string' ? rawVal : JSON.stringify(rawVal)
+      }
     } catch {
-      text = String(res.value)
+      text = String(rawVal)
     }
   }
   if (Array.isArray(res?.additionalContexts) && res.additionalContexts.length > 0) {
@@ -229,7 +251,12 @@ function formatBatchOutcome(cleanName, first) {
       || 'Tool execution failed'
     return { tool: cleanName, isError: true, output: String(errText) }
   }
-  return { tool: cleanName, isError: false, output: text || '(completed)' }
+  return {
+    tool: cleanName,
+    isError: false,
+    output: text || '(completed)',
+    ...(images.length > 0 ? { images } : {}),
+  }
 }
 
 function readChildSessionArtifacts(ctx, childSessionId, fallbackText = '') {
@@ -1298,6 +1325,10 @@ export function createHubOrchestrator({
         concludeTurn() {},
       })
       let output = ''
+      const images = []
+      if (raw && typeof raw === 'object' && raw._mcpImage?.data) {
+        images.push({ data: raw._mcpImage.data, mimeType: raw._mcpImage.mimeType || 'image/jpeg' })
+      }
       if (typeof def.output?.render === 'function') {
         try {
           output = extractTextFromBlocks(def.output.render(safeArgs, raw))
@@ -1305,7 +1336,12 @@ export function createHubOrchestrator({
       }
       if (!output) {
         try {
-          output = typeof raw === 'string' ? raw : JSON.stringify(raw)
+          if (raw && typeof raw === 'object' && '_mcpImage' in raw) {
+            const { _mcpImage: _omit, ...rest } = raw
+            output = JSON.stringify(rest)
+          } else {
+            output = typeof raw === 'string' ? raw : JSON.stringify(raw)
+          }
         } catch {
           output = String(raw)
         }
@@ -1314,6 +1350,7 @@ export function createHubOrchestrator({
         tool: cleanName,
         isError: false,
         output: output || '(completed)',
+        ...(images.length > 0 ? { images } : {}),
       }
     }
 

@@ -2880,16 +2880,20 @@ window.__ModuleLoader__.load({
     // Surface 4: Settings Page — Full Subscriptions, Token Usage & USD Cost
     // ------------------------------------------------------------------------
 
-    function QuotasSettingsPage({ quotaStore, balanceStore, usageStore, mcpToolsStore, permissionStore, runtimeStatusStore }) {
+    function QuotasSettingsPage({ quotaStore, balanceStore, usageStore, mcpToolsStore, permissionStore, runtimeStatusStore, aiBrowserStore }) {
       const quotas = useStore(quotaStore)
       const balance = useStore(balanceStore)
       const usage = useStore(usageStore)
       const mcpTools = useStore(mcpToolsStore)
       const permState = useStore(permissionStore)
       const runtimeStatus = useStore(runtimeStatusStore)
+      const browserState = aiBrowserStore ? useStore(aiBrowserStore) : null
       const [confirmReset, setConfirmReset] = React.useState(false)
       const [editingCmdId, setEditingCmdId] = React.useState(null)
       const [cmdDraft, setCmdDraft] = React.useState('')
+      const [editingBrowserPath, setEditingBrowserPath] = React.useState(false)
+      const [browserPathDraft, setBrowserPathDraft] = React.useState('')
+      const [confirmClearProfile, setConfirmClearProfile] = React.useState(false)
 
       React.useEffect(() => {
         void runtimeStatusStore.load()
@@ -2898,7 +2902,8 @@ window.__ModuleLoader__.load({
         void usageStore.load()
         void mcpToolsStore.load()
         void permissionStore.load()
-      }, [runtimeStatusStore, quotaStore, balanceStore, usageStore, mcpToolsStore, permissionStore])
+        if (aiBrowserStore) void aiBrowserStore.loadStatus()
+      }, [runtimeStatusStore, quotaStore, balanceStore, usageStore, mcpToolsStore, permissionStore, aiBrowserStore])
 
       const enabledRuntimeIds = React.useMemo(() => {
         if (runtimeStatus.runtimes.length > 0) {
@@ -3403,6 +3408,152 @@ window.__ModuleLoader__.load({
             : h('div', { className: 'ca-qcard-note' },
                 '当前 DSH MCP 管理器中暂无已启用的外部 MCP 服务器；在「插件 → 连接器」中导入或添加后将自动共享给全部 CLI Agent。'),
         ),
+
+        // 6. Built-in AI Browser (Chromium CDP) Settings Card
+        aiBrowserStore && browserState ? h('div', { className: 'ca-set-card', 'data-ai-browser-settings': '' },
+          h('div', { className: 'ca-set-card-head' },
+            h('div', { className: 'ca-set-card-id' },
+              h(BrowserSparkleIcon, { size: 16 }),
+              h('span', { className: 'ca-set-card-name' }, '内置 AI 浏览器（Chromium CDP）'),
+            ),
+            h('div', { className: 'ca-qcard-badges' },
+              h('span', {
+                className: `ca-rt-badge ${browserState.running ? 'ca-rt-badge-ok' : (browserState.installed ? 'ca-rt-badge-muted' : 'ca-rt-badge-warn')}`,
+              }, browserState.running ? '运行中' : (browserState.installed ? '已就绪 · 按需启动' : '未检测到浏览器')),
+            ),
+          ),
+          h('div', { className: 'ca-qcard-note' },
+            '直接复用本机 Chrome / Edge / Chromium，无额外下载、不抢占桌面鼠标，支持无桌面 Linux/Docker 及手机端实时接管；所有 10 个 CLI Agent 与 DSH 原生均可调用 browser_* 工具。'),
+          browserState.cjkFonts && browserState.cjkFonts.ok === false && browserState.cjkFonts.hint
+            ? h('div', { className: 'ca-err-bar' }, browserState.cjkFonts.hint)
+            : null,
+          h('div', { className: 'ca-set-sublist' },
+            h('div', { className: 'ca-rt-subrow ca-ab-set-path-row' },
+              h('span', { className: 'ca-rt-path', title: browserState.executable || '未找到' },
+                browserState.executable
+                  ? `${browserState.browserName || 'Chromium'} · ${browserState.executable}`
+                  : '未检测到本地浏览器可执行文件（Linux 可运行 sudo apt install -y chromium）'),
+              h('button', {
+                type: 'button',
+                className: 'ca-rt-path-btn',
+                onClick: () => {
+                  if (editingBrowserPath) {
+                    setEditingBrowserPath(false)
+                  } else {
+                    setBrowserPathDraft(browserState.config?.customExecutable || '')
+                    setEditingBrowserPath(true)
+                  }
+                },
+              }, editingBrowserPath ? '收起' : '配置路径'),
+            ),
+            editingBrowserPath ? h('div', { className: 'ca-rt-editor ca-ab-set-editor' },
+              h('input', {
+                type: 'text',
+                className: 'ca-rt-input',
+                value: browserPathDraft,
+                placeholder: '留空自动检测，或填入 Chrome / Edge / Chromium 完整路径',
+                onChange: (e) => setBrowserPathDraft(e.target.value),
+              }),
+              h('button', {
+                type: 'button',
+                className: 'ca-rt-save-btn',
+                onClick: async () => {
+                  await aiBrowserStore.updateConfig({ customExecutable: browserPathDraft.trim() })
+                  setEditingBrowserPath(false)
+                },
+              }, '保存'),
+            ) : null,
+
+            h('div', { className: 'ca-ab-set-row' },
+              h('div', { className: 'ca-agent-usage-copy' },
+                h('span', { className: 'ca-agent-usage-name' }, '持久化登录态（Profile）'),
+                h('span', { className: 'ca-agent-usage-meta' }, browserState.profileDir || '默认保存 Cookie 与登录状态'),
+              ),
+              h('button', {
+                type: 'button',
+                role: 'switch',
+                'aria-checked': Boolean(browserState.config?.persistProfile !== false),
+                className: `ca-switch ${browserState.config?.persistProfile !== false ? 'ca-switch-on' : ''}`,
+                onClick: () => void aiBrowserStore.updateConfig({ persistProfile: !(browserState.config?.persistProfile !== false) }),
+              }, h('span', { className: 'ca-switch-thumb' })),
+            ),
+
+            h('div', { className: 'ca-ab-set-row' },
+              h('div', { className: 'ca-agent-usage-copy' },
+                h('span', { className: 'ca-agent-usage-name' }, '虚拟鼠标动效'),
+                h('span', { className: 'ca-agent-usage-meta' }, '在侧栏实时画面上播放 60 FPS 弧线光标、目标框与点击波纹'),
+              ),
+              h('button', {
+                type: 'button',
+                role: 'switch',
+                'aria-checked': Boolean(browserState.config?.animationsEnabled !== false),
+                className: `ca-switch ${browserState.config?.animationsEnabled !== false ? 'ca-switch-on' : ''}`,
+                onClick: () => void aiBrowserStore.updateConfig({ animationsEnabled: !(browserState.config?.animationsEnabled !== false) }),
+              }, h('span', { className: 'ca-switch-thumb' })),
+            ),
+
+            h('div', { className: 'ca-ab-set-row' },
+              h('div', { className: 'ca-agent-usage-copy' },
+                h('span', { className: 'ca-agent-usage-name' }, 'AI 操作时自动展开右侧栏'),
+                h('span', { className: 'ca-agent-usage-meta' }, '调用 browser_open 或请求人工接管时自动弹出浏览器面板'),
+              ),
+              h('button', {
+                type: 'button',
+                role: 'switch',
+                'aria-checked': Boolean(browserState.config?.autoOpenSidebar !== false),
+                className: `ca-switch ${browserState.config?.autoOpenSidebar !== false ? 'ca-switch-on' : ''}`,
+                onClick: () => void aiBrowserStore.updateConfig({ autoOpenSidebar: !(browserState.config?.autoOpenSidebar !== false) }),
+              }, h('span', { className: 'ca-switch-thumb' })),
+            ),
+
+            h('div', { className: 'ca-ab-set-row' },
+              h('span', { className: 'ca-agent-usage-name' }, '空闲自动回收'),
+              h('select', {
+                className: 'ca-advisor-select ca-ab-idle-select',
+                value: String(browserState.config?.idleTimeoutMinutes || 15),
+                onChange: (e) => void aiBrowserStore.updateConfig({ idleTimeoutMinutes: Number(e.target.value) || 15 }),
+              },
+                h('option', { value: '5' }, '5 分钟'),
+                h('option', { value: '15' }, '15 分钟'),
+                h('option', { value: '30' }, '30 分钟'),
+                h('option', { value: '60' }, '60 分钟'),
+              ),
+            ),
+
+            h('div', { className: 'ca-ab-set-actions' },
+              browserState.running
+                ? h('button', {
+                    type: 'button',
+                    className: 'ca-rt-path-btn',
+                    onClick: () => void aiBrowserStore.action('stop'),
+                  }, '停止后台浏览器')
+                : h('button', {
+                    type: 'button',
+                    className: 'ca-rt-path-btn',
+                    disabled: !browserState.installed,
+                    onClick: () => void aiBrowserStore.action('start'),
+                  }, '启动预热'),
+              confirmClearProfile
+                ? h(React.Fragment, null,
+                    h('button', {
+                      type: 'button',
+                      className: 'ca-set-danger-btn',
+                      onClick: () => { setConfirmClearProfile(false); void aiBrowserStore.clearProfile() },
+                    }, '确认清空'),
+                    h('button', {
+                      type: 'button',
+                      className: 'ca-refresh-btn',
+                      onClick: () => setConfirmClearProfile(false),
+                    }, '取消'),
+                  )
+                : h('button', {
+                    type: 'button',
+                    className: 'ca-rt-path-btn',
+                    onClick: () => setConfirmClearProfile(true),
+                  }, '清空登录数据'),
+            ),
+          ),
+        ) : null,
       )
     }
 
@@ -3440,6 +3591,898 @@ window.__ModuleLoader__.load({
         ? 'ca-mcp-dot ca-mcp-dot-ok'
         : (status === 'failed' || status === 'attention' ? 'ca-mcp-dot ca-mcp-dot-err' : 'ca-mcp-dot ca-mcp-dot-idle')
       return h('span', { className: cls, 'aria-hidden': 'true' })
+    }
+
+    const AI_BROWSER_TAB_ID = 'dsh-agents-hub/ai-browser'
+    const AI_BROWSER_KIND = 'dsh-agents-hub.ai-browser'
+    const AI_BROWSER_TOOLS = [
+      'browser_open', 'browser_snapshot', 'browser_click', 'browser_type',
+      'browser_press', 'browser_scroll', 'browser_screenshot', 'browser_tabs',
+      'browser_inspect', 'browser_wait_for_human',
+    ]
+
+    function BrowserSparkleIcon({ size = 15, className = '' }) {
+      return h('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.85,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        className: `ca-icon ${className}`.trim(),
+        'aria-hidden': 'true',
+      },
+        h('circle', { cx: 12, cy: 12, r: 9 }),
+        h('path', { d: 'M3.6 9h16.8M3.6 15h16.8' }),
+        h('path', { d: 'M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18' }),
+      )
+    }
+
+    function createAiBrowserStore(ctx) {
+      let state = {
+        running: false,
+        installed: false,
+        executable: '',
+        browserName: '',
+        platform: '',
+        isContainer: false,
+        cjkFonts: { ok: true, hint: '' },
+        profileDir: '',
+        config: {
+          customExecutable: '',
+          persistProfile: true,
+          animationsEnabled: true,
+          autoOpenSidebar: true,
+          idleTimeoutMinutes: 15,
+        },
+        viewport: { width: 1280, height: 800 },
+        tabs: [],
+        activeTabId: null,
+        humanWait: null,
+        autoOpen: null,
+        frame: null,
+        lastError: null,
+        stateSeq: 0,
+        frameSeq: 0,
+        eventSeq: 0,
+        localAnimationsEnabled: true,
+      }
+      const listeners = new Set()
+      const animListeners = new Set()
+      let viewerCount = 0
+      let pollRunning = false
+      let pollAbort = false
+      let bgTimer = null
+      let lastObservedAutoOpenSeq = 0
+      let autoOpenBaselineReady = false
+      let autoOpenHandler = null
+
+      const emit = () => {
+        for (const fn of listeners) {
+          try { fn() } catch { /* ignore */ }
+        }
+      }
+
+      const emitAnimEvents = (events) => {
+        if (!Array.isArray(events) || events.length === 0) return
+        for (const fn of animListeners) {
+          try { fn(events) } catch { /* ignore */ }
+        }
+      }
+
+      const mergeStatus = (status, frame = undefined, events = undefined) => {
+        if (!status || typeof status !== 'object') return
+        const nextAutoOpenSeq = Number(status.autoOpen?.seq || 0)
+        const shouldAutoOpen = autoOpenBaselineReady && nextAutoOpenSeq > lastObservedAutoOpenSeq
+        if (nextAutoOpenSeq > lastObservedAutoOpenSeq) {
+          lastObservedAutoOpenSeq = nextAutoOpenSeq
+        }
+        if (!autoOpenBaselineReady) autoOpenBaselineReady = true
+        state = {
+          ...state,
+          ...status,
+          config: { ...state.config, ...(status.config || {}) },
+          viewport: status.viewport || state.viewport,
+          tabs: Array.isArray(status.tabs) ? status.tabs : [],
+          frame: frame !== undefined ? (frame || state.frame) : (status.running ? state.frame : null),
+          localAnimationsEnabled: typeof status.config?.animationsEnabled === 'boolean'
+            ? status.config.animationsEnabled
+            : state.localAnimationsEnabled,
+        }
+        if (Array.isArray(events) && events.length > 0) emitAnimEvents(events)
+        emit()
+        if (shouldAutoOpen && typeof autoOpenHandler === 'function') {
+          try { autoOpenHandler(status.autoOpen) } catch { /* ignore */ }
+        }
+      }
+
+      const callRpc = async (method, args = {}) => {
+        const rpc = ctx.connection?.rpc
+        if (!rpc || typeof rpc.call !== 'function') return null
+        return await rpc.call('/api', method, { args })
+      }
+
+      const loadStatus = async () => {
+        try {
+          const resp = await callRpc('cliAgents/browserStatus', {})
+          if (resp?.ok && resp.value) {
+            mergeStatus(resp.value)
+          }
+        } catch { /* ignore */ }
+      }
+
+      const runViewerLoop = async () => {
+        if (pollRunning) return
+        pollRunning = true
+        while (viewerCount > 0 && !pollAbort) {
+          try {
+            const resp = await callRpc('cliAgents/browserPoll', {
+              lastFrameSeq: state.frameSeq || 0,
+              lastEventSeq: state.eventSeq || 0,
+              lastStateSeq: state.stateSeq || 0,
+              waitMs: 1200,
+              includeFrame: true,
+            })
+            if (resp?.ok && resp.value) {
+              const { status, frame, events } = resp.value
+              mergeStatus(status, frame || undefined, events)
+              if (state.lastError) {
+                state = { ...state, lastError: null }
+                emit()
+              }
+            } else {
+              await new Promise(r => setTimeout(r, 600))
+            }
+          } catch {
+            await new Promise(r => setTimeout(r, 1000))
+          }
+        }
+        pollRunning = false
+      }
+
+      const startViewer = () => {
+        viewerCount += 1
+        pollAbort = false
+        if (viewerCount === 1) {
+          void runViewerLoop()
+        }
+        return () => {
+          viewerCount = Math.max(0, viewerCount - 1)
+          if (viewerCount === 0) pollAbort = true
+        }
+      }
+
+      const startAutoOpenWatcher = (handler) => {
+        autoOpenHandler = handler
+        void loadStatus()
+        if (bgTimer) clearInterval(bgTimer)
+        bgTimer = setInterval(() => {
+          if (viewerCount > 0 || document.visibilityState !== 'visible') return
+          void loadStatus()
+        }, 2500)
+        return () => {
+          autoOpenHandler = null
+          if (bgTimer) {
+            clearInterval(bgTimer)
+            bgTimer = null
+          }
+        }
+      }
+
+      const action = async (act, url, tabId) => {
+        try {
+          state = { ...state, lastError: null }
+          emit()
+          const resp = await callRpc('cliAgents/browserAction', { action: act, url, tabId })
+          if (resp?.ok && resp.value) {
+            mergeStatus(resp.value, act === 'stop' ? null : undefined)
+            return resp.value
+          }
+          const msg = resp?.error?.message || '浏览器操作失败'
+          state = { ...state, lastError: msg }
+          emit()
+        } catch (err) {
+          state = { ...state, lastError: err instanceof Error ? err.message : String(err) }
+          emit()
+        }
+        return null
+      }
+
+      const sendInput = async (payload) => {
+        try {
+          await callRpc('cliAgents/browserInput', payload)
+        } catch { /* ignore */ }
+      }
+
+      const updateConfig = async (patch) => {
+        try {
+          const resp = await callRpc('cliAgents/browserConfig', { patch })
+          if (resp?.ok && resp.value) {
+            mergeStatus(resp.value)
+          }
+        } catch (err) {
+          state = { ...state, lastError: err instanceof Error ? err.message : String(err) }
+          emit()
+        }
+      }
+
+      const resolveHuman = async (resolution = 'continued') => {
+        try {
+          const resp = await callRpc('cliAgents/browserResolveHuman', { resolution })
+          if (resp?.ok && resp.value?.status) {
+            mergeStatus(resp.value.status)
+          } else {
+            await loadStatus()
+          }
+        } catch { /* ignore */ }
+      }
+
+      const clearProfile = async () => {
+        try {
+          const resp = await callRpc('cliAgents/browserClearProfile', {})
+          if (resp?.ok && resp.value?.status) {
+            mergeStatus(resp.value.status, null)
+          }
+        } catch (err) {
+          state = { ...state, lastError: err instanceof Error ? err.message : String(err) }
+          emit()
+        }
+      }
+
+      return {
+        getSnapshot: () => state,
+        subscribe: (fn) => { listeners.add(fn); return () => { listeners.delete(fn) } },
+        subscribeAnim: (fn) => { animListeners.add(fn); return () => { animListeners.delete(fn) } },
+        loadStatus,
+        startViewer,
+        startAutoOpenWatcher,
+        action,
+        sendInput,
+        updateConfig,
+        resolveHuman,
+        clearProfile,
+      }
+    }
+
+    function computeImageDrawRect(canvasW, canvasH, srcW, srcH) {
+      if (!canvasW || !canvasH || !srcW || !srcH) {
+        return { x: 0, y: 0, w: canvasW, h: canvasH, scale: 1 }
+      }
+      const scale = Math.min(canvasW / srcW, canvasH / srcH)
+      const w = srcW * scale
+      const h = srcH * scale
+      const x = (canvasW - w) / 2
+      const y = (canvasH - h) / 2
+      return { x, y, w, h, scale }
+    }
+
+    function AiBrowserTitle() {
+      return h(React.Fragment, null,
+        h(BrowserSparkleIcon, { size: 13 }),
+        h('span', { style: { marginLeft: '5px' } }, 'AI 浏览器'),
+      )
+    }
+
+    function AiBrowserBody({ aiBrowserStore, useTabInfo }) {
+      const state = useStore(aiBrowserStore)
+      const tabInfo = typeof useTabInfo === 'function' ? useTabInfo() : null
+      const visible = tabInfo?.tab?.visible !== false
+
+      const activeTab = React.useMemo(
+        () => state.tabs.find(t => t.id === state.activeTabId) || state.tabs[0] || null,
+        [state.tabs, state.activeTabId],
+      )
+
+      const [urlInput, setUrlInput] = React.useState('https://')
+      const [editingUrl, setEditingUrl] = React.useState(false)
+      const [showMobileKeys, setShowMobileKeys] = React.useState(false)
+      const [mobileText, setMobileText] = React.useState('')
+
+      const stageRef = React.useRef(null)
+      const screenCanvasRef = React.useRef(null)
+      const animCanvasRef = React.useRef(null)
+      const drawRectRef = React.useRef({ x: 0, y: 0, w: 0, h: 0, scale: 1, vpW: 1280, vpH: 800 })
+      const imgObjRef = React.useRef(null)
+      const lastDrawnSeqRef = React.useRef(0)
+
+      // Animation state held in mutable ref for silky 60 FPS rendering (zero React re-renders!)
+      const animRef = React.useRef({
+        enabled: true,
+        reducedMotion: false,
+        cursor: { x: 640, y: 400, targetX: 640, targetY: 400, startX: 640, startY: 400, ctrlX: 640, ctrlY: 400, moveStart: 0, moveDur: 340, visible: false, opacity: 0, bounce: 0, label: '', labelUntil: 0 },
+        trail: [],
+        spotlight: null, // { rect, until, createdAt }
+        ripples: [], // { x, y, createdAt, button, double }
+        scrollHint: null, // { direction, createdAt }
+        scanBeam: null, // { createdAt }
+        humanSuppressedUntil: 0,
+      })
+
+      React.useEffect(() => {
+        animRef.current.enabled = state.config?.animationsEnabled !== false
+        if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+          animRef.current.reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        }
+      }, [state.config?.animationsEnabled])
+
+      React.useEffect(() => {
+        if (!visible) return
+        return aiBrowserStore.startViewer()
+      }, [aiBrowserStore, visible])
+
+      React.useEffect(() => {
+        if (editingUrl) return
+        if (activeTab?.url && activeTab.url !== 'about:blank') {
+          setUrlInput(activeTab.url)
+        }
+      }, [activeTab?.url, editingUrl])
+
+      // Render incoming Screencast frame onto bottom `<canvas>`
+      const paintLatestFrame = React.useCallback(() => {
+        const canvas = screenCanvasRef.current
+        const stage = stageRef.current
+        if (!canvas || !stage) return
+        const rect = stage.getBoundingClientRect()
+        const dpr = Math.min(window.devicePixelRatio || 1, 2)
+        const cw = Math.max(1, Math.round(rect.width))
+        const ch = Math.max(1, Math.round(rect.height))
+        if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
+          canvas.width = Math.round(cw * dpr)
+          canvas.height = Math.round(ch * dpr)
+        }
+        const ctx2d = canvas.getContext('2d')
+        if (!ctx2d) return
+        ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0)
+        ctx2d.clearRect(0, 0, cw, ch)
+
+        const img = imgObjRef.current
+        if (!img || !img.complete || !img.naturalWidth) return
+        const vpW = state.viewport?.width || img.naturalWidth
+        const vpH = state.viewport?.height || img.naturalHeight
+        const dr = computeImageDrawRect(cw, ch, vpW, vpH)
+        drawRectRef.current = { ...dr, vpW, vpH }
+        ctx2d.drawImage(img, dr.x, dr.y, dr.w, dr.h)
+      }, [state.viewport?.width, state.viewport?.height])
+
+      React.useEffect(() => {
+        const frame = state.frame
+        if (!frame?.data || frame.seq === lastDrawnSeqRef.current) return
+        lastDrawnSeqRef.current = frame.seq
+        const img = new Image()
+        img.onload = () => {
+          imgObjRef.current = img
+          paintLatestFrame()
+        }
+        img.src = `data:${frame.mimeType || 'image/jpeg'};base64,${frame.data}`
+      }, [state.frame, paintLatestFrame])
+
+      React.useEffect(() => {
+        const stage = stageRef.current
+        if (!stage || typeof ResizeObserver !== 'function') return
+        const ro = new ResizeObserver(() => paintLatestFrame())
+        ro.observe(stage)
+        return () => ro.disconnect()
+      }, [paintLatestFrame])
+
+      // Subscribe to real-time AI pointer animation events
+      React.useEffect(() => {
+        return aiBrowserStore.subscribeAnim((events) => {
+          const a = animRef.current
+          const now = performance.now()
+          for (const ev of events) {
+            if (ev.type === 'idle') {
+              a.cursor.visible = false
+              a.cursor.label = ''
+              a.spotlight = null
+              continue
+            }
+            if (!a.enabled || a.reducedMotion) continue
+            if (ev.type === 'highlight' && ev.rect) {
+              a.spotlight = { rect: ev.rect, createdAt: now, until: now + 1400 }
+            } else if (ev.type === 'move') {
+              const sx = typeof ev.fromX === 'number' ? ev.fromX : a.cursor.x
+              const sy = typeof ev.fromY === 'number' ? ev.fromY : a.cursor.y
+              const tx = Number(ev.x) || 640
+              const ty = Number(ev.y) || 400
+              const dx = tx - sx
+              const dy = ty - sy
+              const dist = Math.hypot(dx, dy)
+              const arc = Math.min(84, Math.max(18, dist * 0.22))
+              a.cursor.startX = sx
+              a.cursor.startY = sy
+              a.cursor.targetX = tx
+              a.cursor.targetY = ty
+              a.cursor.ctrlX = (sx + tx) / 2 + (dy >= 0 ? arc : -arc) * 0.55
+              a.cursor.ctrlY = (sy + ty) / 2 - arc * 0.65
+              a.cursor.moveStart = now
+              a.cursor.moveDur = Math.min(520, Math.max(240, 220 + dist * 0.28))
+              a.cursor.visible = true
+              a.cursor.label = ev.label || ''
+              a.cursor.labelUntil = now + 2200
+              if (ev.rect) a.spotlight = { rect: ev.rect, createdAt: now, until: now + 1400 }
+            } else if (ev.type === 'click') {
+              a.cursor.x = Number(ev.x) || a.cursor.targetX
+              a.cursor.y = Number(ev.y) || a.cursor.targetY
+              a.cursor.visible = true
+              a.cursor.bounce = now
+              a.cursor.label = ev.label || ''
+              a.cursor.labelUntil = now + 1900
+              a.ripples.push({
+                x: a.cursor.x,
+                y: a.cursor.y,
+                createdAt: now,
+                button: ev.button || 'left',
+                double: Number(ev.clickCount) >= 2,
+              })
+              if (ev.rect) a.spotlight = { rect: ev.rect, createdAt: now, until: now + 1100 }
+            } else if (ev.type === 'type') {
+              if (ev.rect) a.spotlight = { rect: ev.rect, createdAt: now, until: now + 1500 }
+              a.cursor.label = ev.label || '输入中…'
+              a.cursor.labelUntil = now + 1800
+              a.cursor.visible = true
+            } else if (ev.type === 'scroll') {
+              a.scrollHint = { direction: ev.direction || 'down', createdAt: now }
+            } else if (ev.type === 'scan') {
+              a.scanBeam = { createdAt: now }
+            }
+          }
+        })
+      }, [aiBrowserStore])
+
+      // 60 FPS Virtual AI Pointer Overlay Loop (`requestAnimationFrame`)
+      React.useEffect(() => {
+        if (!visible) return
+        let rafId = 0
+
+        const easeOutCubic = t => 1 - Math.pow(1 - t, 3)
+
+        const drawFrame = (now) => {
+          rafId = requestAnimationFrame(drawFrame)
+          const canvas = animCanvasRef.current
+          const stage = stageRef.current
+          if (!canvas || !stage) return
+          const rect = stage.getBoundingClientRect()
+          const dpr = Math.min(window.devicePixelRatio || 1, 2)
+          const cw = Math.max(1, Math.round(rect.width))
+          const ch = Math.max(1, Math.round(rect.height))
+          if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
+            canvas.width = Math.round(cw * dpr)
+            canvas.height = Math.round(ch * dpr)
+          }
+          const g = canvas.getContext('2d')
+          if (!g) return
+          g.setTransform(dpr, 0, 0, dpr, 0, 0)
+          g.clearRect(0, 0, cw, ch)
+
+          const a = animRef.current
+          if (!a.enabled || a.reducedMotion) return
+          const dr = drawRectRef.current
+          const suppressed = now < a.humanSuppressedUntil
+          const toX = vx => dr.x + vx * dr.scale
+          const toY = vy => dr.y + vy * dr.scale
+
+          // 1. Snapshot Scan Light Beam
+          if (a.scanBeam) {
+            const p = (now - a.scanBeam.createdAt) / 760
+            if (p >= 1) {
+              a.scanBeam = null
+            } else {
+              const sy = dr.y + dr.h * p
+              const grad = g.createLinearGradient(0, sy - 42, 0, sy + 6)
+              grad.addColorStop(0, 'rgba(77,107,254,0)')
+              grad.addColorStop(0.82, 'rgba(77,107,254,0.16)')
+              grad.addColorStop(1, 'rgba(56,189,248,0.52)')
+              g.fillStyle = grad
+              g.fillRect(dr.x, Math.max(dr.y, sy - 42), dr.w, Math.min(48, dr.y + dr.h - sy + 42))
+            }
+          }
+
+          // 2. Target Element Spotlight Box
+          if (a.spotlight && !suppressed) {
+            const rem = a.spotlight.until - now
+            if (rem <= 0) {
+              a.spotlight = null
+            } else {
+              const alpha = Math.min(1, rem / 320) * Math.min(1, (now - a.spotlight.createdAt) / 120)
+              const r = a.spotlight.rect
+              const bx = toX(r.x) - 3
+              const by = toY(r.y) - 3
+              const bw = Math.max(8, r.width * dr.scale + 6)
+              const bh = Math.max(8, r.height * dr.scale + 6)
+              g.save()
+              g.globalAlpha = alpha
+              g.fillStyle = 'rgba(77,107,254,0.10)'
+              g.strokeStyle = 'rgba(77,107,254,0.88)'
+              g.lineWidth = 2
+              g.shadowColor = 'rgba(77,107,254,0.45)'
+              g.shadowBlur = 12
+              g.beginPath()
+              if (typeof g.roundRect === 'function') g.roundRect(bx, by, bw, bh, 7)
+              else g.rect(bx, by, bw, bh)
+              g.fill()
+              g.stroke()
+              g.restore()
+            }
+          }
+
+          // 3. Expanding Dual-Ring Click Ripples
+          if (a.ripples.length > 0) {
+            a.ripples = a.ripples.filter(rp => now - rp.createdAt < 720)
+            for (const rp of a.ripples) {
+              const p = (now - rp.createdAt) / 720
+              const rx = toX(rp.x)
+              const ry = toY(rp.y)
+              const color = rp.button === 'right' ? '217,119,6' : '77,107,254'
+              g.save()
+              g.beginPath()
+              g.arc(rx, ry, 8 + p * 34, 0, Math.PI * 2)
+              g.strokeStyle = `rgba(${color},${(1 - p) * 0.72})`
+              g.lineWidth = 2.4 * (1 - p * 0.5)
+              g.stroke()
+              if (p > 0.14) {
+                const p2 = (p - 0.14) / 0.86
+                g.beginPath()
+                g.arc(rx, ry, 5 + p2 * 22, 0, Math.PI * 2)
+                g.strokeStyle = `rgba(56,189,248,${(1 - p2) * 0.55})`
+                g.lineWidth = 1.6
+                g.stroke()
+              }
+              g.restore()
+            }
+          }
+
+          // 4. Scroll Direction Hint
+          if (a.scrollHint) {
+            const p = (now - a.scrollHint.createdAt) / 600
+            if (p >= 1) {
+              a.scrollHint = null
+            } else {
+              const alpha = Math.sin(p * Math.PI)
+              const dir = a.scrollHint.direction
+              const cx = dr.x + dr.w * 0.5
+              const cy = dr.y + dr.h * 0.5 + (dir === 'up' ? -p * 26 : p * 26)
+              g.save()
+              g.globalAlpha = alpha * 0.9
+              g.fillStyle = 'rgba(15,23,42,0.72)'
+              g.beginPath()
+              if (typeof g.roundRect === 'function') g.roundRect(cx - 20, cy - 16, 40, 32, 16)
+              else g.rect(cx - 20, cy - 16, 40, 32)
+              g.fill()
+              g.strokeStyle = '#fff'
+              g.lineWidth = 2.2
+              g.lineCap = 'round'
+              g.lineJoin = 'round'
+              g.beginPath()
+              if (dir === 'up') {
+                g.moveTo(cx - 6, cy + 3); g.lineTo(cx, cy - 4); g.lineTo(cx + 6, cy + 3)
+              } else {
+                g.moveTo(cx - 6, cy - 3); g.lineTo(cx, cy + 4); g.lineTo(cx + 6, cy - 3)
+              }
+              g.stroke()
+              g.restore()
+            }
+          }
+
+          // 5. Curved Bezier Virtual AI Cursor + Luminous Trail + Action Pill
+          const cur = a.cursor
+          const targetOp = cur.visible && !suppressed ? 1 : 0
+          cur.opacity += (targetOp - cur.opacity) * 0.16
+          if (cur.moveStart > 0) {
+            const p = Math.min(1, (now - cur.moveStart) / cur.moveDur)
+            const e = easeOutCubic(p)
+            const u = 1 - e
+            cur.x = u * u * cur.startX + 2 * u * e * cur.ctrlX + e * e * cur.targetX
+            cur.y = u * u * cur.startY + 2 * u * e * cur.ctrlY + e * e * cur.targetY
+            a.trail.push({ x: cur.x, y: cur.y, t: now })
+            if (p >= 1) cur.moveStart = 0
+          }
+          a.trail = a.trail.filter(pt => now - pt.t < 260)
+
+          if (a.trail.length > 1 && cur.opacity > 0.03) {
+            g.save()
+            for (let i = 1; i < a.trail.length; i++) {
+              const p0 = a.trail[i - 1]
+              const p1 = a.trail[i]
+              const life = 1 - (now - p1.t) / 260
+              g.beginPath()
+              g.moveTo(toX(p0.x), toY(p0.y))
+              g.lineTo(toX(p1.x), toY(p1.y))
+              g.strokeStyle = `rgba(77,107,254,${life * 0.42 * cur.opacity})`
+              g.lineWidth = Math.max(1, life * 4.5)
+              g.lineCap = 'round'
+              g.stroke()
+            }
+            g.restore()
+          }
+
+          if (cur.opacity > 0.02) {
+            const px = toX(cur.x)
+            const py = toY(cur.y)
+            let pressScale = 1
+            if (cur.bounce > 0) {
+              const bp = (now - cur.bounce) / 220
+              if (bp < 1) pressScale = 1 - Math.sin(bp * Math.PI) * 0.24
+              else cur.bounce = 0
+            }
+
+            g.save()
+            g.globalAlpha = cur.opacity
+            g.translate(px, py)
+            g.scale(pressScale, pressScale)
+            g.shadowColor = 'rgba(15,23,42,0.38)'
+            g.shadowBlur = 8
+            g.shadowOffsetY = 2
+            g.beginPath()
+            g.moveTo(0, 0)
+            g.lineTo(0, 18)
+            g.lineTo(4.6, 13.8)
+            g.lineTo(8.5, 21)
+            g.lineTo(11.3, 19.6)
+            g.lineTo(7.4, 12.6)
+            g.lineTo(13.2, 12.2)
+            g.closePath()
+            g.fillStyle = '#4d6bfe'
+            g.fill()
+            g.lineWidth = 1.6
+            g.strokeStyle = '#ffffff'
+            g.stroke()
+            g.restore()
+
+            if (cur.label && now < cur.labelUntil) {
+              g.save()
+              g.globalAlpha = cur.opacity * Math.min(1, (cur.labelUntil - now) / 260)
+              g.font = '500 11px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif'
+              const textW = g.measureText(cur.label).width
+              const pillW = textW + 14
+              const pillH = 22
+              const lx = Math.min(cw - pillW - 6, Math.max(6, px + 14))
+              const ly = Math.min(ch - pillH - 6, Math.max(6, py + 18))
+              g.fillStyle = 'rgba(15,23,42,0.82)'
+              g.beginPath()
+              if (typeof g.roundRect === 'function') g.roundRect(lx, ly, pillW, pillH, 11)
+              else g.rect(lx, ly, pillW, pillH)
+              g.fill()
+              g.fillStyle = '#ffffff'
+              g.fillText(cur.label, lx + 7, ly + 14.5)
+              g.restore()
+            }
+          }
+        }
+
+        rafId = requestAnimationFrame(drawFrame)
+        return () => cancelAnimationFrame(rafId)
+      }, [visible])
+
+      const screenToViewport = (clientX, clientY) => {
+        const stage = stageRef.current
+        if (!stage) return null
+        const rect = stage.getBoundingClientRect()
+        const dr = drawRectRef.current
+        if (!dr.scale || !dr.w || !dr.h) return null
+        const lx = clientX - rect.left - dr.x
+        const ly = clientY - rect.top - dr.y
+        if (lx < 0 || ly < 0 || lx > dr.w || ly > dr.h) return null
+        return {
+          x: Math.round(lx / dr.scale),
+          y: Math.round(ly / dr.scale),
+        }
+      }
+
+      const handleCanvasClick = (e) => {
+        if (!state.running) return
+        const pt = screenToViewport(e.clientX, e.clientY)
+        if (!pt) return
+        animRef.current.humanSuppressedUntil = performance.now() + 2600
+        stageRef.current?.focus?.()
+        void aiBrowserStore.sendInput({ kind: 'click', x: pt.x, y: pt.y, button: 'left' })
+      }
+
+      const handleCanvasWheel = (e) => {
+        if (!state.running) return
+        const pt = screenToViewport(e.clientX, e.clientY)
+        if (!pt) return
+        e.preventDefault()
+        animRef.current.humanSuppressedUntil = performance.now() + 1800
+        void aiBrowserStore.sendInput({ kind: 'wheel', x: pt.x, y: pt.y, deltaX: e.deltaX, deltaY: e.deltaY })
+      }
+
+      const handleCanvasKeyDown = (e) => {
+        if (!state.running) return
+        if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return
+        e.preventDefault()
+        animRef.current.humanSuppressedUntil = performance.now() + 1800
+        if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          void aiBrowserStore.sendInput({ kind: 'text', text: e.key })
+        } else {
+          const mods = []
+          if (e.ctrlKey) mods.push('Ctrl')
+          if (e.metaKey) mods.push('Meta')
+          if (e.altKey) mods.push('Alt')
+          if (e.shiftKey && e.key.length > 1) mods.push('Shift')
+          void aiBrowserStore.sendInput({ kind: 'key', key: [...mods, e.key].join('+') })
+        }
+      }
+
+      const submitUrl = (e) => {
+        e.preventDefault()
+        const target = urlInput.trim()
+        if (!target) return
+        setEditingUrl(false)
+        void aiBrowserStore.action('navigate', target)
+      }
+
+      const submitMobileText = (e) => {
+        e.preventDefault()
+        if (!mobileText) return
+        void aiBrowserStore.sendInput({ kind: 'text', text: mobileText })
+        setMobileText('')
+      }
+
+      const animsOn = state.config?.animationsEnabled !== false
+
+      return h('div', { className: 'ca-ab-root', 'data-ai-browser-panel': '' },
+        // Tab strip
+        state.running && state.tabs.length > 0 ? h('div', { className: 'ca-ab-tabs' },
+          state.tabs.map(tab => h('button', {
+            key: tab.id,
+            type: 'button',
+            className: `ca-ab-tab ${tab.id === state.activeTabId ? 'ca-ab-tab-on' : ''}`,
+            onClick: () => void aiBrowserStore.action('switchtab', '', tab.id),
+            title: tab.url,
+          },
+            h('span', { className: 'ca-ab-tab-title' }, tab.loading ? '加载中…' : (tab.title || '新标签页')),
+            state.tabs.length > 1 ? h('span', {
+              className: 'ca-ab-tab-x',
+              role: 'button',
+              'aria-label': '关闭标签页',
+              onClick: (e) => {
+                e.stopPropagation()
+                void aiBrowserStore.action('closetab', '', tab.id)
+              },
+            }, '×') : null,
+          )),
+          h('button', {
+            type: 'button',
+            className: 'ca-ab-tab-add',
+            title: '新建标签页',
+            onClick: () => void aiBrowserStore.action('newtab', ''),
+          }, '+'),
+        ) : null,
+
+        // Compact navigation toolbar
+        h('div', { className: 'ca-ab-bar' },
+          h('button', {
+            type: 'button',
+            className: 'ca-ab-ico-btn',
+            title: '后退',
+            disabled: !state.running || !activeTab?.canGoBack,
+            onClick: () => void aiBrowserStore.action('back'),
+          }, '←'),
+          h('button', {
+            type: 'button',
+            className: 'ca-ab-ico-btn',
+            title: '前进',
+            disabled: !state.running || !activeTab?.canGoForward,
+            onClick: () => void aiBrowserStore.action('forward'),
+          }, '→'),
+          h('button', {
+            type: 'button',
+            className: 'ca-ab-ico-btn',
+            title: '刷新',
+            disabled: !state.running,
+            onClick: () => void aiBrowserStore.action('reload'),
+          }, '↻'),
+          h('form', { className: 'ca-ab-url-form', onSubmit: submitUrl },
+            h('input', {
+              type: 'text',
+              className: 'ca-ab-url-input',
+              value: urlInput,
+              placeholder: '输入网址（如 localhost:3000 或 example.com）',
+              onFocus: () => setEditingUrl(true),
+              onBlur: () => setEditingUrl(false),
+              onChange: (e) => setUrlInput(e.target.value),
+            }),
+          ),
+          h('button', {
+            type: 'button',
+            className: `ca-ab-ico-btn ${animsOn ? 'ca-ab-ico-on' : ''}`,
+            title: animsOn ? '关闭虚拟鼠标动效' : '开启虚拟鼠标动效',
+            onClick: () => void aiBrowserStore.updateConfig({ animationsEnabled: !animsOn }),
+          }, '✨'),
+          h('button', {
+            type: 'button',
+            className: `ca-ab-ico-btn ${showMobileKeys ? 'ca-ab-ico-on' : ''}`,
+            title: '输入文本 / 快捷按键（手机接管专用）',
+            onClick: () => setShowMobileKeys(v => !v),
+          }, '⌨'),
+          state.running ? h('button', {
+            type: 'button',
+            className: 'ca-ab-ico-btn ca-ab-stop-btn',
+            title: '停止后台浏览器',
+            onClick: () => void aiBrowserStore.action('stop'),
+          }, '■') : null,
+        ),
+
+        // Human takeover banner
+        state.humanWait ? h('div', { className: 'ca-ab-human-banner' },
+          h('div', { className: 'ca-ab-human-copy' },
+            h('strong', null, 'AI 请求你接管操作'),
+            h('span', null, state.humanWait.reason || '完成后请点击继续'),
+          ),
+          h('button', {
+            type: 'button',
+            className: 'ca-ab-human-btn',
+            onClick: () => void aiBrowserStore.resolveHuman('continued'),
+          }, '已完成，继续'),
+        ) : null,
+
+        state.lastError ? h('div', { className: 'ca-err-bar ca-ab-err' }, state.lastError) : null,
+
+        // Dual-canvas live viewport OR clean idle state
+        h('div', {
+          ref: stageRef,
+          className: 'ca-ab-stage',
+          tabIndex: 0,
+          onWheel: handleCanvasWheel,
+          onKeyDown: handleCanvasKeyDown,
+          onPointerMove: (e) => {
+            if (e.pointerType === 'mouse' && state.running) {
+              animRef.current.humanSuppressedUntil = performance.now() + 900
+            }
+          },
+        },
+          state.running && state.frame
+            ? h(React.Fragment, null,
+                h('canvas', {
+                  ref: screenCanvasRef,
+                  className: 'ca-ab-canvas',
+                  onClick: handleCanvasClick,
+                  onContextMenu: (e) => {
+                    e.preventDefault()
+                    const pt = screenToViewport(e.clientX, e.clientY)
+                    if (pt) void aiBrowserStore.sendInput({ kind: 'click', x: pt.x, y: pt.y, button: 'right' })
+                  },
+                }),
+                h('canvas', {
+                  ref: animCanvasRef,
+                  className: 'ca-ab-anim-canvas',
+                }),
+              )
+            : h('div', { className: 'ca-ab-empty' },
+                h(BrowserSparkleIcon, { size: 32 }),
+                h('div', { className: 'ca-ab-empty-title' },
+                  state.installed ? '内置 AI 浏览器已就绪' : '未检测到 Chrome / Chromium / Edge'),
+                h('div', { className: 'ca-ab-empty-desc' },
+                  state.installed
+                    ? `复用本机 ${state.browserName || 'Chromium'} · 支持无桌面 Linux 与手机接管 · 虚拟鼠标 60 FPS 动画`
+                    : (state.platform === 'linux'
+                        ? '请在服务器安装：sudo apt install -y chromium，或在「设置 → Agent 管理」指定路径。'
+                        : '请安装 Chrome / Edge，或在「设置 → Agent 管理」手动指定浏览器路径。')),
+                state.installed ? h('button', {
+                  type: 'button',
+                  className: 'ca-ab-start-btn',
+                  onClick: () => void aiBrowserStore.action('navigate', 'https://example.com'),
+                }, '启动浏览器预览') : null,
+              ),
+        ),
+
+        // Optional quick input / key bar (especially handy on mobile touchscreens!)
+        showMobileKeys && state.running ? h('form', { className: 'ca-ab-keybar', onSubmit: submitMobileText },
+          h('input', {
+            type: 'text',
+            className: 'ca-ab-url-input',
+            value: mobileText,
+            placeholder: '输入文字发送到当前网页输入框…',
+            onChange: (e) => setMobileText(e.target.value),
+          }),
+          h('button', { type: 'submit', className: 'ca-ab-human-btn' }, '输入'),
+          h('button', { type: 'button', className: 'ca-ab-ico-btn', onClick: () => void aiBrowserStore.sendInput({ kind: 'key', key: 'Enter' }) }, '↵'),
+          h('button', { type: 'button', className: 'ca-ab-ico-btn', onClick: () => void aiBrowserStore.sendInput({ kind: 'key', key: 'Backspace' }) }, '⌫'),
+          h('button', { type: 'button', className: 'ca-ab-ico-btn', onClick: () => void aiBrowserStore.sendInput({ kind: 'key', key: 'Escape' }) }, 'Esc'),
+        ) : null,
+      )
     }
 
     // ------------------------------------------------------------------------
@@ -3630,6 +4673,16 @@ window.__ModuleLoader__.load({
       dsh_list_tools: '发现 DSH 插件与 MCP 工具',
       dsh_call_tool: '调用 DSH 插件/MCP 工具',
       hub_team_tasks: '协作共享任务板',
+      browser_open: 'AI 浏览器 · 打开网页',
+      browser_snapshot: 'AI 浏览器 · 扫描页面',
+      browser_click: 'AI 浏览器 · 点击元素',
+      browser_type: 'AI 浏览器 · 输入文本',
+      browser_press: 'AI 浏览器 · 按键',
+      browser_scroll: 'AI 浏览器 · 滚动页面',
+      browser_screenshot: 'AI 浏览器 · 截图',
+      browser_tabs: 'AI 浏览器 · 标签页',
+      browser_inspect: 'AI 浏览器 · 诊断调试',
+      browser_wait_for_human: 'AI 浏览器 · 请求人工接管',
     }
 
     function HubCompactToolCard(props) {
@@ -3653,6 +4706,12 @@ window.__ModuleLoader__.load({
       else if (toolName === 'hub_message') subtitle = `${args.workerId || ''}${args.interrupt ? '（已中断）' : ''}`
       else if (toolName === 'hub_team_tasks') subtitle = `${args.action || 'list'}${args.subject ? ` · ${args.subject}` : ''}`
       else if (toolName === 'hub_list_agents' && resultObj?.agents) subtitle = `${resultObj.agents.length} 个 Agent`
+      else if (toolName === 'browser_open') subtitle = args.url || resultObj?.url || ''
+      else if (toolName === 'browser_click') subtitle = args.ref ? `ref ${args.ref}` : (args.x !== undefined ? `(${args.x}, ${args.y})` : '')
+      else if (toolName === 'browser_type') subtitle = args.text ? `「${String(args.text).slice(0, 24)}」` : ''
+      else if (toolName === 'browser_wait_for_human') subtitle = args.reason || '等待用户接管'
+      else if (toolName === 'browser_screenshot') subtitle = args.annotate ? '带元素框标注' : (resultObj?.width ? `${resultObj.width}×${resultObj.height}` : '')
+      const isBrowserTool = AI_BROWSER_TOOLS.includes(toolName)
 
       const childLink = resultObj?.childSessionId
         ? { childId: resultObj.childSessionId, parentId: resultObj.parentSessionId || sessionId }
@@ -3665,7 +4724,7 @@ window.__ModuleLoader__.load({
           className: 'ca-tool-head',
           onClick: () => { if (resultText) setExpanded(v => !v) },
         },
-          h('span', { className: 'ca-tool-ico' }, h(AgentIcon, { runtime: 'native', size: 13 })),
+          h('span', { className: 'ca-tool-ico' }, isBrowserTool ? h(BrowserSparkleIcon, { size: 13 }) : h(AgentIcon, { runtime: 'native', size: 13 })),
           h('span', { className: 'ca-tool-title' }, title),
           subtitle ? h('span', { className: 'ca-tool-summary' }, subtitle) : null,
           h('div', { className: 'ca-tool-right', onClick: e => e.stopPropagation() },
@@ -3675,6 +4734,15 @@ window.__ModuleLoader__.load({
               isRunning ? h('span', { className: 'ca-busy-dot' }) : null,
               isError ? '失败' : (isRunning ? '执行中…' : '完成'),
             ),
+            isBrowserTool
+              ? h('button', {
+                  type: 'button',
+                  className: 'ca-tool-open-btn',
+                  onClick: () => {
+                    try { ctx.get?.('sidebarRight')?.openTab?.(AI_BROWSER_KIND) } catch { /* ignore */ }
+                  },
+                }, '侧栏查看')
+              : null,
             childLink
               ? h('button', {
                   type: 'button',
@@ -4352,6 +5420,60 @@ window.__ModuleLoader__.load({
 @media (max-width: 420px){
   .ca-mini-bar{display:none}
 }
+
+/* Built-in AI Browser Right-Sidebar Panel & 60 FPS Virtual Cursor Viewport */
+.ca-ab-root{display:flex;flex-direction:column;height:100%;min-height:0;min-width:0;background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary)}
+.ca-ab-tabs{display:flex;align-items:center;gap:4px;padding:6px 8px 0;overflow-x:auto;scrollbar-width:none;border-bottom:0.5px solid var(--dsw-alias-border-l1);flex:none}
+.ca-ab-tabs::-webkit-scrollbar{display:none}
+.ca-ab-tab{display:inline-flex;align-items:center;gap:6px;max-width:170px;height:28px;padding:0 8px 0 10px;border:none;border-radius:8px 8px 0 0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;cursor:pointer;flex:none}
+.ca-ab-tab:hover{background:var(--dsw-alias-interactive-bg-hover)}
+.ca-ab-tab-on{background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary);font-weight:500;box-shadow:0 -1px 0 var(--dsw-alias-border-l1) inset}
+.ca-ab-tab-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ca-ab-tab-x{font-size:14px;line-height:1;opacity:.65;padding:0 2px}
+.ca-ab-tab-x:hover{opacity:1}
+.ca-ab-tab-add{width:26px;height:26px;border:none;border-radius:7px;background:transparent;color:var(--dsw-alias-label-secondary);font-size:16px;cursor:pointer;flex:none}
+.ca-ab-tab-add:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+
+.ca-ab-bar{display:flex;align-items:center;gap:5px;padding:7px 8px;border-bottom:0.5px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-base,#fff);flex:none}
+.ca-ab-ico-btn{display:inline-flex;align-items:center;justify-content:center;min-width:28px;height:28px;padding:0 6px;border:none;border-radius:7px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:13.5px;cursor:pointer;flex:none;transition:background .12s ease,color .12s ease}
+.ca-ab-ico-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+.ca-ab-ico-btn:disabled{opacity:.38;cursor:default}
+.ca-ab-ico-on{background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#4d6bfe) 14%,transparent);color:var(--dsw-alias-state-business-primary,#4d6bfe)}
+.ca-ab-stop-btn{color:var(--dsw-alias-state-error-primary,#dc2626)}
+.ca-ab-url-form{flex:1;min-width:0;display:flex}
+.ca-ab-url-input{flex:1;min-width:0;height:28px;padding:0 10px;border:0.5px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l1));border-radius:999px;background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.07));color:var(--dsw-alias-label-primary);font:inherit;font-size:12.5px;outline:none}
+.ca-ab-url-input:focus{border-color:var(--dsw-alias-state-business-primary,#4d6bfe);background:var(--dsw-alias-bg-layer-1,#fff)}
+
+.ca-ab-human-banner{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;background:rgba(217,119,6,.12);border-bottom:0.5px solid rgba(217,119,6,.3);flex:none}
+.ca-ab-human-copy{display:flex;flex-direction:column;gap:2px;min-width:0;font-size:12px}
+.ca-ab-human-copy strong{color:var(--dsw-alias-state-warn-label,#b45309);font-size:12.5px}
+.ca-ab-human-copy span{color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ca-ab-human-btn{height:28px;padding:0 12px;border:none;border-radius:999px;background:var(--dsw-alias-state-business-primary,#4d6bfe);color:#fff;font:inherit;font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;flex:none}
+.ca-ab-human-btn:hover{filter:brightness(1.06)}
+
+.ca-ab-err{margin:6px 8px 0;flex:none}
+.ca-ab-stage{position:relative;flex:1 1 auto;min-height:180px;min-width:0;background:var(--dsw-alias-bg-module-platform,#0f172a0d);overflow:hidden;outline:none;display:flex;align-items:center;justify-content:center}
+.ca-ab-canvas{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:pointer;touch-action:manipulation}
+.ca-ab-anim-canvas{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none;z-index:2}
+
+.ca-ab-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:28px 22px;text-align:center;color:var(--dsw-alias-label-secondary);max-width:340px}
+.ca-ab-empty-title{font-size:14.5px;font-weight:600;color:var(--dsw-alias-label-primary)}
+.ca-ab-empty-desc{font-size:12px;line-height:1.55;color:var(--dsw-alias-label-tertiary)}
+.ca-ab-start-btn{margin-top:4px;height:34px;padding:0 16px;border:none;border-radius:999px;background:var(--dsw-alias-state-business-primary,#4d6bfe);color:#fff;font:inherit;font-size:13px;font-weight:500;cursor:pointer}
+.ca-ab-keybar{display:flex;align-items:center;gap:5px;padding:7px 8px;border-top:0.5px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-base,#fff);flex:none}
+
+.ca-ab-set-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:0.5px solid var(--dsw-alias-border-l1)}
+.ca-ab-set-row:last-of-type{border-bottom:none}
+.ca-ab-set-path-row{padding-left:0 !important;padding-bottom:6px}
+.ca-ab-set-editor{padding-left:0 !important;margin-bottom:6px}
+.ca-ab-idle-select{flex:0 0 auto !important;width:110px !important}
+.ca-ab-set-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding-top:6px}
+@media (max-width: 640px){
+  .ca-ab-url-input{font-size:16px;height:34px}
+  .ca-ab-ico-btn{min-width:32px;height:32px}
+  .ca-ab-set-row:has(.ca-ab-idle-select){flex-direction:column;align-items:stretch;gap:6px}
+  .ca-ab-idle-select{width:100% !important;box-sizing:border-box}
+}
 `
 
     return {
@@ -4370,6 +5492,7 @@ window.__ModuleLoader__.load({
         const permissionStore = createPermissionStore(ctx)
         const runtimeStatusStore = createRuntimeStatusStore(ctx)
         const presetStore = createPresetStore(ctx)
+        const aiBrowserStore = createAiBrowserStore(ctx)
 
         const warmTimer = setTimeout(() => {
           void runtimeStatusStore.load()
@@ -4379,6 +5502,7 @@ window.__ModuleLoader__.load({
           void mcpToolsStore.load()
           void permissionStore.load()
           void presetStore.load()
+          void aiBrowserStore.loadStatus()
         }, 350)
         const interval = setInterval(() => {
           if (document.visibilityState === 'visible') void quotaStore.load(false)
@@ -4521,7 +5645,7 @@ window.__ModuleLoader__.load({
             order: 2,
             label: () => 'Agent 管理',
           },
-          () => h(QuotasSettingsPage, { quotaStore, balanceStore, usageStore, mcpToolsStore, permissionStore, runtimeStatusStore }),
+          () => h(QuotasSettingsPage, { quotaStore, balanceStore, usageStore, mcpToolsStore, permissionStore, runtimeStatusStore, aiBrowserStore }),
         ))
 
         ctx.slots.inject('settings.section.icon', () => ctx.slots.register(
@@ -4570,7 +5694,7 @@ window.__ModuleLoader__.load({
                 sessionsList: ctx.sessions?.list ?? null,
               }),
             ),
-            ...['hub_wait', 'hub_message', 'hub_list_agents', 'hub_team_tasks', 'dsh_list_tools', 'dsh_call_tool'].map(key =>
+            ...['hub_wait', 'hub_message', 'hub_list_agents', 'hub_team_tasks', 'dsh_list_tools', 'dsh_call_tool', ...AI_BROWSER_TOOLS].map(key =>
               ctx.slots.register(
                 { name: 'tool.call.toolview', key },
                 props => h(HubCompactToolCard, { ...props, ctx }),
@@ -4582,6 +5706,54 @@ window.__ModuleLoader__.load({
               try { d() } catch { /* ignore */ }
             }
           }
+        })
+
+        // 8. Soft-optional Right-Sidebar AI Browser Tab (interactive live Screencast + 60 FPS virtual cursor)
+        ctx.inject(['sidebarRight', 'sidebarRightTabs'], (sbCtx) => {
+          if (!sbCtx?.sidebarRight || !sbCtx?.sidebarRightTabs || typeof sbCtx.sidebarRightTabs.register !== 'function') return
+          const disposeType = sbCtx.sidebarRightTabs.register({
+            id: AI_BROWSER_TAB_ID,
+            kind: AI_BROWSER_KIND,
+            multiple: false,
+            keepMounted: true,
+            priority: 'extension',
+            title: () => 'AI 浏览器',
+            guide: [{
+              id: 'ai-browser',
+              order: 35,
+              title: () => 'AI 浏览器',
+              description: () => '实时观看与接管 AI 操作的浏览器（60 FPS 动效）',
+              icon: BrowserSparkleIcon,
+            }],
+          })
+          const disposeBody = sbCtx.slots.inject('sidebar.right.pane.tab', () => sbCtx.slots.register(
+            { name: 'sidebar.right.pane.tab', key: AI_BROWSER_TAB_ID },
+            props => h(AiBrowserBody, { ...props, aiBrowserStore }),
+          ))
+          const disposeTitle = sbCtx.slots.inject('sidebar.right.pane.tab.title', () => sbCtx.slots.register(
+            { name: 'sidebar.right.pane.tab.title', key: AI_BROWSER_TAB_ID },
+            () => h(AiBrowserTitle),
+          ))
+          const disposeWatcher = aiBrowserStore.startAutoOpenWatcher(() => {
+            try { sbCtx.sidebarRight.openTab(AI_BROWSER_KIND) } catch { /* no active session yet */ }
+          })
+
+          sbCtx.effect(() => () => {
+            disposeWatcher()
+            try {
+              const snap = sbCtx.sidebarRight.openTabs?.getSnapshot?.()
+              if (Array.isArray(snap)) {
+                for (const item of snap) {
+                  if (item?.kind === AI_BROWSER_KIND && typeof sbCtx.sidebarRight.closeIn === 'function') {
+                    try { sbCtx.sidebarRight.closeIn(item.sessionId, item.tabId) } catch { /* ignore */ }
+                  }
+                }
+              }
+            } catch { /* ignore */ }
+            try { disposeBody?.() } catch { /* ignore */ }
+            try { disposeTitle?.() } catch { /* ignore */ }
+            try { disposeType?.() } catch { /* ignore */ }
+          })
         })
       },
     }

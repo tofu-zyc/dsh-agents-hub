@@ -1,0 +1,197 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  AiBrowserManager,
+  buildChromiumLaunchArgs,
+  detectBrowserExecutable,
+  sanitizeUserAgent,
+  validateNavigationUrl,
+} from '../browser-engine.js'
+import { HubMcpServer } from '../hub-mcp.js'
+
+test('validateNavigationUrl blocks dangerous schemes and DSH own origin while allowing localhost dev URLs', () => {
+  const blocked = ['http://127.0.0.1:18421', 'http://localhost:18421']
+
+  assert.equal(validateNavigationUrl('file:///etc/passwd', blocked).ok, false)
+  assert.equal(validateNavigationUrl('javascript:alert(1)', blocked).ok, false)
+  assert.equal(validateNavigationUrl('data:text/html,<h1>x</h1>', blocked).ok, false)
+  assert.equal(validateNavigationUrl('chrome://settings', blocked).ok, false)
+  assert.equal(validateNavigationUrl('http://user:pass@example.com', blocked).ok, false)
+  assert.equal(validateNavigationUrl('http://127.0.0.1:18421/settings', blocked).ok, false)
+  assert.equal(validateNavigationUrl('http://localhost:18421/?token=abc', blocked).ok, false)
+
+  assert.deepEqual(validateNavigationUrl('localhost:3000', blocked), { ok: true, url: 'http://localhost:3000/' })
+  assert.deepEqual(validateNavigationUrl('example.com/docs', blocked), { ok: true, url: 'https://example.com/docs' })
+  assert.deepEqual(validateNavigationUrl('http://127.0.0.1:5173/app', blocked), { ok: true, url: 'http://127.0.0.1:5173/app' })
+})
+
+test('buildChromiumLaunchArgs adds container/root flags on headless Linux and strips HeadlessChrome UA', () => {
+  const linuxRootArgs = buildChromiumLaunchArgs({
+    userDataDir: '/tmp/profile',
+    platform: 'linux',
+    isRoot: true,
+    isContainer: true,
+  })
+  assert.ok(linuxRootArgs.includes('--headless=new'))
+  assert.ok(linuxRootArgs.includes('--no-sandbox'))
+  assert.ok(linuxRootArgs.includes('--disable-dev-shm-usage'))
+  assert.ok(linuxRootArgs.includes('--disable-gpu'))
+  assert.ok(linuxRootArgs.includes('--disable-blink-features=AutomationControlled'))
+  assert.ok(linuxRootArgs.includes('--user-data-dir=/tmp/profile'))
+
+  const cleanUa = sanitizeUserAgent('Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/134.0.0.0 Safari/537.36')
+  assert.equal(cleanUa.includes('HeadlessChrome'), false)
+  assert.ok(cleanUa.includes('Chrome/134.0.0.0'))
+})
+
+test('hub-mcp forwards browser screenshot images as native MCP image content blocks', async () => {
+  const hubMcp = new HubMcpServer()
+  try {
+    const fakeBase64 = Buffer.from('fake-jpeg-bytes').toString('base64')
+    const scope = await hubMcp.openTurnScope({
+      runtime: 'codex',
+      cwd: process.cwd(),
+      bridgeDshTools: true,
+      listDshTools: async () => ({
+        tools: [{
+          name: 'browser_screenshot',
+          source: 'plugin',
+          description: 'Capture browser screenshot',
+          parameters: { type: 'object', properties: {} },
+        }],
+      }),
+      callDshTool: async () => ({
+        tool: 'browser_screenshot',
+        isError: false,
+        output: '已截取测试页',
+        images: [{ data: fakeBase64, mimeType: 'image/jpeg' }],
+      }),
+    })
+
+    const resp = await fetch(scope.mcpUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${scope.token}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'dsh__browser_screenshot', arguments: {} },
+      }),
+    }).then(r => r.json())
+
+    assert.equal(resp.result.isError, false)
+    assert.equal(resp.result.content.length, 2)
+    assert.equal(resp.result.content[0].type, 'text')
+    assert.equal(resp.result.content[0].text.includes(fakeBase64), false)
+    assert.equal(resp.result.content[1].type, 'image')
+    assert.equal(resp.result.content[1].data, fakeBase64)
+    assert.equal(resp.result.content[1].mimeType, 'image/jpeg')
+  } finally {
+    hubMcp.close()
+  }
+})
+
+test('AiBrowserManager drives real headless Chromium/Edge end-to-end with virtual pointer events', { timeout: 45_000 }, async (t) => {
+  const detected = detectBrowserExecutable()
+  if (!detected) {
+    t.skip('No local Chrome / Edge / Chromium binary available on this host')
+    return
+  }
+
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'dsh-ai-browser-test-'))
+  const html = `<!doctype html>
+  <html lang="zh-CN">
+  <head><meta charset="utf-8"><title>AI 浏览器测试页</title></head>
+  <body style="font-family:sans-serif;padding:24px;height:1800px;">
+    <h1>内置浏览器冒烟测试</h1>
+    <input id="q" type="text" placeholder="请输入关键词" style="padding:8px;width:240px;" />
+    <button id="btn" type="button" style="padding:8px 16px;" onclick="window.__clicks=(window.__clicks||0)+1;document.getElementById('out').textContent='已点击:'+window.__clicks+':'+document.getElementById('q').value;console.error('TEST_CONSOLE_ERR');">提交操作</button>
+    <div id="out" style="margin-top:16px;">未点击</div>
+  </body>
+  </html>`
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(html)
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+  const url = `http://127.0.0.1:${port}/`
+
+  const manager = new AiBrowserManager({
+    configPath: join(tmpRoot, 'config.json'),
+    profileDir: join(tmpRoot, 'profile'),
+    getBlockedOrigins: () => ['http://127.0.0.1:18421'],
+  })
+
+  try {
+    // Use temporary incognito mode for test hygiene
+    manager.updateConfig({ persistProfile: false, animationsEnabled: true })
+
+    const opened = await manager.open({ url, sessionId: 'test-session' })
+    assert.equal(opened.title, 'AI 浏览器测试页')
+    assert.ok(opened.elementCount >= 2)
+    assert.ok(opened.snapshot.includes('提交操作'))
+
+    const snap = await manager.snapshot({ includeText: true })
+    const inputLine = snap.snapshot.split('\n').find(l => l.includes('请输入关键词'))
+    const btnLine = snap.snapshot.split('\n').find(l => l.includes('提交操作'))
+    assert.ok(inputLine, `Missing input ref in:\n${snap.snapshot}`)
+    assert.ok(btnLine, `Missing button ref in:\n${snap.snapshot}`)
+    const inputRef = inputLine.match(/^\[(e\d+)\]/)?.[1]
+    const btnRef = btnLine.match(/^\[(e\d+)\]/)?.[1]
+
+    // Type Unicode/Chinese text
+    const typed = await manager.type({ ref: inputRef, text: '你好DSH', clear: true })
+    assert.equal(typed.ok, true)
+
+    // Click button and verify virtual pointer animation events + DOM update
+    const clicked = await manager.click({ ref: btnRef })
+    assert.equal(clicked.ok, true)
+    const afterInspect = await manager.inspect({ evalJs: 'document.getElementById("out").textContent' })
+    assert.equal(afterInspect.evalResult, '已点击:1:你好DSH')
+    assert.ok(afterInspect.consoleLogs.some(l => l.text.includes('TEST_CONSOLE_ERR')))
+
+    const eventTypes = manager.events.map(e => e.type)
+    assert.ok(eventTypes.includes('highlight'), 'Expected highlight animation event')
+    assert.ok(eventTypes.includes('move'), 'Expected move animation event')
+    assert.ok(eventTypes.includes('click'), 'Expected click animation event')
+
+    // Scroll
+    const scrolled = await manager.scroll({ direction: 'down', amount: 400 })
+    assert.equal(scrolled.ok, true)
+    assert.ok(manager.events.some(e => e.type === 'scroll'))
+
+    // Screenshot (plain + Set-of-Mark annotated)
+    const shotPlain = await manager.screenshot({ annotate: false })
+    assert.equal(shotPlain.mimeType, 'image/jpeg')
+    assert.equal(shotPlain.buffer[0], 0xff)
+    assert.equal(shotPlain.buffer[1], 0xd8)
+    const shotAnnotated = await manager.screenshot({ annotate: true })
+    assert.equal(shotAnnotated.buffer[0], 0xff)
+    assert.equal(shotAnnotated.buffer[1], 0xd8)
+    const overlayGone = await manager.inspect({ evalJs: '!document.getElementById("__dsh_som_overlay")' })
+    assert.equal(overlayGone.evalResult, true)
+
+    // Human takeover flow
+    const waitPromise = manager.waitForHuman({ reason: '请完成测试确认', timeoutSec: 20, sessionId: 'test-session' })
+    await new Promise(r => setTimeout(r, 30))
+    assert.equal(manager.status().humanWait?.reason, '请完成测试确认')
+    const resolved = manager.resolveHuman('continued')
+    assert.equal(resolved.ok, true)
+    const waitOutcome = await waitPromise
+    assert.equal(waitOutcome.status, 'continued')
+
+    // Viewer poll returns live frame + animation events
+    const polled = await manager.poll({ lastFrameSeq: 0, lastEventSeq: 0, lastStateSeq: 0, waitMs: 400, includeFrame: true })
+    assert.ok(polled.events.length >= 3)
+  } finally {
+    await manager.dispose()
+    server.close()
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})

@@ -1,6 +1,6 @@
 {
   "name": "dsh-agents-hub",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "author": "tofu-zyc <tofu.zyc@foxmail.com>",
   "license": "MIT",
   "homepage": "https://github.com/tofu-zyc/dsh-agents-hub#readme",
@@ -48,6 +48,7 @@
     "./orchestrator": "./orchestrator.js",
     "./permissions": "./permissions.js",
     "./hub-mcp": "./hub-mcp.js",
+    "./browser-engine": "./browser-engine.js",
     "./client": "./client.js",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
@@ -92,6 +93,7 @@
     "orchestrator.js",
     "permissions.js",
     "hub-mcp.js",
+    "browser-engine.js",
     "pi-hub-extension.mjs",
     "client.js",
     "assets/icons/",
