@@ -1,0 +1,339 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import vm from 'node:vm'
+import { join, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import {
+  normalizeResetTime,
+  parseAgyUsage,
+  parseCodexRateLimits,
+  parseKimiUsages,
+} from '../quota.js'
+import {
+  UsageLedger,
+  createUsageProjection,
+  estimateUsageUsd,
+  resolveModelPricing,
+} from '../usage.js'
+
+const pluginDir = join(dirname(fileURLToPath(import.meta.url)), '..')
+
+test('parseCodexRateLimits extracts plan, 5h/7d remaining percentages, and reset ISO times', () => {
+  const card = parseCodexRateLimits({
+    rateLimits: {
+      limitId: 'codex',
+      planType: 'plus',
+      primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: 1798184027 },
+      secondary: { usedPercent: 33, windowDurationMins: 10080, resetsAt: 1798340935 },
+      credits: { hasCredits: true, unlimited: false, balance: '14.50' },
+    },
+  }, 1700000000000)
+
+  assert.equal(card.runtime, 'codex')
+  assert.equal(card.status, 'ok')
+  assert.equal(card.plan, 'Plus')
+  assert.equal(card.credits, '14.50')
+  assert.equal(card.windows.length, 2)
+  assert.equal(card.windows[0].shortLabel, '5h')
+  assert.equal(card.windows[0].remainingPercent, 88)
+  assert.equal(card.windows[0].usedPercent, 12)
+  assert.ok(card.windows[0].resetsAt.startsWith('2026-'))
+  assert.equal(card.windows[1].shortLabel, '7d')
+  assert.equal(card.windows[1].remainingPercent, 67)
+})
+
+test('parseAgyUsage parses structured JSON groups and orders 5h before weekly', () => {
+  const card = parseAgyUsage({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.9857, reset_time: '2026-12-31T07:58:04Z' },
+              { id: 'gemini-5h', window: '5h', remaining_fraction: 0.9429, reset_time: '2026-12-25T07:18:33Z' },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              { id: '3p-weekly', window: 'weekly', remaining_fraction: 0.9713, reset_time: '2026-12-31T13:59:47Z' },
+              { id: '3p-5h', window: '5h', remaining_fraction: 1 },
+            ],
+          },
+        ],
+      },
+    },
+  }, 1700000000000)
+
+  assert.equal(card.runtime, 'agy')
+  assert.equal(card.status, 'ok')
+  assert.equal(card.windows.length, 4)
+  assert.equal(card.windows[0].id, 'gemini-5h')
+  assert.equal(card.windows[0].remainingPercent, 94)
+  assert.equal(card.windows[1].id, 'gemini-weekly')
+  assert.equal(card.windows[1].remainingPercent, 99)
+  assert.equal(card.windows[2].id, '3p-5h')
+  assert.equal(card.windows[2].remainingPercent, 100)
+  assert.equal(card.windows[3].id, '3p-weekly')
+  assert.equal(card.windows[3].remainingPercent, 97)
+})
+
+test('parseAgyUsage falls back cleanly to tab-separated text output', () => {
+  const tsv = [
+    'Gemini Models\tFive Hour Limit Remaining\t91%\t2026-12-25T07:18:33Z',
+    'Claude and GPT models\tWeekly Limit Remaining\t80%\t2026-12-31T13:59:47Z',
+  ].join('\n')
+  const card = parseAgyUsage(tsv)
+  assert.equal(card.status, 'ok')
+  assert.equal(card.windows.length, 2)
+  assert.equal(card.windows[0].remainingPercent, 91)
+  assert.equal(card.windows[1].remainingPercent, 80)
+})
+
+test('parseKimiUsages parses both populated quota windows and empty {} gracefully', () => {
+  const populated = parseKimiUsages({
+    user: { membership: { level: 'LEVEL_PRO' } },
+    limits: [
+      { window: { duration: 300, timeUnit: 'TIME_UNIT_MINUTE' }, detail: { limit: 100, used: 25, remaining: 75, resetTime: '2026-12-25T10:00:00Z' } },
+    ],
+    usage: { limit: 1000, used: 100, remaining: 900 },
+  })
+  assert.equal(populated.status, 'ok')
+  assert.equal(populated.plan, 'PRO')
+  assert.equal(populated.windows.length, 2)
+  assert.equal(populated.windows[0].shortLabel, '5h')
+  assert.equal(populated.windows[0].remainingPercent, 75)
+  assert.equal(populated.windows[1].remainingPercent, 90)
+
+  const empty = parseKimiUsages({})
+  assert.equal(empty.status, 'no-plan')
+  assert.equal(empty.windows.length, 0)
+  assert.ok(empty.note.length > 0)
+})
+
+test('normalizeResetTime handles unix seconds, ms, and ISO strings', () => {
+  assert.ok(normalizeResetTime(1798184027).endsWith('Z'))
+  assert.ok(normalizeResetTime(1798184027000).endsWith('Z'))
+  assert.equal(normalizeResetTime('2026-12-31T07:58:04Z'), '2026-12-31T07:58:04.000Z')
+  assert.equal(normalizeResetTime(''), null)
+})
+
+test('client.js registers all 4 UI slots cleanly inside a simulated browser module loader', () => {
+  const src = readFileSync(join(pluginDir, 'client.js'), 'utf8')
+  let loadedDef = null
+  const styles = []
+  const timers = []
+
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(def) { loadedDef = def },
+      },
+      innerWidth: 1440,
+      innerHeight: 900,
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    document: {
+      visibilityState: 'visible',
+      head: { appendChild(el) { styles.push(el) } },
+      body: {},
+      createElement(tag) {
+        return { tag, dataset: {}, textContent: '', remove() { this.removed = true } }
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    setTimeout(fn) { const id = timers.length + 1; timers.push(id); return id },
+    clearTimeout() {},
+    setInterval() { return 99 },
+    clearInterval() {},
+    requestAnimationFrame(fn) { fn() },
+    Date,
+    Math,
+    Array,
+    Object,
+    Set,
+    String,
+    Number,
+    Boolean,
+    Promise,
+    Error,
+  }
+
+  vm.runInNewContext(src, sandbox, { filename: 'client.js' })
+  assert.equal(loadedDef.id, 'dsh-agents-hub')
+
+  const ReactMock = {
+    createElement: (...args) => ({ args }),
+    Fragment: Symbol('Fragment'),
+    useState: (v) => [v, () => {}],
+    useMemo: (fn) => fn(),
+    useCallback: (fn) => fn,
+    useEffect() {},
+    useLayoutEffect() {},
+    useRef: (v) => ({ current: v }),
+    useSyncExternalStore: (_sub, get) => get(),
+  }
+
+  const plugin = loadedDef.factory((mod) => {
+    if (mod === 'react') return ReactMock
+    if (mod === 'react-dom') return { createPortal: (node) => node }
+    throw new Error(`unexpected require: ${mod}`)
+  })
+
+  assert.deepEqual([...plugin.inject], ['slots', 'sessions', 'connection'])
+
+  const registered = []
+  const disposers = []
+  const mockCtx = {
+    slots: {
+      inject(_name, fn) { return fn() },
+      register(opts, comp) {
+        registered.push({ opts, comp })
+        return () => {}
+      },
+    },
+    sessions: {
+      list: { getSnapshot: () => ({ byId: {} }), subscribe: () => () => {} },
+      subagentAddress: () => undefined,
+    },
+    modelDirectories: {
+      directoryFor: () => ({
+        store: { getSnapshot: () => ({ status: 'ready', groups: [], current: null, pending: null, error: null }), subscribe: () => () => {} },
+        load: async () => {},
+        select: async () => ({ ok: true }),
+      }),
+    },
+    connection: { rpc: { call: async () => ({ ok: true, value: { runtimes: [] } }) } },
+    effect(fn) { disposers.push(fn()) },
+    on() { return () => {} },
+    inject(_deps, fn) { fn(mockCtx) },
+  }
+
+  plugin.apply(mockCtx)
+
+  assert.equal(styles.length, 1)
+  assert.equal(styles[0].dataset.plugin, 'dsh-agents-hub')
+
+  const names = registered.map(r => r.opts.name)
+  assert.deepEqual(names, [
+    'conversation.hero.agentPreset',
+    'conversation.input.model',
+    'conversation.input.permission',
+    'conversation.session.header.actions',
+    'conversation.hero.options',
+    'conversation.composer.dock',
+    'conversation.composer.dock',
+    'settings.section',
+    'settings.section.icon',
+    'sidebar.session.row.leading',
+    'conversation.session.panel.activity.item.status',
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
+  ])
+  assert.equal(registered[0].opts.priority, -10)
+  assert.equal(registered[1].opts.priority, -10)
+  assert.equal(registered[2].opts.priority, -10)
+  assert.equal(registered[3].opts.id, 'agent-preset')
+  assert.equal(registered[3].opts.priority, -10)
+  assert.equal(registered[4].opts.id, 'cli-agents-quota-hero')
+  assert.equal(registered[5].opts.id, 'cli-agents-quota')
+  assert.equal(registered[6].opts.id, 'cli-agents-cost')
+  assert.equal(registered[7].opts.id, 'cli-agents-quotas')
+  assert.equal(registered[8].opts.id, 'cli-agents-quotas')
+  assert.equal(registered[9].opts.id, 'cli-agents-row-icon')
+
+  // Verify hero OrcaAgentSwitcher handles sessionId=undefined (directory=null) with stable getSnapshot
+  const heroEntry = registered[0]
+  const injectedNull = heroEntry.opts.inject(undefined)
+  assert.equal(injectedNull.directory, null)
+  let capturedGetSnapshot = null
+  const prevUSES = ReactMock.useSyncExternalStore
+  ReactMock.useSyncExternalStore = (_sub, get) => {
+    if (!capturedGetSnapshot) capturedGetSnapshot = get
+    return get()
+  }
+  try {
+    const wrapper = heroEntry.comp({ ...injectedNull, sessionId: undefined, useProjection: () => undefined })
+    const rendered = wrapper.args[0](wrapper.args[1])
+    assert.ok(rendered)
+    assert.equal(typeof capturedGetSnapshot, 'function')
+    assert.equal(Object.is(capturedGetSnapshot(), capturedGetSnapshot()), true)
+  } finally {
+    ReactMock.useSyncExternalStore = prevUSES
+  }
+
+  // Cleanup effects must run cleanly
+  for (const d of disposers) if (typeof d === 'function') d()
+  assert.equal(styles[0].removed, true)
+})
+
+test('resolveModelPricing & estimateUsageUsd compute API-equivalent USD accurately', () => {
+  const codexPrice = resolveModelPricing('cli-codex', 'gpt-6.3-astra')
+  assert.equal(codexPrice.inputPerM, 2.5)
+  assert.equal(codexPrice.outputPerM, 10)
+  const est = estimateUsageUsd({ inputTokens: 100_000, cacheReadTokens: 400_000, outputTokens: 20_000 }, codexPrice)
+  assert.equal(est.priced, true)
+  // 0.25 + 0.10 + 0.20 = 0.55 USD
+  assert.equal(est.usd, 0.55)
+
+  const unknown = resolveModelPricing('lab2', 'custom-local-model')
+  assert.equal(unknown, null)
+  const unpriced = estimateUsageUsd({ inputTokens: 1000, outputTokens: 500 }, unknown)
+  assert.equal(unpriced.priced, false)
+  assert.equal(unpriced.usd, 0)
+})
+
+test('createUsageProjection and UsageLedger track per-session and persistent cross-session usage with dedupe', () => {
+  const proj = createUsageProjection()
+  let state = proj.init()
+  const ev = {
+    type: 'assistant/message',
+    seq: 12,
+    time: Date.now(),
+    data: {
+      message: { source: { provider: 'cli-agy', model: 'gemini-4-neon' } },
+      usage: { inputTokens: 10_000, cacheReadTokens: 20_000, outputTokens: 1_000 },
+    },
+  }
+  state = proj.apply(state, ev)
+  const view = proj.wire.view(state)
+  assert.equal(proj.wire.viewSchema.safeParse(view).success, true)
+  assert.equal(view.totals.totalTokens, 31_000)
+  assert.equal(view.agents.length, 1)
+  assert.equal(view.agents[0].agent, 'agy')
+  assert.ok(view.totals.estimatedUsd > 0)
+
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-usage-'))
+  try {
+    const file = join(dir, 'usage.json')
+    const ledger = new UsageLedger(file)
+    assert.equal(ledger.recordSessionEvent('sess-1', ev), true)
+    // Duplicate seq is ignored
+    assert.equal(ledger.recordSessionEvent('sess-1', ev), false)
+    ledger.flush()
+
+    const reloaded = new UsageLedger(file)
+    const snap = reloaded.snapshot()
+    assert.equal(snap.totals.totalTokens, 31_000)
+    assert.equal(snap.agents[0].agent, 'agy')
+    assert.equal(snap.today.totalTokens, 31_000)
+
+    const cleared = reloaded.reset()
+    assert.equal(cleared.totals.totalTokens, 0)
+    assert.equal(cleared.agents.length, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -1,0 +1,4 @@
+# dsh-agents-hub self-wiring (dsh.bundle.patch mechanism).
+- insert:
+    - id: dsh-agents-hub
+      name: dsh-agents-hub

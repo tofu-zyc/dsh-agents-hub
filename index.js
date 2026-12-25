@@ -1,0 +1,717 @@
+/**
+ * Host entry point for `dsh-agents-hub`.
+ *
+ * Registers virtual `ctx.llm` provider routes (`cli-codex`, `cli-kimi`, `cli-pi`,
+ * `cli-agy`), model-first turn interception (switch agent & model in one click,
+ * zero preset hopping), per-runtime persistent session resume, and a live
+ * subscription quota RPC service (`cliAgents`) consumed by the T3/Orca-style
+ * browser UI.
+ *
+ * @module dsh-agents-hub
+ */
+import z from '@deepseek-ai/schemastery'
+import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
+import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import {
+  DEFAULT_MODEL_ID,
+  RUNTIME_IDS,
+  RUNTIME_META,
+  discoverModels,
+  readMinimaxLocalAdvisor,
+  resolveRuntimeCommand,
+} from './drivers.js'
+import {
+  bindingProjectionDefinition,
+  executeCliTurnOnAgent,
+  readDshSessionPermissions,
+  readSessionBinding,
+} from './bridge.js'
+import { fetchAllQuotas } from './quota.js'
+import {
+  CREDITS_RECORD_TYPE,
+  UsageLedger,
+  createUsageProjection,
+  defaultLedgerPath,
+} from './usage.js'
+import { HubMcpServer } from './hub-mcp.js'
+import { createHubOrchestrator } from './orchestrator.js'
+import { PermissionStore } from './permissions.js'
+
+export const name = 'dsh-agents-hub'
+
+export const inject = ['agents', 'llm', 'sessionProjections']
+
+const runtimeEntrySchema = z.object({
+  enabled: z.boolean().default(true),
+  command: z.string(),
+  models: z.array(z.string()).default([]),
+  sandbox: z.union(['read-only', 'workspace-write', 'danger-full-access']).default('workspace-write'),
+  approvalPolicy: z.string().default('never'),
+  autoApprove: z.boolean().default(true),
+  permissionMode: z.union(['auto', 'accept-edits', 'plan', 'bypass']).default('auto'),
+  extraArgs: z.array(z.string()).default([]),
+})
+
+const pricingEntrySchema = z.object({
+  model: z.string().required(),
+  inputPerM: z.number().default(0),
+  cacheReadPerM: z.number(),
+  cacheWritePerM: z.number(),
+  outputPerM: z.number().default(0),
+})
+
+export const Config = z.object({
+  /** Opt-in: also register 4 Agent Presets in DSH's Preset Picker (default false — model-first UX replaces preset hopping). */
+  registerPresets: z.boolean().default(false),
+  /** Bridge DSH's MCP Manager (`ctx.mcpManager`) & plugin tools to all CLI agents via `dsh_list_tools` / `dsh_call_tool`. */
+  bridgeDshTools: z.boolean().default(true),
+  /** Optional custom API-equivalent pricing overrides (USD per 1M tokens). */
+  pricing: z.array(pricingEntrySchema).default([]),
+  codex: runtimeEntrySchema.default({}),
+  kimi: runtimeEntrySchema.default({}),
+  pi: runtimeEntrySchema.default({}),
+  agy: runtimeEntrySchema.default({}),
+  workbuddy: runtimeEntrySchema.default({}),
+  minimax: runtimeEntrySchema.default({}),
+  qoder: runtimeEntrySchema.default({}),
+  zcode: runtimeEntrySchema.default({}),
+  claude: runtimeEntrySchema.default({}),
+  opencode: runtimeEntrySchema.default({}),
+})
+
+/** Map preset id (`cli-codex`) or provider id (`cli-codex`) to runtime key (`codex`). */
+export function resolveRuntimeId(id) {
+  if (typeof id !== 'string') return null
+  for (const runtime of RUNTIME_IDS) {
+    const meta = RUNTIME_META[runtime]
+    if (id === meta.presetId || id === meta.providerId || id === runtime) {
+      return runtime
+    }
+  }
+  return null
+}
+
+/**
+ * Determine whether a session/turn should be routed to one of our CLI runtimes.
+ *
+ * Model-first priority (v0.2):
+ *   1. Selected `modelSelection.provider`:
+ *      - `cli-codex` / `cli-kimi` / `cli-pi` / `cli-agy` → route directly to that CLI!
+ *      - Any non-CLI native provider (`lab`, `deepseek-*`, etc.) → return `null` so DSH native agent runs!
+ *   2. Only when `modelSelection.provider` is absent, fall back to Agent Preset → saved binding.
+ */
+export function resolveSessionRuntime(ctx, agent, modelSelection, bindingProjectionHandle) {
+  if (typeof modelSelection?.provider === 'string' && modelSelection.provider.length > 0) {
+    return resolveRuntimeId(modelSelection.provider)
+  }
+
+  const presets = ctx.get('agentPresets')
+  const presetId = presets?.presetForSession?.(agent.session) ?? agent.session.header?.agentPreset
+  const fromPreset = resolveRuntimeId(presetId)
+  if (fromPreset) return fromPreset
+
+  const binding = readSessionBinding(agent.session, bindingProjectionHandle)
+  return resolveRuntimeId(binding?.activeRuntime ?? binding?.runtime)
+}
+
+/**
+ * Remote RPC service (`cliAgents`) exposing live subscription quotas and enabled
+ * runtime metadata to the browser UI.
+ */
+export class CliAgentsService extends TypertRemoteService {
+  constructor(ctx, getEnabledRuntimes, getCommand, ledger, getMcpToolsInfo, permissionStore, syncRuntimes) {
+    super(ctx, 'cliAgents')
+    this.getEnabledRuntimes = getEnabledRuntimes
+    this.getCommand = getCommand
+    this.ledger = ledger
+    this.getMcpToolsInfo = getMcpToolsInfo
+    this.permissionStore = permissionStore
+    this.syncRuntimes = syncRuntimes
+    this.quotaCache = null
+    this.quotaCacheTime = 0
+    this.quotaInflight = null
+  }
+
+  invalidateQuotas() {
+    this.quotaCache = null
+    this.quotaCacheTime = 0
+  }
+
+  async quotas(force) {
+    const forceRefresh = force === true
+    const now = Date.now()
+    if (!forceRefresh && this.quotaCache && now - this.quotaCacheTime < 90_000) {
+      return this.quotaCache
+    }
+    if (this.quotaInflight) return this.quotaInflight
+
+    this.quotaInflight = fetchAllQuotas({
+      enabledRuntimes: this.getEnabledRuntimes(),
+      getCommand: this.getCommand,
+    }).then((result) => {
+      this.quotaCache = result
+      this.quotaCacheTime = Date.now()
+      return result
+    }).finally(() => {
+      this.quotaInflight = null
+    })
+
+    return this.quotaInflight
+  }
+
+  status() {
+    const enabled = this.getEnabledRuntimes()
+    return {
+      runtimes: RUNTIME_IDS.map((id) => {
+        const isEnabled = enabled.includes(id)
+        const pref = this.permissionStore?.getRuntimePref?.(id) ?? null
+        const effectiveCmd = this.getCommand(id)
+        const resolved = resolveRuntimeCommand(id, effectiveCmd)
+        return {
+          id,
+          providerId: RUNTIME_META[id].providerId,
+          name: RUNTIME_META[id].name,
+          description: RUNTIME_META[id].description,
+          billingType: RUNTIME_META[id].billingType ?? 'subscription',
+          defaultCommand: RUNTIME_META[id].defaultCommand,
+          customCommand: pref?.command ?? '',
+          resolvedPath: resolved?.executable ?? '',
+          enabled: isEnabled,
+          installed: Boolean(resolved),
+          userEnabledPref: typeof pref?.enabled === 'boolean' ? pref.enabled : null,
+        }
+      }),
+    }
+  }
+
+  setRuntimeConfig(runtime, enabled, command) {
+    if (!this.permissionStore) return this.status()
+    const parsedEnabled = typeof enabled === 'boolean' ? enabled : (enabled === null ? null : undefined)
+    const parsedCommand = typeof command === 'string' ? command : (command === null ? null : undefined)
+    this.permissionStore.setRuntimePref({
+      runtime,
+      enabled: parsedEnabled,
+      command: parsedCommand,
+    })
+    this.syncRuntimes?.()
+    this.invalidateQuotas()
+    return this.status()
+  }
+
+  rescanRuntimes() {
+    this.syncRuntimes?.()
+    this.invalidateQuotas()
+    return this.status()
+  }
+
+  usage() {
+    return this.ledger.snapshot()
+  }
+
+  resetUsage() {
+    return this.ledger.reset()
+  }
+
+  async mcpTools() {
+    if (typeof this.getMcpToolsInfo !== 'function') {
+      return { bridgeEnabled: true, mcpServers: [], tools: [], totalTools: 0 }
+    }
+    return await this.getMcpToolsInfo()
+  }
+
+  permissions() {
+    const snap = this.permissionStore
+      ? this.permissionStore.snapshot()
+      : { defaults: {}, sessions: {}, minimaxAdvisor: { default: 'follow-local', sessions: {} }, catalog: {} }
+    return {
+      ...snap,
+      localMinimaxAdvisor: readMinimaxLocalAdvisor(),
+    }
+  }
+
+  setPermission(runtime, mode, scope, sessionId, sandbox, approvalPolicy) {
+    if (!this.permissionStore) {
+      return this.permissions()
+    }
+    this.permissionStore.set({
+      runtime,
+      mode,
+      scope: scope === 'session' ? 'session' : 'default',
+      sessionId,
+      sandbox,
+      approvalPolicy,
+    })
+    return this.permissions()
+  }
+
+  setMinimaxAdvisor(advisor, scope, sessionId) {
+    if (!this.permissionStore) {
+      return this.permissions()
+    }
+    this.permissionStore.setMinimaxAdvisor({
+      advisor,
+      scope: scope === 'session' ? 'session' : 'default',
+      sessionId,
+    })
+    return this.permissions()
+  }
+}
+
+Object.defineProperty(CliAgentsService.prototype, '@deepseek-ai/dsh-typert-protocol/remote-methods', {
+  value: Object.freeze({
+    version: 1,
+    methods: Object.freeze(['quotas', 'status', 'usage', 'resetUsage', 'mcpTools', 'permissions', 'setPermission', 'setMinimaxAdvisor', 'setRuntimeConfig', 'rescanRuntimes'].map(method =>
+      Object.freeze({ method, invocation: Object.freeze({ kind: 'direct' }) }))),
+  }),
+})
+
+/**
+ * Virtual `LlmAdapter` registered on `ctx.llm` for each enabled CLI runtime.
+ * Advertises live CLI models and reasoning efforts in DSH's native Model Picker.
+ * Direct `stream()` calls are rejected because turns are driven through `agent/pre-step`.
+ */
+class CliVirtualLlmAdapter extends LlmAdapter {
+  constructor(runtime, getRuntimeConfig) {
+    super()
+    this.runtime = runtime
+    this.meta = RUNTIME_META[runtime]
+    this.getRuntimeConfig = getRuntimeConfig
+    this.discoveredById = new Map()
+    this.cache = null
+    this.cacheTime = 0
+    this.inflight = null
+  }
+
+  providerInfo(provider) {
+    return { id: provider, name: this.meta.providerName }
+  }
+
+  async listModels(_provider) {
+    const now = Date.now()
+    if (this.cache && now - this.cacheTime < 60_000) {
+      return this.cache
+    }
+    if (this.inflight) return this.inflight
+
+    this.inflight = (async () => {
+      const cfg = this.getRuntimeConfig()
+      const command = cfg.command || this.meta.defaultCommand
+      const models = await discoverModels(this.runtime, command, cfg.models ?? [])
+      this.discoveredById.clear()
+      for (const m of models) this.discoveredById.set(m.id, m)
+      const list = models.map(m => ({
+        provider: this.meta.providerId,
+        id: m.id,
+        name: m.name,
+        ...(m.description ? { description: m.description } : {}),
+      }))
+      // Only cache when real models beyond `default` were discovered; never poison cache on timeout
+      if (list.length > 1) {
+        this.cache = list
+        this.cacheTime = Date.now()
+      }
+      return list
+    })().finally(() => {
+      this.inflight = null
+    })
+
+    return this.inflight
+  }
+
+  async resolveModel(provider, model) {
+    const found = this.discoveredById.get(model)
+    const efforts = found?.efforts ?? this.meta.efforts ?? []
+    const defaultEffort = found?.defaultEffort
+    const info = {
+      provider,
+      id: model,
+      name: found?.name ?? (model === DEFAULT_MODEL_ID ? `${this.meta.name} 默认模型` : model),
+      ...(efforts.length > 0 ? {
+        reasoning: {
+          efforts,
+          ...(defaultEffort && efforts.some(e => e.id === defaultEffort) ? { defaultEffort } : {}),
+        },
+      } : {}),
+    }
+    return info
+  }
+
+  async *stream(_options) {
+    throw new LlmError(
+      `${this.meta.name} 仅支持通过会话对话驱动（请在会话中选用 ${this.meta.name} 预设或模型）。`,
+      'UNSUPPORTED_OPTION',
+    )
+  }
+}
+
+export async function apply(ctx, config) {
+  const getRuntimeConfig = (runtime) => config?.[runtime] ?? {}
+  const getCustomPricing = () => config?.pricing ?? []
+
+  const bindingProjectionHandle = await ctx.sessionProjections.register(bindingProjectionDefinition)
+  await ctx.sessionProjections.register(createUsageProjection(getCustomPricing))
+
+  const ledger = new UsageLedger(defaultLedgerPath(), getCustomPricing)
+  const permissionStore = new PermissionStore()
+  ctx.effect(() => () => { ledger.flush() })
+
+  const getCommand = (runtime) => {
+    const prefCmd = permissionStore.getRuntimePref(runtime)?.command
+    if (typeof prefCmd === 'string' && prefCmd.trim()) return prefCmd.trim()
+    return getRuntimeConfig(runtime).command || RUNTIME_META[runtime].defaultCommand
+  }
+
+  const isRuntimeEnabled = (runtime) => {
+    const pref = permissionStore.getRuntimePref(runtime)
+    if (typeof pref?.enabled === 'boolean') return pref.enabled
+    if (getRuntimeConfig(runtime).enabled === false) return false
+    return Boolean(resolveRuntimeCommand(runtime, getCommand(runtime)))
+  }
+
+  const getEnabledRuntimes = () => RUNTIME_IDS.filter(r => isRuntimeEnabled(r))
+
+  // 1. Live hot-sync virtual LLM adapters for each enabled & locally installed CLI runtime
+  const adapterByRuntime = new Map()
+  const adapterHandles = new Map() // runtime -> { handle, commandKey }
+
+  const syncRuntimeAdapters = () => {
+    for (const runtime of RUNTIME_IDS) {
+      const meta = RUNTIME_META[runtime]
+      const cmd = getCommand(runtime)
+      const shouldMount = isRuntimeEnabled(runtime) && Boolean(resolveRuntimeCommand(runtime, cmd))
+      const existing = adapterHandles.get(runtime)
+
+      if (shouldMount) {
+        if (existing && existing.commandKey === cmd) continue
+        if (existing) {
+          try { existing.handle() } catch { /* ignore */ }
+          adapterHandles.delete(runtime)
+          adapterByRuntime.delete(runtime)
+        }
+        const adapter = new CliVirtualLlmAdapter(runtime, () => ({
+          ...getRuntimeConfig(runtime),
+          command: getCommand(runtime),
+        }))
+        const handle = ctx.llm.registerAdapter([meta.providerId], adapter)
+        adapterHandles.set(runtime, { handle, commandKey: cmd })
+        adapterByRuntime.set(runtime, adapter)
+        // Non-blocking pre-warm for newly enabled runtime
+        setTimeout(() => {
+          void adapter.listModels(meta.providerId).catch(() => {})
+        }, 120).unref()
+      } else if (existing) {
+        try { existing.handle() } catch { /* ignore */ }
+        adapterHandles.delete(runtime)
+        adapterByRuntime.delete(runtime)
+      }
+    }
+  }
+
+  ctx.effect(() => () => {
+    for (const { handle } of adapterHandles.values()) {
+      try { handle() } catch { /* ignore */ }
+    }
+    adapterHandles.clear()
+    adapterByRuntime.clear()
+  })
+
+  // 0. Register Remote RPC service (`cliAgents`) & Unified Host MCP control plane (`dsh-hub`)
+  let orchestrator = null
+  const rpcService = new CliAgentsService(
+    ctx,
+    getEnabledRuntimes,
+    getCommand,
+    ledger,
+    () => orchestrator ? orchestrator.listDshTools({ includeBuiltin: false }) : { bridgeEnabled: config?.bridgeDshTools !== false, mcpServers: [], tools: [], totalTools: 0 },
+    permissionStore,
+    syncRuntimeAdapters,
+  )
+  const hubMcp = new HubMcpServer()
+  ctx.effect(() => () => { hubMcp.close() })
+
+  syncRuntimeAdapters()
+
+  orchestrator = createHubOrchestrator({
+    ctx,
+    hubMcp,
+    rpcService,
+    ledger,
+    adapterByRuntime,
+    getEnabledRuntimes,
+    getRuntimeConfig,
+    getCommand,
+    getCustomPricing,
+    isDshToolBridgeEnabled: () => config?.bridgeDshTools !== false,
+    readDshSessionPermissions,
+  })
+
+  // Expose orchestration tools (`hub_list_agents`, `hub_delegate`, `hub_wait`, `hub_message`)
+  // as native DSH tools so DSH native models can also orchestrate live CLI subagents!
+  ctx.inject(['tools'], (toolCtx) => {
+    const makeAgentCtx = (exec) => {
+      const wd = ctx.get('workingDirectory')
+      const sessionCwd = (exec.agent && typeof wd?.get === 'function' ? wd.get(exec.agent.session) : undefined)
+        ?? exec.agent?.session?.header?.cwd
+        ?? process.cwd()
+      const dshPermissions = exec.agent ? readDshSessionPermissions(ctx, exec.agent) : { preset: 'workspace-write', planActive: false }
+      return {
+        agent: exec.agent,
+        cwd: sessionCwd,
+        dshPermissions,
+        signal: exec.signal,
+      }
+    }
+
+    const disposeList = toolCtx.tools.register(defineTool({
+      name: 'hub_list_agents',
+      description: 'List all enabled agents (codex, kimi, pi, agy, dsh), live models, subscription quotas, and active subagent workers.',
+      parameters: {},
+      output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+      isConcurrencySafe: () => true,
+      async execute(_args, exec) {
+        return orchestrator.listAgents({ callerRuntime: 'native', parentSessionId: exec.agent?.id })
+      },
+    }))
+
+    const disposeDelegate = toolCtx.tools.register(defineTool({
+      name: 'hub_delegate',
+      description: 'Delegate a task to a local CLI agent (codex, kimi, pi, agy, or dsh) as a live visible DSH subagent session. Supports sync wait, async parallel fan-out, worker resume, and isolated Git worktrees.',
+      parameters: {
+        agent: { type: 'string', required: true, description: 'Target agent: codex | kimi | pi | agy | dsh' },
+        task: { type: 'string', required: true, description: 'Clear task prompt for the worker agent.' },
+        name: { type: 'string', description: 'Optional readable subagent name (lowercase letters/digits/hyphens, e.g. "kimi-ui").' },
+        model: { type: 'string', description: 'Optional model id from hub_list_agents.' },
+        reasoningEffort: { type: 'string', description: 'Optional reasoning effort (low, medium, high, max).' },
+        cwd: { type: 'string', description: 'Optional working directory.' },
+        workerId: { type: 'string', description: 'Optional workerId or subagent name to continue an existing worker.' },
+        async: { type: 'boolean', description: 'When true, launch in parallel and return immediately; call hub_wait later.' },
+        worktree: { type: 'boolean', description: 'When true, create an isolated Git worktree for parallel safe edits.' },
+      },
+      output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+      isConcurrencySafe: () => true,
+      timeoutMs: 600_000,
+      async execute(args, exec) {
+        const agentCtx = makeAgentCtx(exec)
+        return orchestrator.delegateToAgent({
+          agent: args.agent,
+          task: args.task,
+          name: args.name,
+          model: args.model,
+          reasoningEffort: args.reasoningEffort,
+          cwd: args.cwd || agentCtx.cwd,
+          workerId: args.workerId,
+          async: args.async === true,
+          worktree: args.worktree === true,
+          depth: 1,
+          agentCtx,
+        })
+      },
+    }))
+
+    const disposeWait = toolCtx.tools.register(defineTool({
+      name: 'hub_wait',
+      description: 'Wait for one or more async delegated subagent workers to complete and collect their outputs, deliverables, and worktree diffs.',
+      parameters: {
+        workerIds: { type: 'array', items: { type: 'string' }, description: 'Optional workerIds or subagent names (omit to wait for all running workers).' },
+        mode: { type: 'string', enum: ['all', 'any'], description: 'Wait for "all" (default) or "any".' },
+        timeoutSec: { type: 'number', description: 'Optional timeout in seconds (default 300).' },
+      },
+      output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+      isConcurrencySafe: () => true,
+      timeoutMs: 900_000,
+      async execute(args, exec) {
+        return orchestrator.waitWorkers({
+          workerIds: args.workerIds,
+          mode: args.mode,
+          timeoutSec: args.timeoutSec,
+          agentCtx: makeAgentCtx(exec),
+        })
+      },
+    }))
+
+    const disposeMessage = toolCtx.tools.register(defineTool({
+      name: 'hub_message',
+      description: 'Send a follow-up/steer message to an existing delegated subagent worker, or interrupt it with interrupt: true.',
+      parameters: {
+        workerId: { type: 'string', required: true, description: 'Target workerId, childSessionId, or subagent name.' },
+        message: { type: 'string', description: 'Follow-up instruction (omit when interrupt is true).' },
+        wait: { type: 'boolean', description: 'Wait for the worker reply (default true).' },
+        interrupt: { type: 'boolean', description: 'Stop the running worker instead of sending a message.' },
+      },
+      output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+      isConcurrencySafe: () => true,
+      timeoutMs: 600_000,
+      async execute(args, exec) {
+        return orchestrator.messageWorker({
+          workerId: args.workerId,
+          message: args.message,
+          wait: args.wait !== false,
+          interrupt: args.interrupt === true,
+          agentCtx: makeAgentCtx(exec),
+        })
+      },
+    }))
+
+    toolCtx.effect(() => () => {
+      disposeList()
+      disposeDelegate()
+      disposeWait()
+      disposeMessage()
+    })
+  })
+
+  // Non-blocking background pre-warm so Quota Pill is instant on first open
+  setTimeout(() => {
+    void rpcService.quotas(false).catch(() => {})
+  }, 600).unref()
+
+  // 2. Optional legacy Agent Presets (off by default — unified Agent+Model Picker replaces preset hopping)
+  if (config?.registerPresets === true) {
+    ctx.inject(['agentPresets'], async (presetCtx) => {
+      for (const runtime of getEnabledRuntimes()) {
+        const meta = RUNTIME_META[runtime]
+        const dispose = await presetCtx.agentPresets.register({
+          id: meta.presetId,
+          name: meta.name,
+          description: meta.description,
+          order: meta.order,
+          plugins: [],
+        })
+        presetCtx.effect(() => dispose)
+      }
+    })
+  }
+
+  // 3. Auto-bind matching `cli-<runtime>/default` model when a CLI preset session starts or switches
+  const syncModelForCliPreset = (agent) => {
+    const presets = ctx.get('agentPresets')
+    const presetId = presets?.presetForSession?.(agent.session) ?? agent.session.header?.agentPreset
+    const runtime = resolveRuntimeId(presetId)
+    if (!runtime) return
+    const targetProvider = RUNTIME_META[runtime].providerId
+    const current = agent.model?.current?.()
+    if (current?.provider === targetProvider) return
+    try {
+      agent.model.select({ provider: targetProvider, model: DEFAULT_MODEL_ID })
+    } catch (error) {
+      ctx.logger?.warn?.(`cli-agents: auto-select model failed for ${runtime}: ${String(error)}`)
+    }
+  }
+
+  const handleCliPreStep = async ({ agent, messages, turn, signal, modelSelection }, next) => {
+    const runtime = resolveSessionRuntime(ctx, agent, modelSelection, bindingProjectionHandle)
+    if (!runtime) return next()
+
+    if (agent.session?.archived === true) {
+      return { kind: 'reject' }
+    }
+
+    const rtCfg = getRuntimeConfig(runtime)
+    if (!isRuntimeEnabled(runtime)) {
+      throw new LlmError(`${RUNTIME_META[runtime].name} 当前未启用（可在「设置 → Agent 管理」中开启）。`, 'UNSUPPORTED_OPTION')
+    }
+
+    const command = getCommand(runtime)
+
+    await executeCliTurnOnAgent({
+      ctx,
+      agent,
+      turn,
+      claimedMessages: messages,
+      runtime,
+      command,
+      modelSelection,
+      runtimeConfig: rtCfg,
+      bindingProjectionHandle,
+      hubMcp,
+      orchestrator,
+      permissionStore,
+      rpcService,
+      bridgeDshTools: config?.bridgeDshTools !== false,
+      signal,
+    })
+
+    // If user queued another message while the CLI turn was running, wake the driver
+    // right after ReactLoopAgent closes this turn cleanly.
+    if (agent.inbox?.nextTurn?.length > 0 || agent.inbox?.nextStep?.length > 0) {
+      setImmediate(() => {
+        try { agent.wake?.() } catch { /* agent may have disposed */ }
+      })
+    }
+
+    // Returning empty messages on phase.step === 0 signals ReactLoopAgent to close
+    // the turn with `completed` without invoking `ctx.llm`.
+    return { kind: 'enter', messages: [] }
+  }
+
+  // 4. Mount an outermost `agent/pre-step` interceptor per Agent AFTER preset setup
+  //    completes (`agent/created` / `agent-preset/selected`).
+  //    Why per-agent instead of only at plugin boot?
+  //    Preset child plugins like `time-context` mount during each agent's setup
+  //    and call `ctx.on('agent/pre-step', ..., { prepend: true })` AFTER startup;
+  //    re-prepending inside `agent/created` guarantees we sit strictly outermost
+  //    before `time-context` and every other preset hook, preventing injected
+  //    context messages from re-entering `ReactLoopAgent.step()` after a CLI turn.
+  const perAgentDisposers = new Map()
+  const attachOutermostPreStep = (agent) => {
+    if (!agent?.id) return
+    const prev = perAgentDisposers.get(agent.id)
+    if (prev) {
+      try { prev() } catch { /* ignore */ }
+    }
+    const dispose = ctx.on('agent/pre-step', async (ev, next) => {
+      if (ev.agent !== agent) return next()
+      return handleCliPreStep(ev, next)
+    }, { prepend: true })
+    perAgentDisposers.set(agent.id, dispose)
+  }
+
+  ctx.effect(() => () => {
+    for (const dispose of perAgentDisposers.values()) {
+      try { dispose() } catch { /* ignore */ }
+    }
+    perAgentDisposers.clear()
+  })
+
+  // Attach to any already-existing agents at plugin activation time
+  if (typeof ctx.agents?.values === 'function') {
+    for (const agent of ctx.agents.values()) attachOutermostPreStep(agent)
+  }
+
+  ctx.on('agent/created', ({ agent }) => {
+    syncModelForCliPreset(agent)
+    attachOutermostPreStep(agent)
+  })
+
+  ctx.on('agent/disposed', ({ agent }) => {
+    if (!agent?.id) return
+    const dispose = perAgentDisposers.get(agent.id)
+    if (dispose) {
+      perAgentDisposers.delete(agent.id)
+      try { dispose() } catch { /* ignore */ }
+    }
+  })
+
+  ctx.on('session/event', (session, event) => {
+    if (event.type === 'assistant/message') {
+      ledger.recordSessionEvent(session.id, event)
+      return
+    }
+    if (event.type === CREDITS_RECORD_TYPE || event.type === 'plugin/record') {
+      ledger.recordCreditsEvent(session.id, event)
+      return
+    }
+    if (event.type !== 'agent-preset/selected') return
+    const agent = ctx.agents.get(session.id)
+    if (agent) {
+      syncModelForCliPreset(agent)
+      // Re-prepend after the newly selected preset finishes mounting its child plugins
+      attachOutermostPreStep(agent)
+      setImmediate(() => {
+        const current = ctx.agents.get(session.id)
+        if (current) attachOutermostPreStep(current)
+      })
+    }
+  })
+}

@@ -1,0 +1,103 @@
+{
+  "name": "dsh-agents-hub",
+  "version": "0.1.0",
+  "author": "tofu-zyc <tofu.zyc@foxmail.com>",
+  "license": "MIT",
+  "homepage": "https://github.com/tofu-zyc/dsh-agents-hub#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tofu-zyc/dsh-agents-hub.git"
+  },
+  "bugs": {
+    "url": "https://github.com/tofu-zyc/dsh-agents-hub/issues"
+  },
+  "engines": {
+    "dsh": ">=0.2.0-rc.2 <0.5.0-0"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "agents-hub",
+    "multi-agent",
+    "codex",
+    "kimi",
+    "pi",
+    "agy",
+    "antigravity",
+    "workbuddy",
+    "minimax",
+    "qoder",
+    "zcode",
+    "claude",
+    "opencode"
+  ],
+  "description": "Multi-CLI Agent hub & orchestration plugin for DeepSeek Harness (DSH): integrate Codex, Kimi CLI, Pi, Antigravity, WorkBuddy, MiniMax Code, Qoder, ZCode, Claude Code, and OpenCode with on-demand setup, live quotas, native permissions, subagent orchestration, and MCP tool sharing.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./exec": "./exec.js",
+    "./drivers": "./drivers.js",
+    "./bridge": "./bridge.js",
+    "./quota": "./quota.js",
+    "./usage": "./usage.js",
+    "./deliverables": "./deliverables.js",
+    "./handoff": "./handoff.js",
+    "./worktree": "./worktree.js",
+    "./orchestrator": "./orchestrator.js",
+    "./permissions": "./permissions.js",
+    "./hub-mcp": "./hub-mcp.js",
+    "./client": "./client.js",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "umbrella": false,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-model-selection",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-agent": ">=0.2.0-rc.2",
+    "@deepseek-ai/dsh-brand": ">=0.2.0-rc.2",
+    "@deepseek-ai/dsh-llm": ">=0.2.0-rc.2",
+    "@deepseek-ai/dsh-session-store": ">=0.2.0-rc.2",
+    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.2",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.2.0-rc.2",
+    "@deepseek-ai/schemastery": "^3.18.2"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "files": [
+    "index.js",
+    "exec.js",
+    "drivers.js",
+    "bridge.js",
+    "quota.js",
+    "usage.js",
+    "deliverables.js",
+    "handoff.js",
+    "worktree.js",
+    "orchestrator.js",
+    "permissions.js",
+    "hub-mcp.js",
+    "pi-hub-extension.mjs",
+    "client.js",
+    "assets/icons/",
+    "icon.svg",
+    "cordis.patch.yml",
+    "LICENSE",
+    "README.md"
+  ]
+}

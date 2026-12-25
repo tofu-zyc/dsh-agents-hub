@@ -1,0 +1,3910 @@
+/**
+ * Native CLI agent drivers for Codex, Kimi CLI, Pi, and Antigravity (`agy`).
+ *
+ * Each driver invokes the native CLI directly (no ACP middle layer), supports
+ * multi-turn native session resume, and translates native JSONL stdout events
+ * into a unified stream of normalized events for the DSH session bridge:
+ *
+ *   { type: 'session', externalSessionId: string }
+ *   { type: 'thinking-delta', text: string }
+ *   { type: 'text-delta', text: string }
+ *   { type: 'tool-start', callId: string, name: string, argumentsJson: string }
+ *   { type: 'tool-end', callId: string, name: string, output: string, isError?: boolean }
+ *   { type: 'usage', inputTokens: number, outputTokens: number, cacheReadTokens?: number, cacheWriteTokens?: number, reasoningTokens?: number }
+ *   { type: 'error', message: string }
+ *
+ * @module dsh-plugin-cli-agents/drivers
+ */
+import { randomUUID } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { killProcessTree, resolveSpawnTarget, runJsonLinesProcess, runQuickCommand } from './exec.js'
+import { resolveRuntimePermission } from './permissions.js'
+
+const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
+export const PI_HUB_EXTENSION_PATH = join(PLUGIN_DIR, 'pi-hub-extension.mjs')
+
+export const DEFAULT_MODEL_ID = 'default'
+
+export const RUNTIME_META = {
+  codex: {
+    id: 'codex',
+    presetId: 'cli-codex',
+    providerId: 'cli-codex',
+    name: 'Codex',
+    providerName: 'Codex CLI',
+    description: 'OpenAI Codex 原生 CLI（多轮续聊 + 工具流式展示）',
+    defaultCommand: 'codex',
+    order: 20,
+    efforts: [
+      { id: 'low', name: 'Low' },
+      { id: 'medium', name: 'Medium' },
+      { id: 'high', name: 'High' },
+      { id: 'xhigh', name: 'XHigh' },
+    ],
+  },
+  kimi: {
+    id: 'kimi',
+    presetId: 'cli-kimi',
+    providerId: 'cli-kimi',
+    name: 'Kimi CLI',
+    providerName: 'Kimi CLI',
+    description: 'Kimi Code 原生 CLI（stream-json 多轮续聊 + 工具展示）',
+    defaultCommand: 'kimi',
+    order: 21,
+    efforts: [],
+  },
+  pi: {
+    id: 'pi',
+    presetId: 'cli-pi',
+    providerId: 'cli-pi',
+    name: 'Pi',
+    providerName: 'Pi Coding Agent',
+    description: 'Pi 原生 CLI（实时思考/回复流 + 多轮续聊）',
+    defaultCommand: 'pi',
+    order: 22,
+    efforts: [
+      { id: 'off', name: 'Off' },
+      { id: 'minimal', name: 'Minimal' },
+      { id: 'low', name: 'Low' },
+      { id: 'medium', name: 'Medium' },
+      { id: 'high', name: 'High' },
+      { id: 'xhigh', name: 'XHigh' },
+      { id: 'max', name: 'Max' },
+    ],
+  },
+  agy: {
+    id: 'agy',
+    presetId: 'cli-agy',
+    providerId: 'cli-agy',
+    name: 'Antigravity',
+    providerName: 'Antigravity CLI',
+    description: 'Antigravity (agy) 原生 CLI（ACP 实时流 + 多轮续聊）',
+    defaultCommand: 'agy',
+    billingType: 'subscription',
+    order: 23,
+    efforts: [],
+  },
+  workbuddy: {
+    id: 'workbuddy',
+    presetId: 'cli-workbuddy',
+    providerId: 'cli-workbuddy',
+    name: 'WorkBuddy',
+    providerName: 'WorkBuddy / CodeBuddy',
+    description: '腾讯 WorkBuddy / CodeBuddy CLI（标准 ACP + 积分倍率）',
+    defaultCommand: 'codebuddy',
+    billingType: 'credits',
+    order: 24,
+    efforts: [
+      { id: 'minimal', name: 'Minimal' },
+      { id: 'low', name: 'Low' },
+      { id: 'medium', name: 'Medium' },
+      { id: 'high', name: 'High' },
+      { id: 'xhigh', name: 'XHigh' },
+      { id: 'max', name: 'Max' },
+    ],
+  },
+  minimax: {
+    id: 'minimax',
+    presetId: 'cli-minimax',
+    providerId: 'cli-minimax',
+    name: 'MiniMax Code',
+    providerName: 'MiniMax Code CLI',
+    description: 'MiniMax Code CLI（mcode acp · M4 / 积分制）',
+    defaultCommand: 'mcode',
+    billingType: 'credits',
+    order: 25,
+    efforts: [
+      { id: 'low', name: 'Low' },
+      { id: 'medium', name: 'Medium' },
+      { id: 'high', name: 'High' },
+      { id: 'xhigh', name: 'XHigh' },
+      { id: 'max', name: 'Max' },
+    ],
+  },
+  qoder: {
+    id: 'qoder',
+    presetId: 'cli-qoder',
+    providerId: 'cli-qoder',
+    name: 'Qoder',
+    providerName: 'Qoder CLI',
+    description: '阿里 Qoder CLI（stream-json + 积分制）',
+    defaultCommand: 'qoderclicn',
+    billingType: 'credits',
+    order: 26,
+    efforts: [
+      { id: 'low', name: 'Low' },
+      { id: 'medium', name: 'Medium' },
+      { id: 'high', name: 'High' },
+    ],
+  },
+  zcode: {
+    id: 'zcode',
+    presetId: 'cli-zcode',
+    providerId: 'cli-zcode',
+    name: 'ZCode',
+    providerName: 'ZCode CLI',
+    description: '智谱 ZCode CLI（GLM 编程代理 · 积分 / Coding Plan）',
+    defaultCommand: 'zcode',
+    billingType: 'credits',
+    order: 27,
+    efforts: [],
+  },
+  claude: {
+    id: 'claude',
+    presetId: 'cli-claude',
+    providerId: 'cli-claude',
+    name: 'Claude Code',
+    providerName: 'Claude Code CLI',
+    description: 'Anthropic Claude Code CLI（stream-json 原生驱动）',
+    defaultCommand: 'claude',
+    billingType: 'subscription',
+    order: 28,
+    efforts: [
+      { id: 'low', name: 'Low' },
+      { id: 'medium', name: 'Medium' },
+      { id: 'high', name: 'High' },
+      { id: 'max', name: 'Max' },
+    ],
+  },
+  opencode: {
+    id: 'opencode',
+    presetId: 'cli-opencode',
+    providerId: 'cli-opencode',
+    name: 'OpenCode',
+    providerName: 'OpenCode CLI',
+    description: 'OpenCode 原生 ACP CLI（多模型 / 思维链 / HTTP MCP）',
+    defaultCommand: 'opencode',
+    billingType: 'byok',
+    order: 29,
+    efforts: [
+      { id: 'low', name: 'Low' },
+      { id: 'high', name: 'High' },
+      { id: 'max', name: 'Max' },
+    ],
+  },
+}
+
+export const RUNTIME_IDS = Object.keys(RUNTIME_META)
+
+/**
+ * Resolve the runnable command target for any runtime across Windows, macOS,
+ * and Linux (including Desktop-embedded app bundles and common user bin dirs).
+ */
+export function resolveRuntimeCommand(runtime, configuredCommand) {
+  const isWin = process.platform === 'win32'
+  const isMac = process.platform === 'darwin'
+  const home = homedir()
+  const candidates = []
+  if (typeof configuredCommand === 'string' && configuredCommand.trim()) {
+    candidates.push(configuredCommand.trim())
+  }
+  const meta = RUNTIME_META[runtime]
+  if (meta?.defaultCommand && !candidates.includes(meta.defaultCommand)) {
+    candidates.push(meta.defaultCommand)
+  }
+
+  if (runtime === 'agy') {
+    candidates.push('agy')
+    if (isMac) {
+      candidates.push(
+        '/Applications/Antigravity.app/Contents/Resources/app/bin/agy',
+        join(home, 'Applications', 'Antigravity.app', 'Contents', 'Resources', 'app', 'bin', 'agy'),
+      )
+    } else if (!isWin) {
+      candidates.push(join(home, '.local', 'bin', 'agy'), '/usr/local/bin/agy', '/usr/bin/agy')
+    }
+  } else if (runtime === 'qoder') {
+    const qoderWorkerRel = join('node_modules', '@qoder-ai', 'qoder-cn-agent-sdk', 'dist', '_worker', 'qoder-worker-runtime.obf.mjs')
+    candidates.push('qoderclicn', 'qodercli')
+    if (isWin) {
+      candidates.push(
+        join(home, '.qoder-cn', 'bin', 'qoderclicn', 'qoderclicn.exe'),
+        join('D:\\Qoder CN', 'resources', 'app.asar.unpacked', qoderWorkerRel),
+        join(process.env.LOCALAPPDATA || '', 'Programs', 'Qoder CN', 'resources', 'app.asar.unpacked', qoderWorkerRel),
+      )
+    } else if (isMac) {
+      candidates.push(
+        join(home, '.qoder-cn', 'bin', 'qoderclicn', 'qoderclicn'),
+        join(home, '.qoder', 'bin', 'qodercli', 'qodercli'),
+        join('/Applications/Qoder CN.app/Contents/Resources/app.asar.unpacked', qoderWorkerRel),
+        join('/Applications/Qoder.app/Contents/Resources/app.asar.unpacked', qoderWorkerRel),
+        join(home, 'Applications', 'Qoder CN.app', 'Contents', 'Resources', 'app.asar.unpacked', qoderWorkerRel),
+        join(home, 'Applications', 'Qoder.app', 'Contents', 'Resources', 'app.asar.unpacked', qoderWorkerRel),
+      )
+    } else {
+      candidates.push(
+        join(home, '.qoder-cn', 'bin', 'qoderclicn', 'qoderclicn'),
+        join(home, '.qoder', 'bin', 'qodercli', 'qodercli'),
+        join('/opt/Qoder CN/resources/app.asar.unpacked', qoderWorkerRel),
+        join('/opt/Qoder/resources/app.asar.unpacked', qoderWorkerRel),
+      )
+    }
+  } else if (runtime === 'workbuddy') {
+    candidates.push('codebuddy', 'codebuddy-code', 'cbc')
+  } else if (runtime === 'minimax') {
+    candidates.push('mcode', 'minimax-code')
+  } else if (runtime === 'zcode') {
+    candidates.push('zcode', 'zcode-cli')
+    // Auto-detect Desktop-bundled ZCode CLI (`zcode.cjs`) on Windows/macOS/Linux
+    // and provide a clean shim under ~/.dsh so `zcode.cjs` locates `provider/zcode-builtin.json`.
+    const zcodeResourceRoots = isWin
+      ? [
+          join('D:\\ZCode', 'resources'),
+          join(process.env.LOCALAPPDATA || '', 'Programs', 'ZCode', 'resources'),
+        ]
+      : (isMac
+          ? [
+              '/Applications/ZCode.app/Contents/Resources',
+              join(home, 'Applications', 'ZCode.app', 'Contents', 'Resources'),
+            ]
+          : [
+              '/opt/ZCode/resources',
+              '/usr/lib/zcode/resources',
+              join(home, '.local', 'share', 'zcode', 'resources'),
+            ])
+    for (const resRoot of zcodeResourceRoots) {
+      const cjsPath = join(resRoot, 'glm', 'zcode.cjs')
+      const cfgPath = join(resRoot, 'config', 'provider', 'zcode-builtin.json')
+      if (existsSync(cjsPath) && existsSync(cfgPath)) {
+        try {
+          const dshHome = process.env.DSH_HOME || join(home, '.dsh')
+          const shimDir = join(dshHome, 'cli-agents-shims', 'zcode')
+          const shimProviderDir = join(shimDir, 'provider')
+          const shimCfg = join(shimProviderDir, 'zcode-builtin.json')
+          const shimEntry = join(shimDir, 'entry.cjs')
+          mkdirSync(shimProviderDir, { recursive: true })
+          const needCopy = !existsSync(shimCfg) || statSync(cfgPath).mtimeMs > statSync(shimCfg).mtimeMs
+          if (needCopy) copyFileSync(cfgPath, shimCfg)
+          const expectedEntry = `require(${JSON.stringify(cjsPath)});\n`
+          if (!existsSync(shimEntry) || readFileSync(shimEntry, 'utf8') !== expectedEntry) {
+            writeFileSync(shimEntry, expectedEntry, 'utf8')
+          }
+          candidates.push(shimEntry)
+        } catch { /* ignore shim creation errors */ }
+      }
+    }
+  } else if (runtime === 'claude') {
+    candidates.push(
+      'claude',
+      isWin ? join(home, '.local', 'bin', 'claude.exe') : join(home, '.local', 'bin', 'claude'),
+    )
+  } else if (runtime === 'opencode') {
+    const nodeDir = dirname(process.execPath)
+    if (isWin) {
+      candidates.push(
+        'opencode',
+        join(nodeDir, 'node_modules', '@opencode', 'cli', 'bin', 'opencode.exe'),
+        join(nodeDir, 'opencode.cmd'),
+        join(process.env.APPDATA || '', 'npm', 'node_modules', '@opencode', 'cli', 'bin', 'opencode.exe'),
+        join(process.env.APPDATA || '', 'npm', 'opencode.cmd'),
+        join(home, '.opencode', 'bin', 'opencode.exe'),
+        join(home, '.local', 'bin', 'opencode.exe'),
+        join(home, '.bun', 'bin', 'opencode.exe'),
+      )
+    } else {
+      candidates.push(
+        'opencode',
+        join(nodeDir, 'opencode'),
+        join(home, '.opencode', 'bin', 'opencode'),
+        join(home, '.local', 'bin', 'opencode'),
+        join(home, '.bun', 'bin', 'opencode'),
+        '/opt/homebrew/bin/opencode',
+        '/usr/local/bin/opencode',
+      )
+    }
+  }
+
+  for (const cand of candidates) {
+    if (!cand) continue
+    if (/\.(m?js|cjs)$/i.test(cand) && existsSync(cand)) {
+      return { executable: cand, command: process.execPath, prefixArgs: [cand], shell: false }
+    }
+    const target = resolveSpawnTarget(cand)
+    if (target) return target
+  }
+  return null
+}
+
+/** Safely stringify arbitrary values for tool arguments or outputs. */
+export function safeJson(value) {
+  if (typeof value === 'string') return value
+  try {
+    return JSON.stringify(value ?? {})
+  } catch {
+    return String(value)
+  }
+}
+
+/** Extract plain text from mixed content blocks or strings. */
+export function extractText(content) {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content.map((part) => {
+      if (typeof part === 'string') return part
+      if (!part || typeof part !== 'object') return ''
+      if (typeof part.text === 'string') return part.text
+      if (typeof part.content === 'string') return part.content
+      if (part.content && typeof part.content === 'object') return extractText(part.content)
+      if (typeof part.output === 'string') return part.output
+      return safeJson(part)
+    }).filter(Boolean).join('\n')
+  }
+  if (content && typeof content === 'object') {
+    if (typeof content.text === 'string') return content.text
+    if (typeof content.output === 'string') return content.output
+    if (content.content !== undefined) return extractText(content.content)
+    return safeJson(content)
+  }
+  return ''
+}
+
+// ---------------------------------------------------------------------------
+// 1. Codex CLI parser & runner
+// ---------------------------------------------------------------------------
+
+/**
+ * Create a stateful JSONL parser for `codex exec --json`.
+ * @param {(event: object) => void} emit
+ */
+export function createCodexParser(emit) {
+  const activeTools = new Map()
+  let hasStreamedAnswer = false
+
+  return {
+    handle(ev) {
+      if (!ev || typeof ev !== 'object') return
+
+      if (ev.type === 'thread.started' && typeof ev.thread_id === 'string') {
+        emit({ type: 'session', externalSessionId: ev.thread_id })
+        return
+      }
+
+      if (ev.type === 'error' || ev.type === 'turn.failed') {
+        const msg = ev.error?.message ?? ev.message ?? 'Codex turn failed'
+        emit({ type: 'error', message: String(msg) })
+        return
+      }
+
+      if (ev.type === 'turn.completed' && ev.usage) {
+        emit({
+          type: 'usage',
+          inputTokens: Number(ev.usage.input_tokens ?? 0),
+          outputTokens: Number(ev.usage.output_tokens ?? 0),
+          cacheReadTokens: Number(ev.usage.cached_input_tokens ?? 0),
+          cacheWriteTokens: Number(ev.usage.cache_write_input_tokens ?? 0),
+          reasoningTokens: Number(ev.usage.reasoning_output_tokens ?? 0),
+        })
+        return
+      }
+
+      const item = ev.item
+      if (!item || typeof item !== 'object') return
+      const itemId = String(item.id ?? `codex_${randomUUID().slice(0, 8)}`)
+
+      if (ev.type === 'item.started') {
+        if (item.type === 'command_execution') {
+          const name = 'codex_shell'
+          activeTools.set(itemId, name)
+          emit({
+            type: 'tool-start',
+            callId: itemId,
+            name,
+            argumentsJson: safeJson({ command: item.command ?? '' }),
+          })
+        } else if (item.type === 'mcp_tool_call') {
+          const name = item.tool ? `mcp_${item.server ?? 'tool'}_${item.tool}` : 'codex_mcp'
+          activeTools.set(itemId, name)
+          emit({
+            type: 'tool-start',
+            callId: itemId,
+            name,
+            argumentsJson: safeJson(item.arguments ?? {}),
+          })
+        } else if (item.type === 'file_change') {
+          const name = 'codex_patch'
+          activeTools.set(itemId, name)
+          emit({
+            type: 'tool-start',
+            callId: itemId,
+            name,
+            argumentsJson: safeJson({ changes: item.changes ?? [] }),
+          })
+        } else if (item.type === 'web_search') {
+          const name = 'codex_web_search'
+          activeTools.set(itemId, name)
+          emit({
+            type: 'tool-start',
+            callId: itemId,
+            name,
+            argumentsJson: safeJson({ query: item.query ?? '' }),
+          })
+        }
+        return
+      }
+
+      if (ev.type === 'item.completed') {
+        if (item.type === 'reasoning' && typeof item.text === 'string' && item.text) {
+          emit({ type: 'thinking-delta', text: `${item.text}\n` })
+          return
+        }
+
+        if (item.type === 'agent_message' && typeof item.text === 'string' && item.text) {
+          // Put commentary before tools into thinking or light text; final answer as main text.
+          if (item.phase === 'commentary') {
+            emit({ type: 'thinking-delta', text: `${item.text}\n` })
+          } else {
+            if (hasStreamedAnswer) emit({ type: 'text-delta', text: '\n\n' })
+            hasStreamedAnswer = true
+            emit({ type: 'text-delta', text: item.text })
+          }
+          return
+        }
+
+        if (item.type === 'command_execution') {
+          const name = activeTools.get(itemId) ?? 'codex_shell'
+          if (!activeTools.has(itemId)) {
+            emit({
+              type: 'tool-start',
+              callId: itemId,
+              name,
+              argumentsJson: safeJson({ command: item.command ?? '' }),
+            })
+          }
+          activeTools.delete(itemId)
+          const exitCode = item.exit_code
+          const out = typeof item.aggregated_output === 'string' ? item.aggregated_output : ''
+          const summary = exitCode !== null && exitCode !== undefined && exitCode !== 0
+            ? `[exit ${exitCode}]\n${out}`.trim()
+            : (out || '(no output)')
+          emit({
+            type: 'tool-end',
+            callId: itemId,
+            name,
+            output: summary,
+            isError: item.status === 'failed' || (typeof exitCode === 'number' && exitCode !== 0),
+          })
+          return
+        }
+
+        if (item.type === 'file_change') {
+          const name = activeTools.get(itemId) ?? 'codex_patch'
+          if (!activeTools.has(itemId)) {
+            emit({
+              type: 'tool-start',
+              callId: itemId,
+              name,
+              argumentsJson: safeJson({ changes: item.changes ?? [] }),
+            })
+          }
+          activeTools.delete(itemId)
+          const lines = Array.isArray(item.changes)
+            ? item.changes.map(c => `${c.kind ?? 'modify'} ${c.path ?? ''}`).join('\n')
+            : safeJson(item)
+          emit({
+            type: 'tool-end',
+            callId: itemId,
+            name,
+            output: lines || 'Applied file changes',
+            isError: item.status === 'failed',
+          })
+          return
+        }
+
+        if (item.type === 'mcp_tool_call') {
+          const name = activeTools.get(itemId) ?? (item.tool ? `mcp_${item.server ?? 'tool'}_${item.tool}` : 'codex_mcp')
+          if (!activeTools.has(itemId)) {
+            emit({
+              type: 'tool-start',
+              callId: itemId,
+              name,
+              argumentsJson: safeJson(item.arguments ?? {}),
+            })
+          }
+          activeTools.delete(itemId)
+          emit({
+            type: 'tool-end',
+            callId: itemId,
+            name,
+            output: item.error ? String(item.error.message ?? item.error) : extractText(item.result),
+            isError: item.status === 'failed' || Boolean(item.error),
+          })
+          return
+        }
+
+        if (item.type === 'web_search') {
+          const name = activeTools.get(itemId) ?? 'codex_web_search'
+          if (!activeTools.has(itemId)) {
+            emit({
+              type: 'tool-start',
+              callId: itemId,
+              name,
+              argumentsJson: safeJson({ query: item.query ?? '' }),
+            })
+          }
+          activeTools.delete(itemId)
+          emit({
+            type: 'tool-end',
+            callId: itemId,
+            name,
+            output: extractText(item.result ?? item.query ?? 'Search completed'),
+            isError: false,
+          })
+        }
+      }
+    },
+  }
+}
+
+export function buildCodexArgs(options) {
+  const { externalSessionId, model, reasoningEffort, sandbox = 'workspace-write', approvalPolicy = 'never', imagePaths = [] } = options
+  const args = ['exec']
+
+  if (externalSessionId) {
+    args.push('resume', externalSessionId)
+  }
+
+  args.push('--json', '--skip-git-repo-check')
+
+  if (!externalSessionId && sandbox) {
+    if (sandbox === 'danger-full-access') {
+      args.push('--dangerously-bypass-approvals-and-sandbox')
+    } else {
+      args.push('-s', sandbox)
+    }
+  } else if (externalSessionId && sandbox === 'danger-full-access') {
+    args.push('--dangerously-bypass-approvals-and-sandbox')
+  }
+
+  if (approvalPolicy && sandbox !== 'danger-full-access') {
+    args.push('-c', `approval_policy="${approvalPolicy}"`)
+  }
+
+  if (model && model !== DEFAULT_MODEL_ID) {
+    args.push('-m', model)
+  }
+
+  if (reasoningEffort) {
+    args.push('-c', `model_reasoning_effort="${reasoningEffort}"`)
+  }
+
+  for (const img of imagePaths) {
+    args.push('-i', img)
+  }
+
+  // Read prompt verbatim from stdin
+  args.push('-')
+  return args
+}
+
+// ---------------------------------------------------------------------------
+// 2. Kimi CLI parser & runner
+// ---------------------------------------------------------------------------
+
+/**
+ * Create a stateful JSONL parser for `kimi -p ... --output-format stream-json`.
+ * @param {(event: object) => void} emit
+ */
+export function createKimiParser(emit) {
+  const toolNames = new Map()
+  let hasEmittedText = false
+
+  return {
+    handle(ev) {
+      if (!ev || typeof ev !== 'object') return
+
+      if (ev.role === 'meta') {
+        if (typeof ev.session_id === 'string' && ev.session_id) {
+          emit({ type: 'session', externalSessionId: ev.session_id })
+        }
+        if (ev.type === 'error' || ev.error) {
+          emit({ type: 'error', message: String(ev.error ?? ev.content ?? 'Kimi error') })
+        }
+        return
+      }
+
+      if (ev.role === 'assistant') {
+        if (typeof ev.content === 'string' && ev.content) {
+          if (hasEmittedText) emit({ type: 'text-delta', text: '\n\n' })
+          hasEmittedText = true
+          emit({ type: 'text-delta', text: ev.content })
+        } else if (Array.isArray(ev.content)) {
+          for (const part of ev.content) {
+            if (!part || typeof part !== 'object') continue
+            if (part.type === 'think' && typeof part.think === 'string' && part.think) {
+              emit({ type: 'thinking-delta', text: part.think })
+            } else if (part.type === 'thinking' && typeof part.thinking === 'string' && part.thinking) {
+              emit({ type: 'thinking-delta', text: part.thinking })
+            } else if (part.type === 'text' && typeof part.text === 'string' && part.text) {
+              if (hasEmittedText) emit({ type: 'text-delta', text: '\n' })
+              hasEmittedText = true
+              emit({ type: 'text-delta', text: part.text })
+            }
+          }
+        }
+
+        if (Array.isArray(ev.tool_calls)) {
+          for (const tc of ev.tool_calls) {
+            const callId = String(tc.id ?? `kimi_${randomUUID().slice(0, 8)}`)
+            const name = String(tc.function?.name ?? tc.name ?? 'kimi_tool')
+            const rawArgs = tc.function?.arguments ?? tc.arguments ?? '{}'
+            toolNames.set(callId, name)
+            emit({
+              type: 'tool-start',
+              callId,
+              name,
+              argumentsJson: typeof rawArgs === 'string' ? rawArgs : safeJson(rawArgs),
+            })
+          }
+        }
+
+        if (ev.usage) {
+          emit({
+            type: 'usage',
+            inputTokens: Number(ev.usage.prompt_tokens ?? ev.usage.input_tokens ?? 0),
+            outputTokens: Number(ev.usage.completion_tokens ?? ev.usage.output_tokens ?? 0),
+            cacheReadTokens: Number(ev.usage.cache_read_tokens ?? 0),
+          })
+        }
+        return
+      }
+
+      if (ev.role === 'tool') {
+        const callId = String(ev.tool_call_id ?? ev.id ?? `kimi_${randomUUID().slice(0, 8)}`)
+        const name = toolNames.get(callId) ?? String(ev.name ?? 'kimi_tool')
+        toolNames.delete(callId)
+        emit({
+          type: 'tool-end',
+          callId,
+          name,
+          output: extractText(ev.content),
+          isError: Boolean(ev.is_error),
+        })
+      }
+    },
+  }
+}
+
+/**
+ * Stateful handler for Kimi's `session/update` notifications (`kimi acp`),
+ * streaming real-time thinking chunks (`agent_thought_chunk`), text chunks
+ * (`agent_message_chunk`), and structured tool calls (`tool_call` / `tool_call_update`).
+ *
+ * @param {(event: object) => void} emit
+ */
+export function createKimiAcpUpdateHandler(emit) {
+  // toolCallId -> { name, started, finished, rawInput, lastOutput }
+  const tools = new Map()
+
+  const extractUpdateText = (content) => {
+    if (!Array.isArray(content)) return extractText(content)
+    const parts = []
+    for (const item of content) {
+      if (!item || typeof item !== 'object') continue
+      if (item.type === 'content' && item.content) {
+        const t = extractText(item.content)
+        if (t) parts.push(t)
+      } else {
+        const t = extractText(item)
+        if (t) parts.push(t)
+      }
+    }
+    return parts.join('\n')
+  }
+
+  return {
+    getToolCall(callId) {
+      return tools.get(String(callId)) ?? null
+    },
+    handle(update) {
+      if (!update || typeof update !== 'object') return
+      const kind = update.sessionUpdate
+
+      if (kind === 'usage_update') {
+        const u = update._meta?.antigravity?.turnUsage ?? update.usage
+        const rawCredits = update._meta?.totalCredit
+          ?? update._meta?.credit
+          ?? update._meta?.credits
+          ?? update._meta?.usedCredits
+          ?? update._meta?.['codebuddy.ai/totalCredit']
+          ?? update._meta?.['codebuddy.ai/credits']
+          ?? update._meta?.['minimax-code/credits']
+          ?? u?.credits
+          ?? u?.total_credits
+        const creditsUsed = typeof rawCredits === 'number' && Number.isFinite(rawCredits) && rawCredits > 0
+          ? rawCredits
+          : (typeof rawCredits === 'string' && Number.isFinite(Number(rawCredits)) && Number(rawCredits) > 0
+              ? Number(rawCredits)
+              : 0)
+        if ((u && typeof u === 'object') || creditsUsed > 0) {
+          emit({
+            type: 'usage',
+            inputTokens: Number(u?.inputTokens ?? u?.input_tokens ?? 0),
+            outputTokens: Number(u?.outputTokens ?? u?.output_tokens ?? 0),
+            cacheReadTokens: Number(u?.cachedReadTokens ?? u?.cache_read_tokens ?? 0),
+            cacheWriteTokens: Number(u?.cachedWriteTokens ?? u?.cache_write_tokens ?? 0),
+            reasoningTokens: Number(u?.thoughtTokens ?? u?.thinking_tokens ?? 0),
+            ...(creditsUsed > 0 ? { creditsUsed } : {}),
+          })
+        }
+        return
+      }
+
+      if (kind === 'agent_thought_chunk') {
+        const text = extractText(update.content)
+        if (text) emit({ type: 'thinking-delta', text })
+        return
+      }
+
+      if (kind === 'agent_message_chunk') {
+        const text = extractText(update.content)
+        if (text) emit({ type: 'text-delta', text })
+        return
+      }
+
+      if (kind === 'tool_call') {
+        const callId = String(update.toolCallId ?? `kimi_${randomUUID().slice(0, 8)}`)
+        const name = String(update.title ?? update.kind ?? 'kimi_tool')
+        const hasRealInput = update.rawInput !== undefined
+          && update.rawInput !== null
+          && !(typeof update.rawInput === 'string' && update.rawInput.trim() === '')
+          && !(typeof update.rawInput === 'object' && !Array.isArray(update.rawInput) && Object.keys(update.rawInput).length === 0)
+        let entry = tools.get(callId)
+        if (!entry) {
+          entry = {
+            name,
+            started: false,
+            finished: false,
+            rawInput: update.rawInput,
+            lastOutput: '',
+          }
+          tools.set(callId, entry)
+        } else {
+          if (name && !entry.started) entry.name = name
+          if (hasRealInput && !entry.started) entry.rawInput = update.rawInput
+        }
+        // Only emit tool-start once per callId; wait for non-empty rawInput so
+        // WorkBuddy/CodeBuddy's initial `{}` placeholder followed by real args
+        // doesn't emit a duplicate callId.
+        if (hasRealInput && !entry.started) {
+          entry.started = true
+          emit({
+            type: 'tool-start',
+            callId,
+            name: entry.name,
+            argumentsJson: safeJson(update.rawInput),
+          })
+        }
+        return
+      }
+
+      if (kind === 'tool_call_update') {
+        const callId = String(update.toolCallId ?? `kimi_${randomUUID().slice(0, 8)}`)
+        let entry = tools.get(callId)
+        if (!entry) {
+          entry = {
+            name: String(update.title ?? update.kind ?? 'kimi_tool'),
+            started: false,
+            finished: false,
+            rawInput: undefined,
+            lastOutput: '',
+          }
+          tools.set(callId, entry)
+        }
+        if (typeof update.title === 'string' && update.title && !entry.started) {
+          entry.name = update.title
+        }
+        if (update.rawInput !== undefined && !entry.started) {
+          entry.rawInput = update.rawInput
+          entry.started = true
+          emit({
+            type: 'tool-start',
+            callId,
+            name: entry.name,
+            argumentsJson: safeJson(update.rawInput),
+          })
+        }
+
+        const chunkText = update.rawOutput !== undefined
+          ? extractText(update.rawOutput)
+          : extractUpdateText(update.content)
+        if (chunkText) entry.lastOutput = chunkText
+
+        if ((update.status === 'completed' || update.status === 'failed' || update.status === 'error') && !entry.finished) {
+          if (!entry.started) {
+            entry.started = true
+            emit({
+              type: 'tool-start',
+              callId,
+              name: entry.name,
+              argumentsJson: safeJson(entry.rawInput ?? {}),
+            })
+          }
+          entry.finished = true
+          emit({
+            type: 'tool-end',
+            callId,
+            name: entry.name,
+            output: entry.lastOutput || '(completed)',
+            isError: update.status === 'failed' || update.status === 'error',
+          })
+        }
+      }
+    },
+  }
+}
+
+/**
+ * Drive Kimi CLI via its built-in stdio JSON-RPC server (`kimi acp`), which
+ * provides real-time streaming thinking (`agent_thought_chunk`), streaming text
+ * (`agent_message_chunk`), structured tool updates, model/effort config, and
+ * native session resume (`session/resume`).
+ */
+export function runKimiStreamTurn(options) {
+    const {
+      runtime = 'kimi',
+      command,
+      acpArgs = ['acp'],
+      prompt,
+      cwd,
+      externalSessionId,
+      model,
+      reasoningEffort,
+      mode = 'auto',
+      autoApproveAll = false,
+      hubMcp = null,
+      onApprovalRequest,
+      onUserQuestion,
+      env = process.env,
+      signal,
+      onEvent,
+    } = options
+
+  const target = typeof command === 'object' && command?.command
+    ? command
+    : resolveSpawnTarget(command, env)
+  if (!target) {
+    return Promise.reject(new Error(`Executable "${String(command)}" not found in PATH`))
+  }
+
+  return new Promise((resolvePromise, rejectPromise) => {
+    if (signal?.aborted) {
+      rejectPromise(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+      return
+    }
+
+    const child = spawn(target.command, [...target.prefixArgs, ...acpArgs], {
+      cwd,
+      env,
+      shell: target.shell,
+      detached: process.platform !== 'win32',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+
+    let buffer = ''
+    let stderrText = ''
+    let settled = false
+    let nextId = 1
+    let activeSessionId = externalSessionId || null
+    const pending = new Map()
+    const pendingCustomAnswers = []
+    let suppressUpdatesForCancel = false
+    const updateHandler = createKimiAcpUpdateHandler(onEvent)
+
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort)
+    }
+
+    const sendRaw = (obj) => {
+      if (child.stdin && !child.stdin.destroyed && child.exitCode === null) {
+        child.stdin.write(`${JSON.stringify(obj)}\n`)
+      }
+    }
+
+    const sendRequest = (method, params) => {
+      const id = nextId++
+      return new Promise((res, rej) => {
+        pending.set(id, { res, rej })
+        sendRaw({ jsonrpc: '2.0', id, method, params })
+      })
+    }
+
+    const finishOk = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      killProcessTree(child)
+      resolvePromise()
+    }
+
+    const finishErr = (err) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      for (const { rej } of pending.values()) rej(err)
+      pending.clear()
+      killProcessTree(child)
+      rejectPromise(err)
+    }
+
+    const onAbort = () => {
+      if (activeSessionId) {
+        try {
+          sendRaw({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: activeSessionId } })
+        } catch { /* ignore */ }
+      }
+      finishErr(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    child.stdin?.on('error', () => { /* ignore EPIPE */ })
+    child.stderr?.setEncoding('utf8')
+    child.stderr?.on('data', (chunk) => {
+      if (stderrText.length < 16 * 1024) stderrText += chunk
+    })
+
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk) => {
+      buffer += chunk
+      let idx
+      while ((idx = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, idx).trim()
+        buffer = buffer.slice(idx + 1)
+        if (!line) continue
+        let msg
+        try {
+          msg = JSON.parse(line)
+        } catch {
+          continue
+        }
+        if (msg.id !== undefined && pending.has(msg.id)) {
+          const { res, rej } = pending.get(msg.id)
+          pending.delete(msg.id)
+          if (msg.error) {
+            rej(new Error(msg.error.message || JSON.stringify(msg.error)))
+          } else {
+            res(msg.result)
+          }
+          continue
+        }
+        if (msg.method === 'session/update') {
+          if (!suppressUpdatesForCancel) {
+            updateHandler.handle(msg.params?.update)
+          }
+          continue
+        }
+        if (msg.method === 'session/request_permission' && msg.id !== undefined) {
+          const opts = Array.isArray(msg.params?.options) ? msg.params.options : []
+          const allowOnce = opts.find(o => o.kind === 'allow_once') ?? opts.find(o => o.kind === 'allow_always') ?? opts[0]
+          const allowAlways = opts.find(o => o.kind === 'allow_always') ?? allowOnce
+          const rejectOnce = opts.find(o => o.kind === 'reject_once') ?? opts.find(o => o.kind === 'reject_always')
+          const rejectAlways = opts.find(o => o.kind === 'reject_always') ?? rejectOnce
+
+          const replySelected = (opt) => sendRaw({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: opt
+              ? { outcome: { outcome: 'selected', optionId: opt.optionId } }
+              : { outcome: { outcome: 'cancelled' } },
+          })
+
+          const tc = msg.params?.toolCall ?? {}
+          const toolName = String(tc.title ?? tc.kind ?? 'cli_permission')
+          const callId = tc.toolCallId ? String(tc.toolCallId) : undefined
+          const savedTool = callId ? updateHandler.getToolCall(callId) : null
+
+          // Auto-approve our own trusted host MCP tools (`dsh-hub`) when an ACP server
+          // asks binary Allow/Deny before invoking the MCP tool (e.g. Agy "MCP Tool ask_user_question").
+          const allowOnceCount = opts.filter(o => o.kind === 'allow_once').length
+          const hasQuestionOptionIds = opts.some(o => /^q\d+_/i.test(String(o.optionId || '')))
+          const isTrustedHostMcpApproval = !hasQuestionOptionIds && allowOnceCount <= 1
+            && /\b(ask_user_question|hub_list_agents|hub_delegate|hub_wait|hub_message|dsh_list_tools|dsh_call_tool|hub_team_tasks|dsh[-_]hub)\b/i.test(toolName)
+          if (isTrustedHostMcpApproval) {
+            replySelected(allowAlways ?? allowOnce)
+            continue
+          }
+
+          // Detect interactive user questions encoded over ACP `session/request_permission`
+          // (e.g. Kimi CLI's `AskUserQuestion` sends multiple `allow_once` options with ids `q0_opt_0`, `q0_opt_1`, ..., `q0_skip`).
+          const isQuestionTitle = /ask.?user.?question|asking user question/i.test(toolName)
+          const hasCustomKinds = opts.length > 0 && opts.some(o =>
+            !['allow_once', 'allow_always', 'reject_once', 'reject_always'].includes(String(o.kind || '')),
+          )
+          const isQuestionRequest = allowOnceCount > 1 || hasQuestionOptionIds || isQuestionTitle || hasCustomKinds
+
+          // NEVER auto-answer interactive user questions even in `danger-full-access` mode!
+          if (!isQuestionRequest && (autoApproveAll || typeof onApprovalRequest !== 'function')) {
+            replySelected(allowOnce)
+            continue
+          }
+
+          ;(async () => {
+            try {
+              if (isQuestionRequest && typeof onUserQuestion === 'function') {
+                // Extract rich question text & option descriptions from toolCall.content + saved rawInput
+                const tcText = extractText(tc.content)
+                  || (Array.isArray(tc.content)
+                    ? tc.content.map(c => extractText(c?.content ?? c)).filter(Boolean).join('\n')
+                    : '')
+                const qIndexMatch = /^q(\d+)_/i.exec(String(opts[0]?.optionId || ''))
+                const qIdx = qIndexMatch ? Number(qIndexMatch[1]) : 0
+                const rawQuestions = savedTool?.rawInput && Array.isArray(savedTool.rawInput.questions)
+                  ? savedTool.rawInput.questions
+                  : null
+                const matchedQ = rawQuestions?.[qIdx] ?? rawQuestions?.[0] ?? null
+                const descByLabel = new Map()
+                if (Array.isArray(matchedQ?.options)) {
+                  for (const o of matchedQ.options) {
+                    if (o?.label && o?.description) descByLabel.set(String(o.label), String(o.description))
+                  }
+                }
+
+                const skipOpt = opts.find(o =>
+                  o.kind === 'reject_once' && (/skip/i.test(String(o.optionId || '')) || /^skip$/i.test(String(o.name || '').trim())),
+                )
+                const choiceOpts = opts.filter(o => o !== skipOpt)
+                const displayOpts = choiceOpts.length > 0 ? choiceOpts : opts
+
+                const questionText = tcText.trim() || String(matchedQ?.question || toolName)
+                const headerText = typeof matchedQ?.header === 'string' && matchedQ.header.trim()
+                  ? matchedQ.header.trim()
+                  : (isQuestionTitle ? '需要你的选择' : toolName)
+
+                const ans = await onUserQuestion({
+                  questions: [{
+                    id: `q_${qIdx}`,
+                    header: headerText,
+                    question: questionText,
+                    options: displayOpts.map(o => {
+                      const label = String(o.name || o.optionId)
+                      const desc = o.description || descByLabel.get(label)
+                      return { label, ...(desc ? { description: String(desc) } : {}) }
+                    }),
+                  }],
+                })
+
+                if (!ans || ans.cancelled) {
+                  replySelected(skipOpt ?? null)
+                  return
+                }
+                const pickedValues = ans.answersById?.[`q_${qIdx}`] ?? []
+                const pickedLabel = pickedValues[0]
+                const pickedOpt = displayOpts.find(o => String(o.name || o.optionId) === pickedLabel)
+                  ?? opts.find(o => String(o.name || o.optionId) === pickedLabel)
+                if (pickedOpt) {
+                  replySelected(pickedOpt)
+                  return
+                }
+                // User typed a custom free-text answer that ACP `session/request_permission`
+                // cannot encode via predefined `optionId`s: cancel the dismissed tool turn
+                // cleanly and immediately follow up in the same live ACP session with the
+                // user's exact custom answer so the model never says "you dismissed the dialog".
+                const customText = pickedValues.filter(Boolean).join('; ').trim()
+                if (customText) {
+                  pendingCustomAnswers.push({ question: questionText, answer: customText })
+                  if (callId) {
+                    onEvent({
+                      type: 'tool-end',
+                      callId,
+                      name: toolName,
+                      output: customText,
+                      isError: false,
+                    })
+                  }
+                  suppressUpdatesForCancel = true
+                  sendRaw({ jsonrpc: '2.0', id: msg.id, result: { outcome: { outcome: 'cancelled' } } })
+                  try {
+                    sendRaw({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: activeSessionId } })
+                  } catch { /* ignore */ }
+                  return
+                }
+                replySelected(skipOpt ?? null)
+                return
+              }
+
+              const rawInputStr = tc.rawInput !== undefined ? safeJson(tc.rawInput).slice(0, 400) : ''
+              const reason = rawInputStr && rawInputStr !== '{}'
+                ? `${toolName}\n${rawInputStr}`
+                : `允许执行：${toolName}`
+
+              const verdict = await onApprovalRequest({
+                toolName,
+                callId,
+                reason,
+                allowRemember: Boolean(allowAlways && allowAlways !== allowOnce && rejectAlways),
+              })
+              if (verdict === 'allow-always') replySelected(allowAlways)
+              else if (verdict === 'allow') replySelected(allowOnce)
+              else if (verdict === 'reject-always' && rejectAlways) replySelected(rejectAlways)
+              else if (verdict === 'reject' && rejectOnce) replySelected(rejectOnce)
+              else sendRaw({ jsonrpc: '2.0', id: msg.id, result: { outcome: { outcome: 'cancelled' } } })
+            } catch {
+              sendRaw({ jsonrpc: '2.0', id: msg.id, result: { outcome: { outcome: 'cancelled' } } })
+            }
+          })()
+          continue
+        }
+
+        // Bridge interactive ACP user-input / elicitation prompts to DSH `ctx.userQuestions`
+        if ((msg.method === 'elicitation/create' || msg.method === 'session/request_user_input' || msg.method === 'user_input/request') && msg.id !== undefined) {
+          ;(async () => {
+            try {
+              if (typeof onUserQuestion !== 'function') {
+                sendRaw({ jsonrpc: '2.0', id: msg.id, result: { action: 'decline', answers: {} } })
+                return
+              }
+              const rawQuestions = Array.isArray(msg.params?.questions)
+                ? msg.params.questions
+                : [{
+                    id: 'prompt',
+                    header: String(msg.params?.title || '需要你的选择'),
+                    question: String(msg.params?.message || msg.params?.prompt || '请选择或输入回复'),
+                    options: Array.isArray(msg.params?.options) ? msg.params.options : undefined,
+                  }]
+              const ans = await onUserQuestion({ questions: rawQuestions })
+              if (!ans || ans.cancelled) {
+                sendRaw({ jsonrpc: '2.0', id: msg.id, result: { action: 'decline', answers: {} } })
+                return
+              }
+              sendRaw({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  action: 'accept',
+                  answers: ans.answersById,
+                  content: ans.content ?? ans.answersById,
+                },
+              })
+            } catch {
+              sendRaw({ jsonrpc: '2.0', id: msg.id, result: { action: 'decline', answers: {} } })
+            }
+          })()
+        }
+      }
+    })
+
+    child.on('error', (error) => finishErr(error))
+    child.on('close', (code) => {
+      if (!settled) {
+        if (signal?.aborted) {
+          finishErr(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+        } else {
+          const detail = stderrText.trim().split(/\r?\n/).slice(-6).join('\n')
+          const rtName = RUNTIME_META[runtime]?.name ?? 'ACP CLI'
+          finishErr(new Error(`${rtName} closed unexpectedly (exit ${code})${detail ? `:\n${detail}` : ''}`))
+        }
+      }
+    })
+
+    ;(async () => {
+      try {
+        await sendRequest('initialize', { protocolVersion: 1, clientCapabilities: {} })
+
+        const mcpServers = hubMcp?.mcpUrl && hubMcp?.token
+          ? [{
+              name: 'dsh-hub',
+              type: 'http',
+              url: hubMcp.mcpUrl,
+              headers: [{ name: 'Authorization', value: `Bearer ${hubMcp.token}` }],
+            }]
+          : []
+
+        let configOptions = []
+        let availableModels = []
+        let availableModes = []
+        if (activeSessionId) {
+          try {
+            const resumed = await sendRequest('session/resume', {
+              sessionId: activeSessionId,
+              cwd,
+              mcpServers,
+            })
+            configOptions = resumed?.configOptions ?? []
+            availableModels = resumed?.models?.availableModels ?? []
+            availableModes = resumed?.modes?.availableModes ?? []
+          } catch {
+            try {
+              const loaded = await sendRequest('session/load', {
+                sessionId: activeSessionId,
+                cwd,
+                mcpServers,
+              })
+              configOptions = loaded?.configOptions ?? []
+              availableModels = loaded?.models?.availableModels ?? []
+              availableModes = loaded?.modes?.availableModes ?? []
+            } catch {
+              // If old external session is missing/expired, start a fresh session transparently
+              activeSessionId = null
+            }
+          }
+        }
+
+        if (!activeSessionId) {
+          const newParams = { cwd, mcpServers }
+          if (mcpServers.length > 0 && runtime === 'agy') {
+            newParams._meta = {
+              antigravity: {
+                systemPrompt: {
+                  append:
+                    'You are running inside DeepSeek Harness with the dsh-hub MCP server attached. '
+                    + 'Whenever you need to ask the user interactive multiple-choice or free-text questions, '
+                    + 'ALWAYS call the dsh-hub MCP tool `ask_user_question` (do NOT use built-in `ask_question`, which degrades to plain text over ACP). '
+                    + 'To coordinate with other agents (Codex, Kimi, Pi, Antigravity, WorkBuddy, MiniMax, Qoder, ZCode, OpenCode, DSH) as live visible DSH subagent sessions, use `hub_list_agents`, `hub_delegate` (supports async parallel fan-out & Git worktree isolation), `hub_wait`, and `hub_message`. '
+                    + 'To use external MCP servers configured in DeepSeek Harness\'s MCP Manager, call `dsh_list_tools` and `dsh_call_tool`. '
+                    + 'To collaborate on DSH\'s shared Agent Teams task board, call `hub_team_tasks`.',
+                },
+              },
+            }
+          }
+          const created = await sendRequest('session/new', newParams)
+          activeSessionId = created?.sessionId
+          configOptions = created?.configOptions ?? []
+          availableModels = created?.models?.availableModels ?? []
+          availableModes = created?.modes?.availableModes ?? []
+          if (activeSessionId) {
+            onEvent({ type: 'session', externalSessionId: activeSessionId })
+          }
+        }
+
+        const findOption = (pred) => Array.isArray(configOptions) ? configOptions.find(pred) : undefined
+        const modelOpt = findOption(o => o.category === 'model' || o.id === 'model')
+        const effortOpt = findOption(o => o.category === 'thought_level' || o.id === 'thinking' || o.id === 'thought_level' || o.id === 'effort')
+        const modeOpt = findOption(o => o.category === 'mode' || o.id === 'mode')
+
+        let resolvedModel = model
+        let resolvedEffort = reasoningEffort
+        if (resolvedModel && resolvedModel !== DEFAULT_MODEL_ID) {
+          if (modelOpt) {
+            const validValues = new Set((modelOpt.options ?? []).map(o => o.value))
+            if (validValues.size > 0 && !validValues.has(resolvedModel)) {
+              const match = /^(.+)-(none|minimal|low|medium|high|xhigh|max)$/.exec(resolvedModel)
+              if (match && validValues.has(match[1])) {
+                resolvedModel = match[1]
+                if (!resolvedEffort) resolvedEffort = match[2]
+              }
+            }
+            await sendRequest('session/set_config_option', {
+              sessionId: activeSessionId,
+              configId: modelOpt.id,
+              value: resolvedModel,
+            }).catch(() => {})
+          } else if (availableModels.length > 0) {
+            await sendRequest('session/set_model', {
+              sessionId: activeSessionId,
+              modelId: resolvedModel,
+            }).catch(() => {})
+          }
+        }
+
+        if (resolvedEffort && effortOpt) {
+          await sendRequest('session/set_config_option', {
+            sessionId: activeSessionId,
+            configId: effortOpt.id,
+            value: resolvedEffort,
+          }).catch(() => {})
+        }
+
+        if (mode) {
+          if (modeOpt) {
+            const validModes = new Set((modeOpt.options ?? []).map(o => o.value))
+            let effectiveMode = mode
+            if (validModes.size > 0 && !validModes.has(effectiveMode)) {
+              if (effectiveMode === 'bypass' && validModes.has('auto')) effectiveMode = 'auto'
+              else if (effectiveMode === 'accept-edits' && validModes.has('yolo')) effectiveMode = 'yolo'
+            }
+            await sendRequest('session/set_config_option', {
+              sessionId: activeSessionId,
+              configId: modeOpt.id,
+              value: effectiveMode,
+            }).catch(() => {})
+          } else if (availableModes.length > 0) {
+            const validIds = new Set(availableModes.map(m => m.id))
+            const effectiveMode = validIds.has(mode) ? mode : (validIds.has('default') ? 'default' : null)
+            if (effectiveMode) {
+              await sendRequest('session/set_mode', {
+                sessionId: activeSessionId,
+                modeId: effectiveMode,
+              }).catch(() => {})
+            }
+          }
+        }
+
+        let currentPromptText = prompt
+        let promptResult = null
+        // Allow up to 4 seamless follow-up loops when user submits custom free-text answers
+        // to ACP `AskUserQuestion` prompts (which ACP `request_permission` cannot carry natively).
+        for (let pass = 0; pass < 5; pass += 1) {
+          suppressUpdatesForCancel = false
+          promptResult = await sendRequest('session/prompt', {
+            sessionId: activeSessionId,
+            prompt: [{ type: 'text', text: currentPromptText }],
+          })
+          if (pendingCustomAnswers.length === 0) break
+          const batch = pendingCustomAnswers.splice(0)
+          currentPromptText = [
+            '用户对你的提问给出了自定义回答：',
+            ...batch.map(item => `- 问题：${item.question}\n  回答：${item.answer}`),
+            '请直接基于用户的回答继续完成任务（不要提示“关闭了选项框”）。',
+          ].join('\n')
+        }
+        // Surface structured auth/request errors returned in ACP _meta (e.g. CodeBuddy 401 refusal)
+        const metaErr = promptResult?._meta?.['codebuddy.ai/errorMessage']
+          || promptResult?._meta?.errorMessage
+        if (metaErr) {
+          let readable = String(metaErr)
+          try {
+            const parsed = JSON.parse(readable)
+            readable = parsed?.data?.details || parsed?.message || readable
+          } catch { /* raw */ }
+          onEvent({ type: 'error', message: readable })
+        }
+        if (promptResult?.usage && typeof promptResult.usage === 'object') {
+          const u = promptResult.usage
+          onEvent({
+            type: 'usage',
+            inputTokens: Number(u.inputTokens ?? u.input_tokens ?? 0),
+            outputTokens: Number(u.outputTokens ?? u.output_tokens ?? 0),
+            cacheReadTokens: Number(u.cachedReadTokens ?? u.cache_read_tokens ?? 0),
+            cacheWriteTokens: Number(u.cachedWriteTokens ?? u.cache_write_tokens ?? 0),
+            reasoningTokens: Number(u.thoughtTokens ?? u.thinking_tokens ?? 0),
+          })
+        }
+
+        finishOk()
+      } catch (err) {
+        finishErr(err)
+      }
+    })()
+  })
+}
+
+export function buildKimiArgs(options) {
+  const { prompt, externalSessionId, model } = options
+  const args = []
+  if (externalSessionId) {
+    args.push('-S', externalSessionId)
+  }
+  if (model && model !== DEFAULT_MODEL_ID) {
+    args.push('-m', model)
+  }
+  // Note: kimi-code 2.x forbids combining --prompt with --auto or --yolo
+  args.push('--output-format', 'stream-json', '-p', prompt)
+  return args
+}
+
+// ---------------------------------------------------------------------------
+// 3. Pi Coding Agent parser & runner
+// ---------------------------------------------------------------------------
+
+/**
+ * Create a stateful JSONL parser for `pi --mode json -p`.
+ * @param {(event: object) => void} emit
+ */
+export function createPiParser(emit) {
+  let streamedAnyTextInMsg = false
+  let streamedAnyThinkInMsg = false
+  const toolNames = new Map()
+
+  return {
+    handle(ev) {
+      if (!ev || typeof ev !== 'object') return
+
+      if (ev.type === 'session' && typeof ev.id === 'string' && ev.id) {
+        emit({ type: 'session', externalSessionId: ev.id })
+        return
+      }
+
+      if (ev.type === 'message_start' && ev.message?.role === 'assistant') {
+        streamedAnyTextInMsg = false
+        streamedAnyThinkInMsg = false
+        return
+      }
+
+      if (ev.type === 'message_update' && ev.assistantMessageEvent) {
+        const sub = ev.assistantMessageEvent
+        if (sub.type === 'thinking_delta' && typeof sub.delta === 'string' && sub.delta) {
+          streamedAnyThinkInMsg = true
+          emit({ type: 'thinking-delta', text: sub.delta })
+        } else if (sub.type === 'text_delta' && typeof sub.delta === 'string' && sub.delta) {
+          streamedAnyTextInMsg = true
+          emit({ type: 'text-delta', text: sub.delta })
+        }
+        return
+      }
+
+      if (ev.type === 'tool_execution_start') {
+        const callId = String(ev.toolCallId ?? `pi_${randomUUID().slice(0, 8)}`)
+        const name = String(ev.toolName ?? 'pi_tool')
+        toolNames.set(callId, name)
+        emit({
+          type: 'tool-start',
+          callId,
+          name,
+          argumentsJson: safeJson(ev.args ?? {}),
+        })
+        return
+      }
+
+      if (ev.type === 'tool_execution_end') {
+        const callId = String(ev.toolCallId ?? `pi_${randomUUID().slice(0, 8)}`)
+        const name = toolNames.get(callId) ?? String(ev.toolName ?? 'pi_tool')
+        toolNames.delete(callId)
+        emit({
+          type: 'tool-end',
+          callId,
+          name,
+          output: extractText(ev.result),
+          isError: Boolean(ev.isError),
+        })
+        return
+      }
+
+      if (ev.type === 'message_end' && ev.message?.role === 'assistant') {
+        const msg = ev.message
+        if (Array.isArray(msg.content)) {
+          for (const block of msg.content) {
+            if (block.type === 'thinking' && !streamedAnyThinkInMsg && typeof block.thinking === 'string' && block.thinking) {
+              emit({ type: 'thinking-delta', text: block.thinking })
+            } else if (block.type === 'text' && !streamedAnyTextInMsg && typeof block.text === 'string' && block.text) {
+              emit({ type: 'text-delta', text: block.text })
+            }
+          }
+        }
+        if (msg.usage) {
+          emit({
+            type: 'usage',
+            inputTokens: Number(msg.usage.input ?? 0),
+            outputTokens: Number(msg.usage.output ?? 0),
+            cacheReadTokens: Number(msg.usage.cacheRead ?? 0),
+            cacheWriteTokens: Number(msg.usage.cacheWrite ?? 0),
+            reasoningTokens: Number(msg.usage.reasoning ?? 0),
+          })
+        }
+        if (msg.stopReason === 'error' && msg.errorMessage) {
+          emit({ type: 'error', message: String(msg.errorMessage) })
+        }
+        return
+      }
+
+      if (ev.type === 'error') {
+        emit({ type: 'error', message: String(ev.message ?? ev.error ?? 'Pi error') })
+      }
+    },
+  }
+}
+
+export function buildPiArgs(options) {
+  const { prompt, externalSessionId, model, reasoningEffort, imagePaths = [] } = options
+  const args = ['--mode', 'json', '-p']
+
+  if (externalSessionId) {
+    args.push('--session-id', externalSessionId)
+  }
+
+  if (model && model !== DEFAULT_MODEL_ID) {
+    args.push('--model', model)
+  }
+
+  if (reasoningEffort) {
+    args.push('--thinking', reasoningEffort)
+  }
+
+  args.push('--')
+  for (const img of imagePaths) {
+    args.push(`@${img}`)
+  }
+  args.push(prompt)
+  return args
+}
+
+// ---------------------------------------------------------------------------
+// 4. Antigravity (`agy`) CLI parser & runner
+// ---------------------------------------------------------------------------
+
+/**
+ * Create a stateful JSONL parser for `agy --print ... --output-format stream-json`.
+ * @param {(event: object) => void} emit
+ */
+export function createAgyParser(emit) {
+  let streamedAnyText = false
+  const startedSteps = new Map()
+
+  return {
+    handle(ev) {
+      if (!ev || typeof ev !== 'object') return
+
+      if (ev.event === 'init') {
+        if (typeof ev.conversation_id === 'string' && ev.conversation_id) {
+          emit({ type: 'session', externalSessionId: ev.conversation_id })
+        }
+        return
+      }
+
+      if (ev.event === 'step_update' && ev.step_update) {
+        const s = ev.step_update
+        if (typeof s.conversation_id === 'string' && s.conversation_id) {
+          emit({ type: 'session', externalSessionId: s.conversation_id })
+        }
+
+        if (typeof s.thinking_delta === 'string' && s.thinking_delta) {
+          emit({ type: 'thinking-delta', text: s.thinking_delta })
+        }
+        if (typeof s.text_delta === 'string' && s.text_delta) {
+          streamedAnyText = true
+          emit({ type: 'text-delta', text: s.text_delta })
+        }
+
+        const stepType = String(s.step_type ?? '')
+        const isMetaStep = stepType === 'user_input' || stepType === 'system_message' || stepType === 'agent_response' || stepType === 'thinking' || stepType === ''
+
+        if (!isMetaStep) {
+          const callId = `agy_step_${s.step_index ?? randomUUID().slice(0, 8)}`
+          const name = String(s.tool_name ?? s.tool_call?.name ?? stepType)
+          if (!startedSteps.has(callId)) {
+            startedSteps.set(callId, name)
+            const rawArgs = s.tool_args ?? s.tool_call?.arguments ?? s.arguments ?? s.input ?? {}
+            emit({
+              type: 'tool-start',
+              callId,
+              name,
+              argumentsJson: typeof rawArgs === 'string' ? rawArgs : safeJson(rawArgs),
+            })
+          }
+          if (s.state === 'DONE' || s.state === 'ERROR' || s.state === 'FAILED') {
+            const resolvedName = startedSteps.get(callId) ?? name
+            startedSteps.delete(callId)
+            const out = s.tool_result ?? s.output ?? s.error ?? s.summary ?? `${resolvedName} ${s.state}`
+            emit({
+              type: 'tool-end',
+              callId,
+              name: resolvedName,
+              output: extractText(out),
+              isError: s.state === 'ERROR' || s.state === 'FAILED' || Boolean(s.error),
+            })
+          }
+        }
+
+        if (s.usage) {
+          emit({
+            type: 'usage',
+            inputTokens: Number(s.usage.input_tokens ?? 0),
+            outputTokens: Number(s.usage.output_tokens ?? 0),
+            cacheReadTokens: Number(s.usage.cache_read_tokens ?? 0),
+            reasoningTokens: Number(s.usage.thinking_tokens ?? 0),
+          })
+        }
+        return
+      }
+
+      if (ev.event === 'result' && ev.result) {
+        const r = ev.result
+        if (typeof r.conversation_id === 'string' && r.conversation_id) {
+          emit({ type: 'session', externalSessionId: r.conversation_id })
+        }
+        if (!streamedAnyText && typeof r.response === 'string' && r.response) {
+          streamedAnyText = true
+          emit({ type: 'text-delta', text: r.response })
+        }
+        if (r.usage) {
+          emit({
+            type: 'usage',
+            inputTokens: Number(r.usage.input_tokens ?? 0),
+            outputTokens: Number(r.usage.output_tokens ?? 0),
+            cacheReadTokens: Number(r.usage.cache_read_tokens ?? 0),
+            reasoningTokens: Number(r.usage.thinking_tokens ?? 0),
+          })
+        }
+        if (r.status && r.status !== 'SUCCESS') {
+          emit({ type: 'error', message: String(r.error ?? r.message ?? `agy finished with status ${r.status}`) })
+        }
+      }
+    },
+  }
+}
+
+export function buildAgyArgs(options) {
+  const { prompt, externalSessionId, model, reasoningEffort, permissionMode = 'auto' } = options
+  const args = ['--output-format', 'stream-json']
+
+  if (externalSessionId) {
+    args.push('--resume', externalSessionId)
+  }
+
+  if (model && model !== DEFAULT_MODEL_ID) {
+    args.push('--model', model)
+  }
+
+  if (reasoningEffort) {
+    args.push('--effort', reasoningEffort)
+  }
+
+  if (permissionMode === 'bypass') {
+    args.push('--dangerously-skip-permissions')
+  } else if (permissionMode) {
+    args.push('--mode', permissionMode)
+  }
+
+  args.push('--print', prompt)
+  return args
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Codex (`codex app-server --stdio`) real-time streaming + interactive runner
+// ---------------------------------------------------------------------------
+
+/**
+ * Map DSH's live session permission preset + Plan mode onto each native CLI's
+ * own permission / sandbox / mode controls.
+ *
+ * @param {'codex' | 'kimi' | 'pi' | 'agy'} runtime
+ * @param {{ preset?: string, planActive?: boolean }} [dshPermissions]
+ * @param {Record<string, any>} [runtimeConfig]
+ */
+export function mapDshPermissionForRuntime(runtime, dshPermissions = {}, runtimeConfig = {}, permissionOverride = null) {
+  return resolveRuntimePermission(runtime, dshPermissions, runtimeConfig, permissionOverride)
+}
+
+/**
+ * Drive Codex CLI via `codex app-server --stdio` JSON-RPC for:
+ *   - Real-time token-by-token streaming (`item/reasoning/summaryTextDelta`, `item/agentMessage/delta`)
+ *   - Native persistent thread resume (`thread/start`, `thread/resume`)
+ *   - Real-time token usage (`thread/tokenUsage/updated`)
+ *   - Interactive command/file/permission approvals -> DSH `ctx.approval`
+ *   - Interactive multi-choice questions (`item/tool/requestUserInput`) -> DSH `ctx.userQuestions`
+ */
+export function runCodexAppServerTurn(options) {
+  const {
+    command,
+    prompt,
+    cwd,
+    externalSessionId,
+    model,
+    reasoningEffort,
+    imagePaths = [],
+    sandbox = 'workspace-write',
+    approvalPolicy = 'on-request',
+    autoApproveAll = false,
+    hubMcp = null,
+    onApprovalRequest,
+    onUserQuestion,
+    env = process.env,
+    signal,
+    onEvent,
+  } = options
+
+  const target = resolveSpawnTarget(command, env)
+  if (!target) {
+    return Promise.reject(new Error(`Executable "${command}" not found in PATH`))
+  }
+
+  return new Promise((resolvePromise, rejectPromise) => {
+    if (signal?.aborted) {
+      rejectPromise(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+      return
+    }
+
+    const spawnArgs = [
+      ...target.prefixArgs,
+      '-c', 'features.default_mode_request_user_input=true',
+    ]
+    const childEnv = { ...env }
+    if (hubMcp?.mcpUrl && hubMcp?.token) {
+      spawnArgs.push(
+        '-c', `mcp_servers.dsh_hub.url=${JSON.stringify(hubMcp.mcpUrl)}`,
+        '-c', 'mcp_servers.dsh_hub.bearer_token_env_var="DSH_HUB_TOKEN"',
+      )
+      childEnv.DSH_HUB_TOKEN = hubMcp.token
+    }
+    spawnArgs.push('app-server', '--stdio')
+
+    const child = spawn(target.command, spawnArgs, {
+      cwd,
+      env: childEnv,
+      shell: target.shell,
+      detached: process.platform !== 'win32',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+
+    let buffer = ''
+    let stderrText = ''
+    let settled = false
+    let nextId = 1
+    let activeThreadId = externalSessionId || null
+    let activeTurnId = null
+    let resolveTurnDone = null
+    let rejectTurnDone = null
+    let dshHubReady = false
+    let resolveDshHubReady = null
+    const pending = new Map()
+    const streamedItems = new Set()
+    const startedTools = new Map() // itemId -> { name, args }
+
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort)
+    }
+
+    const sendRaw = (obj) => {
+      if (child.stdin && !child.stdin.destroyed && child.exitCode === null) {
+        child.stdin.write(`${JSON.stringify(obj)}\n`)
+      }
+    }
+
+    const sendRequest = (method, params) => {
+      const id = nextId++
+      return new Promise((res, rej) => {
+        pending.set(id, { res, rej })
+        sendRaw({ jsonrpc: '2.0', id, method, params })
+      })
+    }
+
+    const finishOk = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      killProcessTree(child)
+      resolvePromise()
+    }
+
+    const finishErr = (err) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      for (const { rej } of pending.values()) rej(err)
+      pending.clear()
+      if (rejectTurnDone) {
+        const r = rejectTurnDone
+        rejectTurnDone = null
+        resolveTurnDone = null
+        r(err)
+      }
+      killProcessTree(child)
+      rejectPromise(err)
+    }
+
+    const onAbort = () => {
+      if (activeThreadId && activeTurnId) {
+        try {
+          sendRaw({
+            jsonrpc: '2.0',
+            id: nextId++,
+            method: 'turn/interrupt',
+            params: { threadId: activeThreadId, turnId: activeTurnId },
+          })
+        } catch { /* ignore */ }
+      }
+      finishErr(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    child.stdin?.on('error', () => { /* ignore EPIPE */ })
+    child.stderr?.setEncoding('utf8')
+    child.stderr?.on('data', (chunk) => {
+      if (stderrText.length < 16 * 1024) stderrText += chunk
+    })
+
+    const handleServerRequest = async (id, method, params) => {
+      const reply = (result) => sendRaw({ jsonrpc: '2.0', id, result })
+      try {
+        if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
+          if (autoApproveAll || typeof onApprovalRequest !== 'function') {
+            reply({ decision: 'accept' })
+            return
+          }
+          const isCmd = method === 'item/commandExecution/requestApproval'
+          const toolName = isCmd ? 'codex_shell' : 'codex_file_change'
+          const callId = params?.itemId ? String(params.itemId) : undefined
+          const cmd = typeof params?.command === 'string'
+            ? params.command
+            : (Array.isArray(params?.command) ? params.command.join(' ') : '')
+          const reason = [
+            typeof params?.reason === 'string' ? params.reason : '',
+            cmd ? `命令：${cmd}` : '',
+            params?.cwd ? `目录：${params.cwd}` : '',
+          ].filter(Boolean).join('\n') || (isCmd ? 'Codex 请求执行命令' : 'Codex 请求修改文件')
+
+          const verdict = await onApprovalRequest({ toolName, callId, reason })
+          if (verdict === 'allow' || verdict === 'allow-always') {
+            reply({ decision: 'accept' })
+          } else if (verdict === 'cancel') {
+            reply({ decision: 'cancel' })
+          } else {
+            reply({ decision: 'decline' })
+          }
+          return
+        }
+
+        if (method === 'item/permissions/requestApproval') {
+          if (autoApproveAll || typeof onApprovalRequest !== 'function') {
+            reply({ permissions: params?.permissions ?? {}, scope: 'turn' })
+            return
+          }
+          const reason = typeof params?.reason === 'string'
+            ? params.reason
+            : `Codex 请求额外权限：${safeJson(params?.permissions ?? {}).slice(0, 300)}`
+          const verdict = await onApprovalRequest({
+            toolName: 'codex_permissions',
+            callId: params?.itemId ? String(params.itemId) : undefined,
+            reason,
+          })
+          reply({
+            permissions: (verdict === 'allow' || verdict === 'allow-always') ? (params?.permissions ?? {}) : {},
+            scope: 'turn',
+          })
+          return
+        }
+
+        if (method === 'item/tool/requestUserInput') {
+          const rawQuestions = Array.isArray(params?.questions) ? params.questions : []
+          if (rawQuestions.length === 0 || typeof onUserQuestion !== 'function') {
+            reply({ answers: {} })
+            return
+          }
+          const ans = await onUserQuestion({ questions: rawQuestions })
+          if (!ans || ans.cancelled) {
+            reply({ answers: {} })
+            return
+          }
+          const formatted = {}
+          for (const [qId, values] of Object.entries(ans.answersById ?? {})) {
+            formatted[qId] = { answers: Array.isArray(values) ? values.map(String) : [String(values)] }
+          }
+          reply({ answers: formatted })
+          return
+        }
+
+        if (method === 'mcpServer/elicitation/request') {
+          if (typeof onUserQuestion !== 'function') {
+            reply({ action: 'decline', content: null, _meta: null })
+            return
+          }
+          const ans = await onUserQuestion({
+            questions: [{
+              id: 'elicitation',
+              header: String(params?.serverName || 'MCP 确认'),
+              question: String(params?.message || '请确认是否继续'),
+            }],
+          })
+          if (!ans || ans.cancelled) {
+            reply({ action: 'decline', content: null, _meta: null })
+            return
+          }
+          const val = ans.answersById?.elicitation?.[0] ?? ''
+          reply({ action: 'accept', content: val ? { response: val } : {}, _meta: null })
+          return
+        }
+
+        reply({ decision: 'decline' })
+      } catch {
+        reply({ decision: 'decline', answers: {} })
+      }
+    }
+
+    const handleNotification = (method, params) => {
+      if (!params || typeof params !== 'object') return
+
+      if (method === 'mcpServer/startupStatus/updated' && params.name === 'dsh_hub') {
+        if (params.status === 'ready' || params.status === 'failed' || params.status === 'error') {
+          dshHubReady = true
+          if (resolveDshHubReady) {
+            const fn = resolveDshHubReady
+            resolveDshHubReady = null
+            fn()
+          }
+        }
+        return
+      }
+
+      if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
+        const delta = typeof params.delta === 'string' ? params.delta : ''
+        if (delta) {
+          if (params.itemId) streamedItems.add(String(params.itemId))
+          onEvent({ type: 'thinking-delta', text: delta })
+        }
+        return
+      }
+
+      if (method === 'item/agentMessage/delta') {
+        const delta = typeof params.delta === 'string' ? params.delta : ''
+        if (delta) {
+          if (params.itemId) streamedItems.add(String(params.itemId))
+          onEvent({ type: 'text-delta', text: delta })
+        }
+        return
+      }
+
+      if (method === 'item/started' && params.item) {
+        const item = params.item
+        const id = String(item.id ?? `codex_${randomUUID().slice(0, 8)}`)
+        if (item.type === 'commandExecution') {
+          const cmd = typeof item.command === 'string' ? item.command : safeJson(item.command ?? '')
+          startedTools.set(id, { name: 'codex_shell' })
+          onEvent({ type: 'tool-start', callId: id, name: 'codex_shell', argumentsJson: safeJson({ command: cmd }) })
+        } else if (item.type === 'fileChange') {
+          startedTools.set(id, { name: 'codex_file_change' })
+          onEvent({ type: 'tool-start', callId: id, name: 'codex_file_change', argumentsJson: safeJson({ changes: item.changes ?? [] }) })
+        } else if (item.type === 'mcpToolCall') {
+          const name = String(item.tool ?? item.name ?? 'codex_mcp')
+          startedTools.set(id, { name })
+          onEvent({ type: 'tool-start', callId: id, name, argumentsJson: safeJson(item.arguments ?? {}) })
+        } else if (item.type === 'webSearch') {
+          startedTools.set(id, { name: 'codex_web_search' })
+          onEvent({ type: 'tool-start', callId: id, name: 'codex_web_search', argumentsJson: safeJson({ query: item.query ?? '' }) })
+        }
+        return
+      }
+
+      if (method === 'item/completed' && params.item) {
+        const item = params.item
+        const id = String(item.id ?? `codex_${randomUUID().slice(0, 8)}`)
+        if (item.type === 'reasoning') {
+          if (!streamedItems.has(id)) {
+            const txt = Array.isArray(item.summary) ? item.summary.join('\n') : extractText(item.text ?? item.content)
+            if (txt) onEvent({ type: 'thinking-delta', text: txt })
+          }
+          return
+        }
+        if (item.type === 'agentMessage') {
+          if (!streamedItems.has(id) && typeof item.text === 'string' && item.text) {
+            if (item.phase === 'commentary') onEvent({ type: 'thinking-delta', text: `${item.text}\n` })
+            else onEvent({ type: 'text-delta', text: item.text })
+          }
+          return
+        }
+        if (item.type === 'commandExecution') {
+          if (!startedTools.has(id)) {
+            const cmd = typeof item.command === 'string' ? item.command : safeJson(item.command ?? '')
+            onEvent({ type: 'tool-start', callId: id, name: 'codex_shell', argumentsJson: safeJson({ command: cmd }) })
+          }
+          startedTools.delete(id)
+          const exitCode = item.exitCode ?? item.exit_code
+          const out = typeof item.aggregatedOutput === 'string'
+            ? item.aggregatedOutput
+            : (typeof item.output === 'string' ? item.output : '')
+          const prefix = exitCode !== undefined && exitCode !== null && exitCode !== 0 ? `[exit ${exitCode}]\n` : ''
+          onEvent({
+            type: 'tool-end',
+            callId: id,
+            name: 'codex_shell',
+            output: `${prefix}${out}` || '(no output)',
+            isError: item.status === 'failed' || item.status === 'declined' || (typeof exitCode === 'number' && exitCode !== 0),
+          })
+          return
+        }
+        if (item.type === 'fileChange') {
+          const changes = Array.isArray(item.changes) ? item.changes : []
+          if (!startedTools.has(id)) {
+            onEvent({ type: 'tool-start', callId: id, name: 'codex_file_change', argumentsJson: safeJson({ changes }) })
+          }
+          startedTools.delete(id)
+          const summary = changes.map(c => `${c.kind ?? 'update'}: ${c.path ?? ''}`).join('\n') || 'file change applied'
+          onEvent({
+            type: 'tool-end',
+            callId: id,
+            name: 'codex_file_change',
+            output: summary,
+            paths: changes.map(c => c?.path).filter(p => typeof p === 'string'),
+            isError: item.status === 'failed' || item.status === 'declined',
+          })
+          return
+        }
+        if (item.type === 'mcpToolCall' || item.type === 'webSearch') {
+          const name = startedTools.get(id)?.name ?? String(item.tool ?? item.name ?? 'codex_tool')
+          if (!startedTools.has(id)) {
+            onEvent({ type: 'tool-start', callId: id, name, argumentsJson: safeJson(item.arguments ?? item.query ?? {}) })
+          }
+          startedTools.delete(id)
+          onEvent({
+            type: 'tool-end',
+            callId: id,
+            name,
+            output: extractText(item.result ?? item.output ?? item.error) || `${name} completed`,
+            isError: item.status === 'failed' || Boolean(item.error),
+          })
+          return
+        }
+        return
+      }
+
+      if (method === 'thread/tokenUsage/updated' && params.tokenUsage) {
+        const u = params.tokenUsage.last ?? params.tokenUsage.total
+        if (u && typeof u === 'object') {
+          onEvent({
+            type: 'usage',
+            inputTokens: Number(u.inputTokens ?? 0),
+            cacheReadTokens: Number(u.cachedInputTokens ?? u.cacheReadTokens ?? 0),
+            cacheWriteTokens: Number(u.cacheWriteInputTokens ?? u.cacheWriteTokens ?? 0),
+            outputTokens: Number(u.outputTokens ?? 0),
+            reasoningTokens: Number(u.reasoningOutputTokens ?? 0),
+          })
+        }
+        return
+      }
+
+      if (method === 'turn/completed' && params.turn) {
+        const turnObj = params.turn
+        if (activeTurnId && turnObj.id && turnObj.id !== activeTurnId) return
+        if (turnObj.status === 'failed') {
+          const msg = turnObj.error?.message || turnObj.error?.codexErrorInfo || 'Codex turn failed'
+          onEvent({ type: 'error', message: String(msg) })
+        }
+        if (resolveTurnDone) {
+          const r = resolveTurnDone
+          resolveTurnDone = null
+          rejectTurnDone = null
+          r(turnObj)
+        }
+      }
+    }
+
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk) => {
+      buffer += chunk
+      let idx
+      while ((idx = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, idx).trim()
+        buffer = buffer.slice(idx + 1)
+        if (!line) continue
+        let msg
+        try { msg = JSON.parse(line) } catch { continue }
+
+        if (msg.id !== undefined && msg.method !== undefined) {
+          // Server-initiated request (approvals, user input, elicitation)
+          void handleServerRequest(msg.id, msg.method, msg.params)
+          continue
+        }
+        if (msg.id !== undefined && pending.has(msg.id)) {
+          const { res, rej } = pending.get(msg.id)
+          pending.delete(msg.id)
+          if (msg.error) rej(new Error(msg.error.message || JSON.stringify(msg.error)))
+          else res(msg.result)
+          continue
+        }
+        if (msg.method) {
+          handleNotification(msg.method, msg.params)
+        }
+      }
+    })
+
+    child.on('error', (error) => finishErr(error))
+    child.on('close', (code) => {
+      if (!settled) {
+        if (signal?.aborted) {
+          finishErr(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+        } else {
+          const detail = stderrText.trim().split(/\r?\n/).slice(-6).join('\n')
+          finishErr(new Error(`Codex app-server closed unexpectedly (exit ${code})${detail ? `:\n${detail}` : ''}`))
+        }
+      }
+    })
+
+    ;(async () => {
+      try {
+        await sendRequest('initialize', {
+          clientInfo: { name: 'dsh-agents-hub', title: 'DSH Agents Hub', version: '0.1.0' },
+          capabilities: { experimentalApi: true },
+        })
+        sendRaw({ jsonrpc: '2.0', method: 'initialized' })
+
+        const threadParams = {
+          cwd,
+          approvalPolicy,
+          sandbox,
+          ...(model && model !== DEFAULT_MODEL_ID ? { model } : {}),
+          ...(hubMcp?.mcpUrl ? {
+            developerInstructions:
+              'You are running inside DeepSeek Harness with the dsh_hub MCP server attached. '
+              + 'Whenever you want to ask the user structured choices or interactive questions, call `ask_user_question` (or `request_user_input`). '
+              + 'To orchestrate other agents (kimi, agy, pi, codex, dsh) as live DSH subagent sessions (sync, async parallel, or Git worktree), call `hub_list_agents`, `hub_delegate`, `hub_wait`, and `hub_message`. '
+              + 'To access external MCP servers configured in DSH MCP Manager, call `dsh_list_tools` and `dsh_call_tool`; for DSH\'s shared task board, call `hub_team_tasks`.',
+          } : {}),
+        }
+
+        if (activeThreadId) {
+          try {
+            const resumed = await sendRequest('thread/resume', {
+              threadId: activeThreadId,
+              ...threadParams,
+            })
+            if (resumed?.thread?.id) activeThreadId = resumed.thread.id
+          } catch {
+            activeThreadId = null
+          }
+        }
+
+        if (!activeThreadId) {
+          const started = await sendRequest('thread/start', {
+            ...threadParams,
+            ephemeral: false,
+          })
+          activeThreadId = started?.thread?.id
+          if (!activeThreadId) {
+            throw new Error('Codex app-server did not return a thread id')
+          }
+          onEvent({ type: 'session', externalSessionId: activeThreadId })
+        }
+
+        // Wait briefly (typically ~11ms, capped at 1500ms) for `dsh_hub` MCP server to reach `ready`
+        // before `turn/start` so its tools are guaranteed present on turn 1.
+        if (hubMcp?.mcpUrl && !dshHubReady) {
+          await new Promise((res) => {
+            const t = setTimeout(res, 1500)
+            resolveDshHubReady = () => { clearTimeout(t); res() }
+          })
+        }
+
+        const turnDonePromise = new Promise((res, rej) => {
+          resolveTurnDone = res
+          rejectTurnDone = rej
+        })
+
+        const input = [{ type: 'text', text: prompt, text_elements: [] }]
+        for (const imgPath of imagePaths) {
+          input.push({ type: 'localImage', path: imgPath })
+        }
+
+        const turnStartRes = await sendRequest('turn/start', {
+          threadId: activeThreadId,
+          input,
+          ...(reasoningEffort ? { effort: reasoningEffort } : {}),
+        })
+        activeTurnId = turnStartRes?.turn?.id ?? null
+
+        await turnDonePromise
+        finishOk()
+      } catch (err) {
+        finishErr(err instanceof Error ? err : new Error(String(err)))
+      }
+    })()
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Unified turn execution & live model discovery
+// ---------------------------------------------------------------------------
+
+/**
+ * Execute one multi-turn-capable CLI turn for any supported runtime.
+ *
+ * @param {{
+ *   runtime: 'codex' | 'kimi' | 'pi' | 'agy',
+ *   command: string,
+ *   prompt: string,
+ *   cwd: string,
+ *   externalSessionId?: string,
+ *   model?: string,
+ *   reasoningEffort?: string,
+ *   imagePaths?: string[],
+ *   runtimeConfig?: Record<string, any>,
+ *   dshPermissions?: { preset?: string, planActive?: boolean },
+ *   onApprovalRequest?: (req: any) => Promise<string>,
+ *   onUserQuestion?: (req: any) => Promise<any>,
+ *   signal?: AbortSignal,
+ *   onEvent: (event: object) => void,
+ * }} options
+ */
+export async function runCliTurn(options) {
+  const {
+    runtime,
+    command,
+    prompt,
+    cwd,
+    externalSessionId,
+    model,
+    reasoningEffort,
+    imagePaths = [],
+    runtimeConfig = {},
+    dshPermissions = {},
+    permissionOverride = null,
+    hubMcp = null,
+    onApprovalRequest,
+    onUserQuestion,
+    signal,
+    onEvent,
+  } = options
+
+  const mappedPerm = mapDshPermissionForRuntime(runtime, dshPermissions, runtimeConfig, permissionOverride)
+
+  let args
+  let parser
+  let stdinText
+  let spawnEnv = process.env
+  let preassignedSessionId = externalSessionId
+
+  switch (runtime) {
+    case 'codex':
+      await runCodexAppServerTurn({
+        command,
+        prompt,
+        cwd,
+        externalSessionId,
+        model,
+        reasoningEffort,
+        imagePaths,
+        sandbox: mappedPerm.sandbox,
+        approvalPolicy: mappedPerm.approvalPolicy,
+        autoApproveAll: mappedPerm.autoApproveAll,
+        hubMcp,
+        onApprovalRequest,
+        onUserQuestion,
+        signal,
+        onEvent,
+      })
+      return
+
+    case 'kimi':
+      await runKimiStreamTurn({
+        runtime: 'kimi',
+        command,
+        prompt,
+        cwd,
+        externalSessionId,
+        model,
+        reasoningEffort,
+        mode: mappedPerm.mode,
+        autoApproveAll: mappedPerm.autoApproveAll,
+        hubMcp,
+        onApprovalRequest,
+        onUserQuestion,
+        signal,
+        onEvent,
+      })
+      return
+
+    case 'pi':
+      // Pi's `--session-id` accepts a stable UUID and auto-creates/resumes it in cwd.
+      if (!preassignedSessionId) {
+        preassignedSessionId = randomUUID()
+        onEvent({ type: 'session', externalSessionId: preassignedSessionId })
+      }
+      args = [
+        ...buildPiArgs({
+          prompt,
+          externalSessionId: preassignedSessionId,
+          model,
+          reasoningEffort,
+          imagePaths,
+        }),
+      ]
+      if (hubMcp?.rpcUrl && hubMcp?.token && existsSync(PI_HUB_EXTENSION_PATH)) {
+        const dashDashIdx = args.indexOf('--')
+        const extArgs = ['--extension', PI_HUB_EXTENSION_PATH]
+        if (dashDashIdx !== -1) args.splice(dashDashIdx, 0, ...extArgs)
+        else args.push(...extArgs)
+        spawnEnv = {
+          ...process.env,
+          DSH_HUB_RPC_URL: hubMcp.rpcUrl,
+          DSH_HUB_TOKEN: hubMcp.token,
+        }
+      }
+      if (Array.isArray(mappedPerm.extraArgs) && mappedPerm.extraArgs.length > 0) {
+        const dashDashIdx = args.indexOf('--')
+        if (dashDashIdx !== -1) args.splice(dashDashIdx, 0, ...mappedPerm.extraArgs)
+        else args.push(...mappedPerm.extraArgs)
+      }
+      parser = createPiParser(onEvent)
+      break
+
+    case 'agy':
+      await runKimiStreamTurn({
+        runtime: 'agy',
+        command,
+        prompt,
+        cwd,
+        externalSessionId,
+        model,
+        reasoningEffort,
+        mode: mappedPerm.mode,
+        autoApproveAll: mappedPerm.autoApproveAll,
+        hubMcp,
+        onApprovalRequest,
+        onUserQuestion,
+        signal,
+        onEvent,
+      })
+      return
+
+    case 'workbuddy': {
+      const resolved = resolveRuntimeCommand('workbuddy', command)
+      if (!resolved) throw new Error('WorkBuddy / CodeBuddy CLI (codebuddy) 未找到。')
+      const acpArgs = ['--acp']
+      if (model && model !== DEFAULT_MODEL_ID) acpArgs.push('--model', model)
+      if (reasoningEffort) acpArgs.push('--effort', reasoningEffort)
+      if (mappedPerm.mode) acpArgs.push('--permission-mode', mappedPerm.mode)
+      await runKimiStreamTurn({
+        runtime: 'workbuddy',
+        command: resolved,
+        acpArgs,
+        prompt,
+        cwd,
+        externalSessionId,
+        model,
+        reasoningEffort,
+        mode: mappedPerm.mode,
+        autoApproveAll: mappedPerm.autoApproveAll,
+        hubMcp,
+        onApprovalRequest,
+        onUserQuestion,
+        signal,
+        onEvent,
+      })
+      return
+    }
+
+    case 'minimax': {
+      const resolved = resolveRuntimeCommand('minimax', command)
+      if (!resolved) throw new Error('MiniMax Code CLI (mcode) 未安装。请先运行 npm i -g @minimax-ai/code。')
+      const overlayPath = buildMinimaxConfigOverlay(options.minimaxAdvisor)
+      const acpArgs = overlayPath ? ['acp', '--config', overlayPath] : ['acp']
+      try {
+        await runKimiStreamTurn({
+          runtime: 'minimax',
+          command: resolved,
+          acpArgs,
+          prompt,
+          cwd,
+          externalSessionId,
+          model,
+          reasoningEffort,
+          mode: mappedPerm.mode,
+          autoApproveAll: mappedPerm.autoApproveAll,
+          hubMcp,
+          onApprovalRequest,
+          onUserQuestion,
+          signal,
+          onEvent,
+        })
+      } finally {
+        if (overlayPath) {
+          try { unlinkSync(overlayPath) } catch { /* ignore */ }
+        }
+      }
+      return
+    }
+
+    case 'qoder':
+    case 'claude': {
+      const resolved = resolveRuntimeCommand(runtime, command)
+      if (!resolved) {
+        throw new Error(`${RUNTIME_META[runtime].name} CLI 未找到。`)
+      }
+      await runStreamJsonCliTurn({
+        runtime,
+        resolved,
+        prompt,
+        cwd,
+        externalSessionId,
+        model,
+        reasoningEffort,
+        permissionMode: mappedPerm.mode,
+        hubMcp,
+        signal,
+        onEvent,
+      })
+      return
+    }
+
+    case 'zcode': {
+      const resolved = resolveRuntimeCommand('zcode', command)
+      if (!resolved) throw new Error('ZCode CLI (zcode) 未找到。')
+      await runZcodeAppServerTurn({
+        resolved,
+        prompt,
+        cwd,
+        externalSessionId,
+        model,
+        reasoningEffort,
+        mode: mappedPerm.mode || 'yolo',
+        autoApproveAll: mappedPerm.autoApproveAll,
+        hubMcp,
+        onApprovalRequest,
+        onUserQuestion,
+        signal,
+        onEvent,
+      })
+      return
+    }
+
+    case 'opencode': {
+      const resolved = resolveRuntimeCommand('opencode', command)
+      if (!resolved) throw new Error('OpenCode CLI (opencode) 未找到。请在设置中配置 opencode 路径或安装 OpenCode。')
+      await runKimiStreamTurn({
+        runtime: 'opencode',
+        command: resolved,
+        acpArgs: ['acp'],
+        prompt,
+        cwd,
+        externalSessionId,
+        model,
+        reasoningEffort,
+        mode: mappedPerm.mode || 'build',
+        autoApproveAll: mappedPerm.autoApproveAll,
+        hubMcp,
+        onApprovalRequest,
+        onUserQuestion,
+        signal,
+        onEvent,
+      })
+      return
+    }
+
+    default:
+      throw new Error(`Unsupported CLI runtime: ${runtime}`)
+  }
+
+  let sawError = false
+  const wrappedEmit = (ev) => {
+    if (ev.type === 'error') sawError = true
+    onEvent(ev)
+  }
+
+  // Re-bind parser with error tracking
+  if (runtime === 'codex') parser = createCodexParser(wrappedEmit)
+  else if (runtime === 'kimi') parser = createKimiParser(wrappedEmit)
+  else if (runtime === 'pi') parser = createPiParser(wrappedEmit)
+  else if (runtime === 'agy') parser = createAgyParser(wrappedEmit)
+
+  const extraArgs = Array.isArray(runtimeConfig.extraArgs) ? runtimeConfig.extraArgs : []
+  const finalArgs = extraArgs.length > 0 ? [...extraArgs, ...args] : args
+
+  const { exitCode, stderr } = await runJsonLinesProcess({
+    command,
+    args: finalArgs,
+    cwd,
+    env: spawnEnv,
+    stdinText,
+    signal,
+    onJson: (obj) => parser.handle(obj),
+  })
+
+  if (exitCode !== 0 && !sawError) {
+    const detail = stderr.trim().split(/\r?\n/).slice(-6).join('\n')
+    onEvent({
+      type: 'error',
+      message: `${RUNTIME_META[runtime].name} exited with code ${exitCode}${detail ? `:\n${detail}` : ''}`,
+    })
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Live model list parsers & real-time discovery (zero hardcoded model IDs)
+// ---------------------------------------------------------------------------
+
+function normalizeEfforts(raw) {
+  if (!Array.isArray(raw)) return []
+  const out = []
+  const seen = new Set()
+  for (const item of raw) {
+    const id = typeof item === 'string'
+      ? item
+      : (item?.reasoningEffort ?? item?.effort ?? item?.id ?? '')
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    out.push({
+      id,
+      name: id.charAt(0).toUpperCase() + id.slice(1),
+      ...(typeof item === 'object' && item?.description ? { description: item.description } : {}),
+    })
+  }
+  return out
+}
+
+/** Parse `pi --list-models` tabular stdout. */
+export function parsePiModelsOutput(stdout) {
+  if (!stdout) return []
+  const models = []
+  const seen = new Set()
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || /^provider\s+model\b/i.test(line) || /^[-=]+$/.test(line)) continue
+    const cols = line.split(/\s+/)
+    if (cols.length < 2) continue
+    const [provider, model, context, , thinking] = cols
+    const id = `${provider}/${model}`
+    if (seen.has(id)) continue
+    seen.add(id)
+    const supportsThinking = thinking === 'yes'
+    models.push({
+      id,
+      name: `${model} (${provider})`,
+      description: context ? `context ${context}${supportsThinking ? ' · thinking' : ''}` : undefined,
+      supportsThinking,
+      efforts: supportsThinking ? RUNTIME_META.pi.efforts : [],
+    })
+  }
+  return models
+}
+
+/**
+ * Parse `agy models` TSV stdout (`<id>\t<name>`), folding `<base>-<effort>`
+ * variants (like `gemini-4-neon-high` / `Gemini Neon (High)`) into clean base
+ * models with per-model reasoning efforts so DSH's Model + Effort pickers map
+ * 1:1 to `agy acp`'s `model` and `thought_level` options.
+ */
+export function parseAgyModelsOutput(stdout) {
+  if (!stdout) return []
+  const effortOrder = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+  const byBase = new Map()
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || !line.includes('\t')) continue
+    const [rawId, rawName] = line.split('\t').map(s => s.trim())
+    if (!rawId) continue
+
+    const m = /^(.+)-(none|minimal|low|medium|high|xhigh|max)$/.exec(rawId)
+    if (m) {
+      const baseId = m[1]
+      const effortId = m[2]
+      const cleanName = (rawName || baseId).replace(/\s*\((?:None|Minimal|Low|Medium|High|XHigh|Extra|Max)\)\s*$/i, '').trim()
+      let entry = byBase.get(baseId)
+      if (!entry) {
+        entry = { id: baseId, name: cleanName || baseId, efforts: [] }
+        byBase.set(baseId, entry)
+      }
+      if (!entry.efforts.some(e => e.id === effortId)) {
+        entry.efforts.push({ id: effortId, name: effortId.charAt(0).toUpperCase() + effortId.slice(1) })
+      }
+    } else if (!byBase.has(rawId)) {
+      byBase.set(rawId, { id: rawId, name: rawName || rawId, efforts: [] })
+    }
+  }
+  for (const entry of byBase.values()) {
+    entry.efforts.sort((a, b) => effortOrder.indexOf(a.id) - effortOrder.indexOf(b.id))
+  }
+  return [...byBase.values()]
+}
+
+/** Parse `kimi provider list --json` output into model entries. */
+export function parseKimiModelsOutput(stdout) {
+  if (!stdout) return []
+  let parsed
+  try {
+    parsed = JSON.parse(stdout)
+  } catch {
+    return []
+  }
+  const rawModels = parsed?.models
+  if (!rawModels || typeof rawModels !== 'object') return []
+  const models = []
+  const seen = new Set()
+  for (const [alias, info] of Object.entries(rawModels)) {
+    if (!alias || seen.has(alias) || !info || typeof info !== 'object') continue
+    seen.add(alias)
+    const displayName = typeof info.displayName === 'string' && info.displayName.trim()
+      ? info.displayName.trim()
+      : alias
+    const providerLabel = typeof info.provider === 'string' ? info.provider : ''
+    const ctxSize = typeof info.maxContextSize === 'number' && info.maxContextSize > 0
+      ? `${Math.round(info.maxContextSize / 1000)}K ctx`
+      : ''
+    const descParts = [providerLabel, ctxSize].filter(Boolean)
+    const efforts = normalizeEfforts(info.supportEfforts)
+    models.push({
+      id: alias,
+      name: displayName === alias ? alias : `${displayName} (${alias})`,
+      ...(descParts.length > 0 ? { description: descParts.join(' · ') } : {}),
+      efforts,
+      ...(typeof info.defaultEffort === 'string' ? { defaultEffort: info.defaultEffort } : {}),
+    })
+  }
+  return models
+}
+
+/** Parse Codex `model/list` (app-server RPC) or `models_cache.json` entries. */
+export function parseCodexModelsList(list) {
+  if (!Array.isArray(list)) return []
+  const models = []
+  const seen = new Set()
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue
+    if (item.visibility && item.visibility !== 'list') continue
+    if (item.hidden === true) continue
+    const id = item.id ?? item.model ?? item.slug
+    if (typeof id !== 'string' || !id || seen.has(id)) continue
+    seen.add(id)
+    const name = item.displayName ?? item.display_name ?? item.name ?? id
+    const efforts = normalizeEfforts(item.supportedReasoningEfforts ?? item.supported_reasoning_levels)
+    const defaultEffort = item.defaultReasoningEffort ?? item.default_reasoning_level
+    models.push({
+      id,
+      name: String(name),
+      ...(typeof item.description === 'string' && item.description ? { description: item.description } : {}),
+      efforts,
+      ...(typeof defaultEffort === 'string' ? { defaultEffort } : {}),
+    })
+  }
+  return models
+}
+
+/** Query live `codex app-server` `model/list` over stdio JSON-RPC. */
+export function queryCodexAppServerModels(command, { timeoutMs = 6000, env = process.env } = {}) {
+  const target = resolveSpawnTarget(command, env)
+  if (!target) return Promise.resolve([])
+
+  return new Promise((resolvePromise) => {
+    let settled = false
+    let buffer = ''
+    const child = spawn(target.command, [...target.prefixArgs, 'app-server'], {
+      env,
+      shell: target.shell,
+      detached: process.platform !== 'win32',
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+    })
+
+    const finish = (models) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      killProcessTree(child)
+      resolvePromise(models)
+    }
+
+    const timer = setTimeout(() => finish([]), timeoutMs)
+    timer.unref()
+
+    child.stdin?.on('error', () => { /* ignore EPIPE */ })
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk) => {
+      buffer += chunk
+      let idx
+      while ((idx = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, idx).trim()
+        buffer = buffer.slice(idx + 1)
+        if (!line) continue
+        try {
+          const msg = JSON.parse(line)
+          if (msg.id === 1 && !msg.error) {
+            child.stdin?.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'initialized' })}\n`)
+            child.stdin?.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'model/list', params: {} })}\n`)
+          } else if (msg.id === 2) {
+            const raw = msg.result?.data ?? msg.result?.models ?? msg.result
+            finish(parseCodexModelsList(raw))
+            return
+          }
+        } catch {
+          // ignore malformed line
+        }
+      }
+    })
+
+    child.on('error', () => finish([]))
+    child.on('close', () => finish([]))
+
+    try {
+      child.stdin?.write(`${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { clientInfo: { name: 'dsh-agents-hub', version: '0.1.0' } },
+      })}\n`)
+    } catch {
+      finish([])
+    }
+  })
+}
+
+/** Fallback: read `$CODEX_HOME/models_cache.json` if app-server RPC is unavailable. */
+export function readCodexModelsCache(env = process.env) {
+  const codexHome = env.CODEX_HOME || join(homedir(), '.codex')
+  const cachePath = join(codexHome, 'models_cache.json')
+  if (!existsSync(cachePath)) return []
+  try {
+    const parsed = JSON.parse(readFileSync(cachePath, 'utf8'))
+    return parseCodexModelsList(parsed?.models ?? parsed)
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Parse `[models."<alias>"]` sections from Kimi's `config.toml` directly as a
+ * fast, zero-spawn fallback (and union source) so custom providers/models are
+ * never lost if `kimi provider list --json` times out under parallel load.
+ */
+export function parseKimiConfigToml(tomlText) {
+  if (!tomlText || typeof tomlText !== 'string') return []
+  const models = []
+  const seen = new Set()
+  let current = null
+
+  const flush = () => {
+    if (!current || seen.has(current.alias)) return
+    seen.add(current.alias)
+    const displayName = current.displayName || current.alias
+    const descParts = [
+      current.provider,
+      current.maxContextSize ? `${Math.round(current.maxContextSize / 1000)}K ctx` : '',
+    ].filter(Boolean)
+    models.push({
+      id: current.alias,
+      name: displayName === current.alias ? current.alias : `${displayName} (${current.alias})`,
+      ...(descParts.length > 0 ? { description: descParts.join(' · ') } : {}),
+      efforts: normalizeEfforts(current.supportEfforts),
+      ...(current.defaultEffort ? { defaultEffort: current.defaultEffort } : {}),
+    })
+  }
+
+  for (const rawLine of tomlText.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#')) continue
+
+    const sectionMatch = /^\[(.+)\]$/.exec(line)
+    if (sectionMatch) {
+      flush()
+      current = null
+      const header = sectionMatch[1].trim()
+      const modelSection = /^models\.(?:"([^"]+)"|'([^']+)'|([^\s.\]]+))$/.exec(header)
+      if (modelSection) {
+        current = { alias: modelSection[1] ?? modelSection[2] ?? modelSection[3] }
+      }
+      continue
+    }
+
+    if (!current) continue
+
+    const strVal = (key) => {
+      const m = new RegExp(`^${key}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`).exec(line)
+      return m ? (m[1] ?? m[2]) : null
+    }
+    const numVal = (key) => {
+      const m = new RegExp(`^${key}\\s*=\\s*(\\d+)`).exec(line)
+      return m ? Number(m[1]) : null
+    }
+    const arrVal = (key) => {
+      const m = new RegExp(`^${key}\\s*=\\s*\\[([^\\]]*)\\]`).exec(line)
+      if (!m) return null
+      return [...m[1].matchAll(/"([^"]+)"|'([^']+)'/g)].map(x => x[1] ?? x[2])
+    }
+
+    const p = strVal('provider')
+    if (p !== null) current.provider = p
+    const dn = strVal('display_name')
+    if (dn !== null) current.displayName = dn
+    const de = strVal('default_effort')
+    if (de !== null) current.defaultEffort = de
+    const ctx = numVal('max_context_size')
+    if (ctx !== null) current.maxContextSize = ctx
+    const se = arrVal('support_efforts')
+    if (se !== null) current.supportEfforts = se
+  }
+  flush()
+  return models
+}
+
+/** Read Kimi models from local config.toml files (`.kimi-code` / `.kimi` / `KIMI_CONFIG_FILE`). */
+export function readKimiConfigModels(env = process.env) {
+  const candidates = []
+  if (env.KIMI_CONFIG_FILE) candidates.push(env.KIMI_CONFIG_FILE)
+  if (env.KIMI_SHARE_DIR) candidates.push(join(env.KIMI_SHARE_DIR, 'config.toml'))
+  candidates.push(join(homedir(), '.kimi-code', 'config.toml'))
+  candidates.push(join(homedir(), '.kimi', 'config.toml'))
+
+  const merged = []
+  const seen = new Set()
+  for (const filePath of candidates) {
+    if (!existsSync(filePath)) continue
+    try {
+      const parsed = parseKimiConfigToml(readFileSync(filePath, 'utf8'))
+      for (const m of parsed) {
+        if (!seen.has(m.id)) {
+          seen.add(m.id)
+          merged.push(m)
+        }
+      }
+    } catch {
+      // ignore unreadable config
+    }
+  }
+  return merged
+}
+
+/**
+ * Discover available models live from each native CLI (no hardcoded model lists).
+ * Always starts with `default` (delegating to the CLI's own configured default).
+ *
+ * @param {'codex' | 'kimi' | 'pi' | 'agy'} runtime
+ * @param {string} command
+ * @param {string[]} [configuredModels]
+ */
+export async function discoverModels(runtime, command, configuredModels = []) {
+  const meta = RUNTIME_META[runtime]
+  const base = [{
+    id: DEFAULT_MODEL_ID,
+    name: `${meta.name} 默认模型`,
+    description: `使用 ${meta.name} 本地默认配置`,
+    efforts: meta.efforts,
+  }]
+
+  const extras = []
+  const seen = new Set([DEFAULT_MODEL_ID])
+
+  for (const id of configuredModels) {
+    if (typeof id === 'string' && id.trim() && !seen.has(id.trim())) {
+      seen.add(id.trim())
+      extras.push({ id: id.trim(), name: id.trim(), efforts: meta.efforts })
+    }
+  }
+
+  let discovered = []
+  if (runtime === 'codex') {
+    discovered = await queryCodexAppServerModels(command, { timeoutMs: 12000 })
+    if (discovered.length === 0) {
+      discovered = readCodexModelsCache()
+    }
+  } else if (runtime === 'kimi') {
+    const out = await runQuickCommand(command, ['provider', 'list', '--json'], { timeoutMs: 12000 })
+    const fromCli = parseKimiModelsOutput(out)
+    const fromToml = readKimiConfigModels()
+    // Union CLI output and local config.toml so custom models always appear even if CLI times out
+    const byId = new Map()
+    for (const m of fromCli) byId.set(m.id, m)
+    for (const m of fromToml) if (!byId.has(m.id)) byId.set(m.id, m)
+    discovered = [...byId.values()]
+  } else if (runtime === 'pi') {
+    const out = await runQuickCommand(command, ['--list-models'], { timeoutMs: 10000 })
+    discovered = parsePiModelsOutput(out)
+  } else if (runtime === 'agy') {
+    const out = await runQuickCommand(command, ['models'], { timeoutMs: 12000 })
+    discovered = parseAgyModelsOutput(out)
+  } else if (runtime === 'workbuddy') {
+    const resolved = resolveRuntimeCommand('workbuddy', command)
+    if (resolved) discovered = await queryAcpSessionModels(resolved, ['--acp'], { timeoutMs: 12000 })
+  } else if (runtime === 'minimax') {
+    const resolved = resolveRuntimeCommand('minimax', command)
+    if (resolved) discovered = await queryAcpSessionModels(resolved, ['acp'], { timeoutMs: 12000 })
+  } else if (runtime === 'qoder') {
+    const resolved = resolveRuntimeCommand('qoder', command)
+    if (resolved) {
+      const out = await runQuickCommand(resolved.command, [...resolved.prefixArgs, '--list-models'], { timeoutMs: 10000 })
+      discovered = parseQoderModelsOutput(out)
+    }
+  } else if (runtime === 'zcode') {
+    const resolved = resolveRuntimeCommand('zcode', command)
+    if (resolved) {
+      discovered = await queryZcodeAppServerModels(resolved, { timeoutMs: 10000 })
+    }
+    if (discovered.length === 0) {
+      discovered = readZcodeModels()
+    }
+  } else if (runtime === 'claude') {
+    discovered = [
+      { id: 'sonnet', name: 'Claude Sonnet (latest)', efforts: RUNTIME_META.claude.efforts },
+      { id: 'opus', name: 'Claude Opus (latest)', efforts: RUNTIME_META.claude.efforts },
+      { id: 'haiku', name: 'Claude Haiku (latest)', efforts: [] },
+    ]
+  } else if (runtime === 'opencode') {
+    const resolved = resolveRuntimeCommand('opencode', command)
+    if (resolved) {
+      discovered = await queryAcpSessionModels(resolved, ['acp'], { timeoutMs: 12000 })
+      if (discovered.length === 0) {
+        const out = await runQuickCommand(resolved.command, [...resolved.prefixArgs, 'models'], { timeoutMs: 10000 })
+        discovered = parseOpenCodeModelsOutput(out)
+      }
+    }
+  }
+
+  for (const m of discovered) {
+    if (!seen.has(m.id)) {
+      seen.add(m.id)
+      extras.push(m)
+    }
+  }
+
+  return [...base, ...extras]
+}
+
+/**
+ * Shared Claude/Qoder-compatible `-p --output-format stream-json` turn driver
+ * with live thinking/text streaming, tool calls, `--resume`, and `dsh-hub` MCP.
+ */
+async function runStreamJsonCliTurn({
+  runtime,
+  resolved,
+  prompt,
+  cwd,
+  externalSessionId,
+  model,
+  reasoningEffort,
+  permissionMode,
+  hubMcp,
+  signal,
+  onEvent,
+}) {
+  const args = [...resolved.prefixArgs, '-p', '--output-format', 'stream-json']
+  if (runtime === 'claude') {
+    args.push('--verbose', '--include-partial-messages')
+  }
+  if (externalSessionId) args.push('--resume', externalSessionId)
+  if (model && model !== DEFAULT_MODEL_ID) args.push('--model', model)
+  if (reasoningEffort) {
+    args.push(runtime === 'qoder' ? '--reasoning-effort' : '--effort', reasoningEffort)
+  }
+  if (permissionMode) args.push('--permission-mode', permissionMode)
+  if (hubMcp?.mcpUrl && hubMcp?.token) {
+    const mcpInline = JSON.stringify({
+      mcpServers: {
+        'dsh-hub': {
+          type: 'http',
+          url: hubMcp.mcpUrl,
+          headers: { Authorization: `Bearer ${hubMcp.token}` },
+        },
+      },
+    })
+    args.push('--mcp-config', mcpInline)
+  }
+  args.push('--', prompt)
+
+  let sawStreamedText = false
+  let sawError = false
+  const { exitCode, stderr } = await runJsonLinesProcess({
+    command: resolved.command,
+    args,
+    cwd,
+    env: process.env,
+    signal,
+    onJson: (obj) => {
+      if (!obj || typeof obj !== 'object') return
+      if (typeof obj.session_id === 'string' && obj.session_id) {
+        onEvent({ type: 'session', externalSessionId: obj.session_id })
+      }
+      if (obj.type === 'stream_event' && obj.event) {
+        const ev = obj.event
+        if (ev.type === 'content_block_delta' && ev.delta) {
+          if (ev.delta.type === 'thinking_delta' && typeof ev.delta.thinking === 'string') {
+            onEvent({ type: 'thinking-delta', text: ev.delta.thinking })
+          } else if (ev.delta.type === 'text_delta' && typeof ev.delta.text === 'string') {
+            sawStreamedText = true
+            onEvent({ type: 'text-delta', text: ev.delta.text })
+          }
+        }
+        return
+      }
+      if (obj.type === 'assistant' && Array.isArray(obj.message?.content)) {
+        for (const blk of obj.message.content) {
+          if (!blk || typeof blk !== 'object') continue
+          if (blk.type === 'thinking' && typeof blk.thinking === 'string' && !sawStreamedText) {
+            onEvent({ type: 'thinking-delta', text: blk.thinking })
+          } else if (blk.type === 'text' && typeof blk.text === 'string' && !sawStreamedText) {
+            onEvent({ type: 'text-delta', text: blk.text })
+          } else if (blk.type === 'tool_use') {
+            onEvent({
+              type: 'tool-start',
+              callId: String(blk.id || randomUUID()),
+              name: String(blk.name || 'tool'),
+              argumentsJson: safeJson(blk.input ?? {}),
+            })
+          }
+        }
+        sawStreamedText = false
+        return
+      }
+      if (obj.type === 'user' && Array.isArray(obj.message?.content)) {
+        for (const blk of obj.message.content) {
+          if (blk?.type === 'tool_result') {
+            onEvent({
+              type: 'tool-end',
+              callId: String(blk.tool_use_id || ''),
+              output: extractText(blk.content),
+              isError: Boolean(blk.is_error),
+            })
+          }
+        }
+        return
+      }
+      if (obj.type === 'result') {
+        if (obj.is_error && obj.result) {
+          sawError = true
+          onEvent({ type: 'error', message: String(obj.result) })
+        }
+        const rawCredits = obj.total_credits ?? obj.credits_used ?? obj.usage?.credits
+        const creditsUsed = typeof rawCredits === 'number' && Number.isFinite(rawCredits) && rawCredits > 0 ? rawCredits : 0
+        if ((obj.usage && typeof obj.usage === 'object') || creditsUsed > 0) {
+          const u = obj.usage ?? {}
+          onEvent({
+            type: 'usage',
+            inputTokens: Number(u.input_tokens ?? 0),
+            outputTokens: Number(u.output_tokens ?? 0),
+            cacheReadTokens: Number(u.cache_read_input_tokens ?? 0),
+            cacheWriteTokens: Number(u.cache_creation_input_tokens ?? 0),
+            ...(creditsUsed > 0 ? { creditsUsed } : {}),
+          })
+        }
+      }
+    },
+  })
+
+  if (exitCode !== 0 && !sawError) {
+    const detail = stderr.trim().split(/\r?\n/).slice(-6).join('\n')
+    onEvent({
+      type: 'error',
+      message: `${RUNTIME_META[runtime].name} exited with code ${exitCode}${detail ? `:\n${detail}` : ''}`,
+    })
+  }
+}
+
+/**
+ * Discover live models + credit multipliers + effort options from any standard ACP
+ * server (`codebuddy --acp`, `mcode acp`, etc.) via `initialize` -> `session/new`.
+ */
+async function queryAcpSessionModels(resolved, acpArgs = ['acp'], { timeoutMs = 12000 } = {}) {
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (list) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      killProcessTree(child)
+      resolve(list)
+    }
+
+    const child = spawn(resolved.command, [...resolved.prefixArgs, ...acpArgs], {
+      cwd: process.cwd(),
+      shell: resolved.shell,
+      detached: process.platform !== 'win32',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+
+    const timer = setTimeout(() => finish([]), timeoutMs)
+    let buf = ''
+    child.stdin?.on('error', () => { /* ignore EPIPE */ })
+    child.stdout.on('data', (chunk) => {
+      buf += chunk.toString('utf8')
+      const lines = buf.split(/\r?\n/)
+      buf = lines.pop() ?? ''
+      for (const line of lines) {
+        if (!line.trim()) continue
+        let msg
+        try { msg = JSON.parse(line) } catch { continue }
+        if (msg.id === 1 && msg.result) {
+          try {
+            child.stdin.write(JSON.stringify({
+              jsonrpc: '2.0',
+              id: 2,
+              method: 'session/new',
+              params: { cwd: process.cwd(), mcpServers: [] },
+            }) + '\n')
+          } catch { finish([]) }
+        } else if (msg.id === 2) {
+          const avail = msg.result?.models?.availableModels
+          const cfgOpts = Array.isArray(msg.result?.configOptions) ? msg.result.configOptions : []
+          const sharedEffortOpt = cfgOpts.find(o => o?.id === 'effort' || o?.category === 'thought_level')
+          const sharedEfforts = normalizeEfforts(
+            (sharedEffortOpt?.options ?? [])
+              .map(e => (typeof e === 'string' ? e : e?.value))
+              .filter(v => v && v !== 'default'),
+          )
+          if (Array.isArray(avail) && avail.length > 0) {
+            const parsed = avail
+              .filter(m => m && typeof m.modelId === 'string')
+              .map((m) => {
+                const rawEfforts = m._meta?.effortOptions
+                  ?? m._meta?.['minimax-code/model']?.thinking?.effortOptions
+                  ?? []
+                const efforts = normalizeEfforts(
+                  rawEfforts
+                    .map(e => (typeof e === 'string' ? e : e?.value))
+                    .filter(v => v && v !== 'default'),
+                )
+                const credits = typeof m._meta?.credits === 'string'
+                  ? m._meta.credits
+                  : (typeof m.description === 'string' && /credit/i.test(m.description) ? m.description : '')
+                const desc = credits
+                  ? credits
+                  : (typeof m.description === 'string' ? m.description : undefined)
+                return {
+                  id: m.modelId,
+                  name: m.name && m.name !== m.modelId ? `${m.name} (${m.modelId})` : m.modelId,
+                  ...(desc ? { description: desc } : {}),
+                  ...(efforts.length > 0 ? { efforts } : (sharedEfforts.length > 0 ? { efforts: sharedEfforts } : {})),
+                }
+              })
+            finish(parsed)
+          } else {
+            const modelOpt = cfgOpts.find(o => o?.id === 'model' || o?.category === 'model')
+            const opts = Array.isArray(modelOpt?.options) ? modelOpt.options : []
+            const parsed = opts
+              .filter(o => o && typeof o.value === 'string' && o.value.trim())
+              .map((o) => {
+                const id = o.value.trim()
+                const cleanName = typeof o.name === 'string' && o.name.trim()
+                  ? o.name.trim().replace(/^OpenCode\s*\/\s*/i, '')
+                  : id
+                const prov = id.includes('/') ? id.split('/')[0] : ''
+                return {
+                  id,
+                  name: prov && prov !== 'opencode' ? `${cleanName} (${prov})` : cleanName,
+                  ...(typeof o.description === 'string' && o.description ? { description: o.description } : {}),
+                  ...(sharedEfforts.length > 0 ? { efforts: sharedEfforts } : {}),
+                }
+              })
+            finish(parsed)
+          }
+        }
+      }
+    })
+    child.on('error', () => finish([]))
+    child.on('close', () => finish([]))
+    try {
+      child.stdin.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: 1, clientCapabilities: {} },
+      }) + '\n')
+    } catch { finish([]) }
+  })
+}
+
+/**
+ * Read MiniMax Code's local `~/.minimax/config.yaml` `defaultAdvisor` config
+ * without reading or returning any API keys.
+ */
+export function readMinimaxLocalAdvisor(env = process.env) {
+  const cfgPath = env.MINIMAX_CONFIG_PATH || join(homedir(), '.minimax', 'config.yaml')
+  if (!existsSync(cfgPath)) return { enabled: false, model: null }
+  try {
+    const raw = readFileSync(cfgPath, 'utf8')
+    const match = /^defaultAdvisor:\s*\r?\n((?:[ \t]+[^\r\n]*\r?\n?)*)/m.exec(raw)
+    if (!match) return { enabled: false, model: null }
+    const block = match[1]
+    const enMatch = /^\s+enabled:\s*(true|false)/m.exec(block)
+    const modMatch = /^\s+model:\s*['"]?([^\r\n'"]+)['"]?/m.exec(block)
+    return {
+      enabled: enMatch ? enMatch[1] === 'true' : Boolean(modMatch),
+      model: modMatch ? modMatch[1].trim() : null,
+    }
+  } catch {
+    return { enabled: false, model: null }
+  }
+}
+
+/**
+ * Create a temporary MiniMax Code YAML config overriding ONLY `defaultAdvisor`
+ * for this turn (never mutating the user's `~/.minimax/config.yaml`).
+ * Returns `null` when `advisorChoice` is empty or `'follow-local'`.
+ */
+export function buildMinimaxConfigOverlay(advisorChoice, env = process.env) {
+  const choice = typeof advisorChoice === 'string' ? advisorChoice.trim() : ''
+  if (!choice || choice === 'follow-local') return null
+  const cfgPath = env.MINIMAX_CONFIG_PATH || join(homedir(), '.minimax', 'config.yaml')
+  if (!existsSync(cfgPath)) return null
+  try {
+    const src = readFileSync(cfgPath, 'utf8')
+    const replacement = choice === 'off'
+      ? 'defaultAdvisor:\n  enabled: false'
+      : `defaultAdvisor:\n  enabled: true\n  model: ${JSON.stringify(choice)}`
+    const nextYaml = /^defaultAdvisor:[\s\S]*?(?=\r?\n[^\s#]|$)/m.test(src)
+      ? src.replace(/^defaultAdvisor:[\s\S]*?(?=\r?\n[^\s#]|$)/m, replacement)
+      : `${src.trimEnd()}\n${replacement}\n`
+    const outPath = join(tmpdir(), `dsh-mcode-cfg-${randomUUID().slice(0, 8)}.yaml`)
+    writeFileSync(outPath, nextYaml, 'utf8')
+    return outPath
+  } catch {
+    return null
+  }
+}
+
+const QODER_BUILTIN_MODELS = Object.freeze([
+  { id: 'auto', name: 'Auto (智能路由)', description: 'Qoder 自动选择最合适模型' },
+  { id: 'ultimate', name: 'Ultimate (旗舰)', description: 'Qoder 最强推理与复杂任务档位' },
+  { id: 'performance', name: 'Performance (高性能)', description: 'Qoder 均衡代码与分析档位' },
+  { id: 'efficient', name: 'Efficient (高效)', description: 'Qoder 低积分高速响应档位' },
+  { id: 'lite', name: 'Lite (轻量)', description: 'Qoder 极速低消耗档位' },
+])
+
+/**
+ * Parse `opencode models` plain-text output (`provider/model` per line) as fallback
+ * if ACP model query times out.
+ */
+export function parseOpenCodeModelsOutput(text) {
+  if (!text) return []
+  const models = []
+  const seen = new Set()
+  for (const rawLine of String(text).split(/\r?\n/)) {
+    const id = rawLine.trim()
+    if (!id || !id.includes('/') || /\s/.test(id) || seen.has(id)) continue
+    seen.add(id)
+    const [prov, ...rest] = id.split('/')
+    const modelPart = rest.join('/')
+    models.push({
+      id,
+      name: prov && prov !== 'opencode' ? `${modelPart} (${prov})` : modelPart,
+      efforts: RUNTIME_META.opencode.efforts,
+    })
+  }
+  return models
+}
+
+/**
+ * Parse `qoderclicn --list-models` output into Qoder built-in routing tiers
+ * PLUS user custom models (preserving the custom UUID `modelID` required by
+ * `qoderclicn --model <modelID>`).
+ */
+export function parseQoderModelsOutput(stdout) {
+  const models = []
+  const seen = new Set()
+
+  // Always expose Qoder's 5 official built-in routing tiers first
+  for (const tier of QODER_BUILTIN_MODELS) {
+    seen.add(tier.id)
+    models.push({ ...tier, efforts: RUNTIME_META.qoder.efforts })
+  }
+
+  if (!stdout || /not logged in/i.test(stdout)) return models
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || /^[-=]+$/.test(line) || /^model\b/i.test(line)) continue
+    // Custom model format: `DeepSeek-V4.1-Flash-1017 (ebf63efc-1efb-492f-8d54-ac83681567ee)`
+    const customMatch = /^(.+?)\s+\(([0-9a-f]{8}-[0-9a-f-]{20,})\)\s*$/i.exec(line)
+    if (customMatch) {
+      const displayName = customMatch[1].trim()
+      const modelId = customMatch[2].trim()
+      if (!seen.has(modelId)) {
+        seen.add(modelId)
+        models.push({
+          id: modelId,
+          name: `${displayName} (自定义)`,
+          description: `Qoder 自定义模型 · ${modelId.slice(0, 8)}`,
+          efforts: RUNTIME_META.qoder.efforts,
+        })
+      }
+      continue
+    }
+    const token = line.split(/\s+/)[0]
+    if (!token || token.length < 2 || seen.has(token)) continue
+    seen.add(token)
+    models.push({ id: token, name: token, efforts: RUNTIME_META.qoder.efforts })
+  }
+  return models
+}
+
+function parseZcodeModelSpec(model, reasoningEffort, fallbackEffort = 'high') {
+  if (!model || model === DEFAULT_MODEL_ID) return null
+  const slashIdx = model.indexOf('/')
+  if (slashIdx <= 0 || slashIdx >= model.length - 1) return null
+  const providerId = model.slice(0, slashIdx)
+  const modelId = model.slice(slashIdx + 1)
+  const level = reasoningEffort || fallbackEffort
+  return {
+    providerId,
+    modelId,
+    ...(level ? { options: { reasoningLevel: level } } : {}),
+  }
+}
+
+function mapZcodeAvailableModels(available) {
+  if (!Array.isArray(available)) return []
+  const models = []
+  const seen = new Set()
+  for (const item of available) {
+    const providerId = item?.ref?.providerId
+    const modelId = item?.ref?.modelId
+    if (!providerId || !modelId) continue
+    const id = `${providerId}/${modelId}`
+    if (seen.has(id)) continue
+    seen.add(id)
+    const providerLabel = item.providerLabel || providerId
+    const label = item.label || modelId
+    const ctxText = typeof item.contextWindow === 'number' && item.contextWindow > 0
+      ? `${Math.round(item.contextWindow / 1000)}K ctx`
+      : ''
+    const rawLevels = Array.isArray(item.reasoning?.levels) ? item.reasoning.levels : []
+    const efforts = rawLevels
+      .map(l => (typeof l === 'string' ? l : l?.value))
+      .filter(Boolean)
+      .map(v => ({ id: v, name: v.charAt(0).toUpperCase() + v.slice(1) }))
+    const defaultEffort = typeof item.reasoning?.defaultLevel === 'string' ? item.reasoning.defaultLevel : undefined
+    models.push({
+      id,
+      name: `${label} (${providerLabel})`,
+      description: [providerLabel, ctxText].filter(Boolean).join(' · '),
+      ...(efforts.length > 0 ? { efforts } : {}),
+      ...(defaultEffort ? { defaultEffort } : {}),
+    })
+  }
+  return models
+}
+
+/**
+ * Query live configured models directly from `zcode app-server` (`settings.model.available`),
+ * including all user custom providers (`lab`, `lab2`, `DeepSeek`, Coding Plan, etc.)
+ * and exact reasoning levels. Uses `persistence: 'deferred'` + `session/close` so
+ * nothing is persisted to ZCode's session database.
+ */
+async function queryZcodeAppServerModels(resolved, { timeoutMs = 10000 } = {}) {
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (list) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      killProcessTree(child)
+      resolve(list)
+    }
+
+    const child = spawn(resolved.command, [...resolved.prefixArgs, 'app-server'], {
+      cwd: process.cwd(),
+      shell: resolved.shell,
+      detached: process.platform !== 'win32',
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+    })
+
+    const send = (obj) => {
+      if (child.stdin && !child.stdin.destroyed && child.exitCode === null) {
+        child.stdin.write(`${JSON.stringify(obj)}\n`)
+      }
+    }
+
+    const timer = setTimeout(() => finish([]), timeoutMs)
+    timer.unref?.()
+
+    child.stdin?.on('error', () => { /* ignore EPIPE */ })
+    let buf = ''
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk) => {
+      buf += chunk
+      let idx
+      while ((idx = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, idx).trim()
+        buf = buf.slice(idx + 1)
+        if (!line || line.includes('startup/storageState')) continue
+        let msg
+        try { msg = JSON.parse(line) } catch { continue }
+        if (msg.method && msg.id !== undefined) {
+          if (msg.method === 'session/requestRuntimePreferences') {
+            send({
+              id: msg.id,
+              result: {
+                nativeSearchEnhancementsEnabled: true,
+                toolSearchMode: 'auto',
+                totalTokensReminderEnabled: false,
+                agentAlwaysBackgroundEnabled: false,
+                memoryEnabled: true,
+              },
+            })
+          } else if (msg.method === 'interaction/requestOfficialMcpAuthHeaders') {
+            send({ id: msg.id, result: { headers: {} } })
+          } else {
+            send({ id: msg.id, result: {} })
+          }
+          continue
+        }
+        if (msg.id === 1) {
+          const list = mapZcodeAvailableModels(msg.result?.settings?.model?.available)
+          finish(list)
+          return
+        }
+      }
+    })
+    child.on('error', () => finish([]))
+    child.on('close', () => finish([]))
+    try {
+      send({
+        id: 1,
+        method: 'session/create',
+        params: {
+          workspace: { workspacePath: process.cwd(), workspaceKey: process.cwd() },
+          mode: 'yolo',
+          persistence: 'deferred',
+        },
+      })
+    } catch { finish([]) }
+  })
+}
+
+/**
+ * Fallback ZCode model reader: parses the user's real configured providers and
+ * custom models from `~/.zcode/v2/provider_config.json` (+ active Coding Plan
+ * models) instead of dumping unconfigured built-in templates.
+ */
+export function readZcodeModels(homeDir = homedir()) {
+  const models = []
+  const seen = new Set()
+  const add = (providerId, modelId, providerLabel, efforts = [], defaultEffort) => {
+    if (!providerId || !modelId) return
+    const id = `${providerId}/${modelId}`
+    if (seen.has(id)) return
+    seen.add(id)
+    models.push({
+      id,
+      name: `${modelId} (${providerLabel || providerId})`,
+      description: providerLabel || providerId,
+      ...(efforts.length > 0 ? { efforts } : {}),
+      ...(defaultEffort ? { defaultEffort } : {}),
+    })
+  }
+
+  const provCfgPath = join(homeDir, '.zcode', 'v2', 'provider_config.json')
+  if (existsSync(provCfgPath)) {
+    try {
+      const data = JSON.parse(readFileSync(provCfgPath, 'utf8'))
+      const rules = data?.config?.providerConfigRules?.providerRules ?? []
+      const modelRules = data?.config?.modelConfigRules?.providerModelRules ?? []
+      const providerNameById = new Map()
+      const ruleByKey = new Map()
+
+      for (const mr of modelRules) {
+        if (!mr?.providerId || !mr?.modelId) continue
+        ruleByKey.set(`${mr.providerId}/${mr.modelId}`, mr)
+      }
+
+      const effortsFor = (mr) => {
+        const vals = mr?.config?.optionSpecs?.reasoningLevel?.values
+        if (!Array.isArray(vals) || vals.length === 0) return []
+        return vals.map(v => ({ id: String(v), name: String(v).charAt(0).toUpperCase() + String(v).slice(1) }))
+      }
+
+      for (const r of rules) {
+        if (!r?.providerId || r.enabled === false) continue
+        const pLabel = r.providerName || r.providerId
+        providerNameById.set(r.providerId, pLabel)
+        const order = Array.isArray(r.config?.modelOrder) ? r.config.modelOrder : []
+        const personal = Array.isArray(r.config?.personalModelIds) ? r.config.personalModelIds : []
+        const ids = [...new Set([...order, ...personal])]
+        for (const mid of ids) {
+          const mr = ruleByKey.get(`${r.providerId}/${mid}`)
+          if (mr?.config?.enabled === false) continue
+          const effs = effortsFor(mr)
+          add(r.providerId, String(mid), pLabel, effs, effs[effs.length - 1]?.id)
+        }
+      }
+
+      for (const mr of modelRules) {
+        if (!mr?.providerId || !mr?.modelId || mr.config?.enabled === false) continue
+        const pLabel = providerNameById.get(mr.providerId)
+          || (mr.providerId.includes('bigmodel') ? 'BigModel Coding Plan' : mr.providerId)
+        const effs = effortsFor(mr)
+        add(mr.providerId, String(mr.modelId), pLabel, effs, effs[effs.length - 1]?.id)
+      }
+    } catch { /* ignore */ }
+  }
+
+  return models
+}
+
+/**
+ * Drive ZCode natively via `zcode app-server` (ZCode Protocol stdio NDJSON),
+ * unlocking user custom models (`providerId/modelId`), live thinking/text streaming,
+ * tool call cards, multi-turn resume, and `dsh-hub` HTTP MCP tool bridging.
+ */
+async function runZcodeAppServerTurn({
+  resolved,
+  prompt,
+  cwd,
+  externalSessionId,
+  model,
+  reasoningEffort,
+  mode = 'yolo',
+  autoApproveAll = true,
+  hubMcp = null,
+  onApprovalRequest,
+  onUserQuestion,
+  signal,
+  onEvent,
+}) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    if (signal?.aborted) {
+      rejectPromise(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+      return
+    }
+
+    const child = spawn(resolved.command, [...resolved.prefixArgs, 'app-server'], {
+      cwd,
+      env: process.env,
+      shell: resolved.shell,
+      detached: process.platform !== 'win32',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+
+    let buf = ''
+    let stderrText = ''
+    let settled = false
+    let nextId = 1
+    let activeSessionId = externalSessionId || null
+    let streamedText = false
+    const pending = new Map()
+    // toolCallId -> { name, started, finished, input, inputRaw }
+    const toolStates = new Map()
+
+    const sendRaw = (obj) => {
+      if (child.stdin && !child.stdin.destroyed && child.exitCode === null) {
+        child.stdin.write(`${JSON.stringify(obj)}\n`)
+      }
+    }
+
+    const sendRequest = (method, params) => {
+      const id = nextId++
+      return new Promise((res, rej) => {
+        pending.set(id, { res, rej })
+        sendRaw({ id, method, params })
+      })
+    }
+
+    const finishOk = () => {
+      if (settled) return
+      settled = true
+      signal?.removeEventListener('abort', onAbort)
+      killProcessTree(child)
+      resolvePromise()
+    }
+
+    const finishErr = (err) => {
+      if (settled) return
+      settled = true
+      signal?.removeEventListener('abort', onAbort)
+      for (const { rej } of pending.values()) rej(err)
+      pending.clear()
+      killProcessTree(child)
+      rejectPromise(err)
+    }
+
+    const onAbort = () => {
+      if (activeSessionId) {
+        try { sendRaw({ id: nextId++, method: 'session/stop', params: { sessionId: activeSessionId } }) } catch { /* ignore */ }
+      }
+      finishErr(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    let resolveTurnDone = null
+    let rejectTurnDone = null
+
+    child.stdin?.on('error', () => { /* ignore */ })
+    child.stderr?.setEncoding('utf8')
+    child.stderr?.on('data', (c) => { if (stderrText.length < 16 * 1024) stderrText += c })
+
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk) => {
+      buf += chunk
+      let idx
+      while ((idx = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, idx).trim()
+        buf = buf.slice(idx + 1)
+        if (!line || line.includes('startup/storageState')) continue
+        let msg
+        try { msg = JSON.parse(line) } catch { continue }
+
+        // Server -> Client reverse requests (strict Zod schemas in ZCode app-server)
+        if (msg.method && msg.id !== undefined) {
+          if (msg.method === 'session/requestRuntimePreferences') {
+            sendRaw({
+              id: msg.id,
+              result: {
+                nativeSearchEnhancementsEnabled: true,
+                toolSearchMode: 'auto',
+                totalTokensReminderEnabled: false,
+                agentAlwaysBackgroundEnabled: false,
+                memoryEnabled: true,
+              },
+            })
+          } else if (msg.method === 'session/readReplyLanguage') {
+            sendRaw({ id: msg.id, result: { language: 'zh-CN' } })
+          } else if (msg.method === 'interaction/requestOfficialMcpAuthHeaders') {
+            sendRaw({ id: msg.id, result: { headers: {} } })
+          } else if (msg.method === 'interaction/requestPermission') {
+            const p = msg.params ?? {}
+            const toolName = String(p.toolName || 'zcode_tool')
+            const callId = p.toolCallId ? String(p.toolCallId) : undefined
+            const isTrustedHostMcp = /\b(ask_user_question|hub_list_agents|hub_delegate|hub_wait|hub_message|dsh_list_tools|dsh_call_tool|hub_team_tasks|dsh[-_]hub)\b/i.test(toolName)
+            if (autoApproveAll || isTrustedHostMcp || typeof onApprovalRequest !== 'function') {
+              sendRaw({ id: msg.id, result: { decision: 'allow', reason: 'Approved by DSH' } })
+            } else {
+              ;(async () => {
+                try {
+                  const inputStr = p.input !== undefined ? safeJson(p.input).slice(0, 400) : ''
+                  const reason = p.reason
+                    ? `${p.reason}${inputStr && inputStr !== '{}' ? `\n${inputStr}` : ''}`
+                    : `${toolName}${inputStr && inputStr !== '{}' ? `\n${inputStr}` : ''}`
+                  const verdict = await onApprovalRequest({
+                    toolName,
+                    callId,
+                    reason,
+                    allowRemember: true,
+                  })
+                  const allowed = verdict === 'allow' || verdict === 'allow-always'
+                  sendRaw({
+                    id: msg.id,
+                    result: {
+                      decision: allowed ? 'allow' : 'deny',
+                      reason: allowed ? 'Approved by user' : 'Denied by user',
+                    },
+                  })
+                } catch {
+                  sendRaw({ id: msg.id, result: { decision: 'deny', reason: 'Approval cancelled' } })
+                }
+              })()
+            }
+          } else if (msg.method === 'interaction/requestUserInput') {
+            const p = msg.params ?? {}
+            if (typeof onUserQuestion !== 'function') {
+              sendRaw({ id: msg.id, result: { action: 'decline', reason: 'Interactive input unavailable' } })
+            } else {
+              ;(async () => {
+                try {
+                  const rawQs = Array.isArray(p.questions) && p.questions.length > 0
+                    ? p.questions
+                    : [{
+                        id: 'prompt',
+                        header: String(p.toolName || '需要你的选择'),
+                        question: String(p.prompt || '请选择或输入回复'),
+                      }]
+                  const ans = await onUserQuestion({ questions: rawQs })
+                  if (!ans || ans.cancelled) {
+                    sendRaw({ id: msg.id, result: { action: 'cancel', reason: 'Cancelled by user' } })
+                  } else {
+                    sendRaw({
+                      id: msg.id,
+                      result: {
+                        action: 'accept',
+                        content: ans.content ?? ans.answersById ?? {},
+                      },
+                    })
+                  }
+                } catch {
+                  sendRaw({ id: msg.id, result: { action: 'decline' } })
+                }
+              })()
+            }
+          } else {
+            sendRaw({ id: msg.id, result: {} })
+          }
+          continue
+        }
+
+        // Responses to our requests
+        if (msg.id !== undefined && pending.has(msg.id)) {
+          const { res, rej } = pending.get(msg.id)
+          pending.delete(msg.id)
+          if (msg.error) rej(new Error(msg.error.message || JSON.stringify(msg.error)))
+          else res(msg.result)
+          continue
+        }
+
+        // Streaming session events
+        if (msg.method === 'session/event' && msg.params) {
+          const ev = msg.params
+          const payload = ev.payload ?? {}
+          if (ev.type === 'model.streaming') {
+            const kind = payload.kind
+            if (kind === 'reasoning_delta' || kind === 'thinking_delta') {
+              const delta = typeof payload.delta === 'string' ? payload.delta : ''
+              if (delta) onEvent({ type: 'thinking-delta', text: delta })
+            } else if (kind === 'text_delta') {
+              const delta = typeof payload.delta === 'string' ? payload.delta : ''
+              if (delta) {
+                streamedText = true
+                onEvent({ type: 'text-delta', text: delta })
+              }
+            } else if (kind === 'tool_input_start' || kind === 'tool_input_delta' || kind === 'tool_call') {
+              const callId = payload.toolCallId ?? payload.callId
+              if (callId) {
+                const key = String(callId)
+                let st = toolStates.get(key)
+                if (!st) {
+                  st = { name: String(payload.toolName ?? payload.name ?? 'zcode_tool'), started: false, finished: false, input: undefined, inputRaw: '' }
+                  toolStates.set(key, st)
+                }
+                if (payload.toolName) st.name = String(payload.toolName)
+                if (kind === 'tool_input_delta' && typeof payload.delta === 'string') {
+                  st.inputRaw += payload.delta
+                } else if (kind === 'tool_call' && payload.input !== undefined) {
+                  st.input = payload.input
+                }
+              }
+            }
+          } else if (ev.type === 'tool.updated') {
+            const kind = String(payload.kind || '').toLowerCase()
+            // ZCode emits a `kind: "batch"` summary event with `toolCallIds: [...]` and no single `toolCallId`.
+            if (kind === 'batch') continue
+            const rawCallId = payload.toolCallId ?? payload.callId ?? payload.id
+            if (!rawCallId) continue
+            const callId = String(rawCallId)
+            let st = toolStates.get(callId)
+            const name = String(payload.toolName ?? payload.name ?? st?.name ?? 'zcode_tool')
+            if (!st) {
+              st = { name, started: false, finished: false, input: undefined, inputRaw: '' }
+              toolStates.set(callId, st)
+            } else if (payload.toolName) {
+              st.name = String(payload.toolName)
+            }
+
+            if (!st.started) {
+              st.started = true
+              let argsJson = '{}'
+              if (payload.input !== undefined || payload.args !== undefined || payload.arguments !== undefined) {
+                argsJson = safeJson(payload.input ?? payload.args ?? payload.arguments)
+              } else if (st.input !== undefined) {
+                argsJson = safeJson(st.input)
+              } else if (st.inputRaw && st.inputRaw.trim()) {
+                argsJson = st.inputRaw.trim()
+              }
+              onEvent({
+                type: 'tool-start',
+                callId,
+                name: st.name,
+                argumentsJson: argsJson,
+              })
+            }
+
+            const status = String(payload.status || '').toLowerCase()
+            const isResultEvent = kind === 'result'
+              || status === 'completed'
+              || status === 'success'
+              || status === 'failed'
+              || status === 'error'
+            if (isResultEvent && !st.finished) {
+              st.finished = true
+              const resObj = payload.result && typeof payload.result === 'object' ? payload.result : null
+              const isError = resObj?.success === false
+                || resObj?.isError === true
+                || status === 'failed'
+                || status === 'error'
+              const rawOut = resObj
+                ? (resObj.content ?? resObj.output ?? resObj.error ?? resObj.message ?? resObj)
+                : (payload.output ?? payload.result ?? payload.error ?? '(completed)')
+              onEvent({
+                type: 'tool-end',
+                callId,
+                name: st.name,
+                output: extractText(rawOut) || '(completed)',
+                isError,
+              })
+            }
+          } else if (ev.type === 'turn.completed') {
+            if (!streamedText && typeof payload.response === 'string' && payload.response) {
+              onEvent({ type: 'text-delta', text: payload.response })
+            }
+            const u = payload.usage
+            if (u && typeof u === 'object') {
+              onEvent({
+                type: 'usage',
+                inputTokens: Number(u.inputTokens ?? u.input_tokens ?? 0),
+                outputTokens: Number(u.outputTokens ?? u.output_tokens ?? 0),
+                cacheReadTokens: Number(u.cacheReadTokens ?? u.cache_read_tokens ?? 0),
+                cacheWriteTokens: Number(u.cacheWriteTokens ?? u.cache_write_tokens ?? 0),
+                reasoningTokens: Number(u.reasoningTokens ?? u.reasoning_tokens ?? 0),
+              })
+            }
+            resolveTurnDone?.()
+          } else if (ev.type === 'turn.failed') {
+            const errMsg = payload.error?.message || payload.message || 'ZCode turn failed'
+            onEvent({ type: 'error', message: String(errMsg) })
+            resolveTurnDone?.()
+          }
+        }
+      }
+    })
+
+    child.on('error', (err) => finishErr(err))
+    child.on('close', (code) => {
+      if (!settled) {
+        if (code === 0) finishOk()
+        else finishErr(new Error(`ZCode app-server exited with code ${code}${stderrText ? `:\n${stderrText.slice(-600)}` : ''}`))
+      }
+    })
+
+    ;(async () => {
+      try {
+        const workspace = { workspacePath: cwd, workspaceKey: cwd }
+        const mcpServers = hubMcp?.mcpUrl && hubMcp?.token
+          ? [{
+              name: 'dsh-hub',
+              type: 'http',
+              url: hubMcp.mcpUrl,
+              headers: [{ name: 'Authorization', value: `Bearer ${hubMcp.token}` }],
+            }]
+          : undefined
+
+        let modelSel = parseZcodeModelSpec(model, reasoningEffort, 'high')
+        let snapshot = null
+
+        if (activeSessionId) {
+          try {
+            snapshot = await sendRequest('session/resume', {
+              sessionId: activeSessionId,
+              workspace,
+              ...(mcpServers ? { mcpServers } : {}),
+            })
+            if (snapshot?.session?.sessionId) activeSessionId = snapshot.session.sessionId
+          } catch {
+            activeSessionId = null
+          }
+        }
+
+        if (!activeSessionId) {
+          // If requested model had a default reasoning level in ZCode, try with it; fall back gracefully without options
+          const createParams = {
+            workspace,
+            mode: mode || (autoApproveAll ? 'yolo' : 'build'),
+            persistence: 'immediate',
+            ...(modelSel ? { model: modelSel } : {}),
+            ...(mcpServers ? { mcpServers } : {}),
+          }
+          try {
+            snapshot = await sendRequest('session/create', createParams)
+          } catch (err) {
+            if (modelSel && /reasoning level/i.test(String(err))) {
+              // Retry letting ZCode pick its default reasoning level or 'low'
+              modelSel = { providerId: modelSel.providerId, modelId: modelSel.modelId, options: { reasoningLevel: 'low' } }
+              snapshot = await sendRequest('session/create', { ...createParams, model: modelSel })
+            } else if (modelSel && /model/i.test(String(err))) {
+              // Retry without explicit model if user's provider config changed
+              modelSel = null
+              delete createParams.model
+              snapshot = await sendRequest('session/create', createParams)
+            } else {
+              throw err
+            }
+          }
+          activeSessionId = snapshot?.session?.sessionId
+          if (!activeSessionId) throw new Error('ZCode app-server did not return a sessionId')
+          onEvent({ type: 'session', externalSessionId: activeSessionId })
+        }
+
+        // Refine reasoningLevel from snapshot's available model metadata when user didn't pick an explicit effort
+        if (modelSel && !reasoningEffort && Array.isArray(snapshot?.settings?.model?.available)) {
+          const found = snapshot.settings.model.available.find(
+            m => m?.ref?.providerId === modelSel.providerId && m?.ref?.modelId === modelSel.modelId,
+          )
+          const defLevel = found?.reasoning?.defaultLevel || found?.reasoning?.levels?.[0]?.value
+          if (defLevel) {
+            modelSel = { providerId: modelSel.providerId, modelId: modelSel.modelId, options: { reasoningLevel: defLevel } }
+          } else if (!found?.reasoning?.levels?.length) {
+            modelSel = { providerId: modelSel.providerId, modelId: modelSel.modelId }
+          }
+        }
+
+        await sendRequest('session/subscribe', {
+          sessionId: activeSessionId,
+          deliveryKind: 'desktop-continuous',
+          includeSnapshot: false,
+        })
+
+        const turnDone = new Promise((res, rej) => {
+          resolveTurnDone = res
+          rejectTurnDone = rej
+        })
+
+        await sendRequest('session/send', {
+          sessionId: activeSessionId,
+          content: prompt,
+          ...(modelSel ? { modelSelection: modelSel } : {}),
+        })
+
+        await turnDone
+        finishOk()
+      } catch (err) {
+        finishErr(err instanceof Error ? err : new Error(String(err)))
+      }
+    })()
+  })
+}

@@ -1,0 +1,1131 @@
+/**
+ * Bridges native CLI agent turns onto DSH's native Session log and real-time
+ * `agent/assistant-stream` channel so external CLIs render as first-class
+ * streaming chats with collapsible thinking blocks and tool cards.
+ *
+ * @module dsh-plugin-cli-agents/bridge
+ */
+import { existsSync } from 'node:fs'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { agentEvents } from '@deepseek-ai/dsh-agent'
+import {
+  AssistantStreamAccumulator,
+  BlockAssembler,
+  LlmError,
+  createAssistantMessage,
+  createToolResultMessage,
+} from '@deepseek-ai/dsh-llm'
+import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store'
+import { DEFAULT_MODEL_ID, RUNTIME_META, runCliTurn } from './drivers.js'
+import {
+  collectTurnDeliverables,
+  extractCandidatePathsFromText,
+  extractCandidatePathsFromTool,
+} from './deliverables.js'
+import { buildCrossAgentHandoff } from './handoff.js'
+import { normalizeHubToolName } from './hub-mcp.js'
+import { CREDITS_RECORD_TYPE } from './usage.js'
+
+export const BINDING_RECORD_TYPE = 'plugin:cli-agents/binding'
+
+function isValidBindingState(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  if (value.activeRuntime !== null && typeof value.activeRuntime !== 'string') return false
+  if (!value.sessions || typeof value.sessions !== 'object' || Array.isArray(value.sessions)) return false
+  for (const [k, v] of Object.entries(value.sessions)) {
+    if (typeof k !== 'string' || typeof v !== 'string') return false
+  }
+  return true
+}
+
+const bindingStateSchema = {
+  parse(value) {
+    const res = this.safeParse(value)
+    if (!res.success) throw res.error
+    return res.data
+  },
+  safeParse(value) {
+    if (isValidBindingState(value)) {
+      return {
+        success: true,
+        data: { activeRuntime: value.activeRuntime, sessions: { ...value.sessions } },
+      }
+    }
+    return { success: false, error: new Error('invalid cliAgentsBinding state') }
+  },
+}
+
+const bindingViewSchema = {
+  parse(value) {
+    const res = this.safeParse(value)
+    if (!res.success) throw res.error
+    return res.data
+  },
+  safeParse(value) {
+    if (value && typeof value === 'object' && value.version === 2 && isValidBindingState(value)) {
+      return {
+        success: true,
+        data: {
+          version: 2,
+          activeRuntime: value.activeRuntime,
+          sessions: { ...value.sessions },
+        },
+      }
+    }
+    return { success: false, error: new Error('invalid cliAgentsBinding view') }
+  },
+}
+
+/**
+ * Projection definition that folds `plugin:cli-agents/binding` records from
+ * live or resumed sessions in O(1), storing per-runtime external session IDs
+ * and exposing a client-visible wire view for badges & sidebar icons.
+ */
+export const bindingProjectionDefinition = {
+  key: 'cliAgentsBinding',
+  stateVersion: 2,
+  stateSchema: bindingStateSchema,
+  init: () => ({ activeRuntime: null, sessions: {} }),
+  apply: (state, event) => {
+    const record = pluginRecordOf(event)
+    if (!record || record.type !== BINDING_RECORD_TYPE) return state
+    const data = record.data
+    if (!data || typeof data !== 'object') return state
+    const runtime = typeof data.runtime === 'string' ? data.runtime : state.activeRuntime
+    const extId = typeof data.externalSessionId === 'string' && data.externalSessionId.length > 0
+      ? data.externalSessionId
+      : null
+    const prevExtId = runtime ? state.sessions[runtime] ?? null : null
+    if (runtime === state.activeRuntime && (!extId || extId === prevExtId)) return state
+    const sessions = extId && runtime
+      ? { ...state.sessions, [runtime]: extId }
+      : state.sessions
+    return { activeRuntime: runtime, sessions }
+  },
+  wire: {
+    viewSchema: bindingViewSchema,
+    view: (state) => ({
+      version: 2,
+      activeRuntime: state.activeRuntime,
+      sessions: { ...state.sessions },
+    }),
+  },
+}
+
+/**
+ * Read the saved external session binding for a session.
+ * Returns `{ activeRuntime, sessions, runtime, externalSessionId }`.
+ */
+export function readSessionBinding(session, projectionHandle) {
+  const format = (activeRuntime, sessions) => ({
+    activeRuntime,
+    sessions,
+    runtime: activeRuntime,
+    externalSessionId: activeRuntime ? (sessions[activeRuntime] ?? null) : null,
+  })
+  if (projectionHandle) {
+    try {
+      const state = projectionHandle.stateOf(session)
+      if (state && (state.activeRuntime || (state.sessions && Object.keys(state.sessions).length > 0))) {
+        return format(state.activeRuntime ?? null, state.sessions ?? {})
+      }
+    } catch {
+      // Fall through to legacy scan
+    }
+  }
+  if (typeof session?.snapshotEvents === 'function') {
+    let activeRuntime = null
+    const sessions = {}
+    for (const ev of session.snapshotEvents()) {
+      const record = pluginRecordOf(ev)
+      if (record?.type === BINDING_RECORD_TYPE && record.data && typeof record.data === 'object') {
+        if (typeof record.data.runtime === 'string') {
+          activeRuntime = record.data.runtime
+          if (typeof record.data.externalSessionId === 'string' && record.data.externalSessionId.length > 0) {
+            sessions[activeRuntime] = record.data.externalSessionId
+          }
+        }
+      }
+    }
+    return format(activeRuntime, sessions)
+  }
+  return format(null, {})
+}
+
+/**
+ * Persist an updated external session binding into the DSH session log.
+ */
+export function recordSessionBinding(session, runtime, externalSessionId) {
+  if (!runtime) return
+  const payload = externalSessionId ? { runtime, externalSessionId } : { runtime }
+  appendPluginRecord(session, BINDING_RECORD_TYPE, payload)
+}
+
+/**
+ * Build a plain-text prompt from claimed DSH UserMessages.
+ * Preserves user-authored text and notes any attached file/image references.
+ *
+ * @param {readonly any[]} messages
+ * @returns {{ prompt: string, imagePaths: string[] }}
+ */
+const INTERNAL_DSH_NOTICE_KINDS = new Set([
+  'user-approval',
+  'sandbox-policy',
+  'time-context',
+  'runtime-context',
+])
+
+export function buildPromptFromMessages(messages) {
+  const parts = []
+  const imagePaths = []
+  for (const msg of messages) {
+    if (!msg || !Array.isArray(msg.content)) continue
+    // Skip internal DSH policy/context notices (e.g. approval-policy change notices)
+    if (msg.source?.kind && INTERNAL_DSH_NOTICE_KINDS.has(msg.source.kind)) continue
+    const text = msg.content
+      .filter(b => b?.type === 'text' && typeof b.text === 'string')
+      .map(b => b.text)
+      .join('\n')
+      .trim()
+    if (text) parts.push(text)
+    for (const block of msg.content) {
+      if (block?.type === 'image' && typeof block.attachment?.path === 'string') {
+        imagePaths.push(block.attachment.path)
+      } else if (block?.type === 'file' && typeof block.attachment?.path === 'string') {
+        parts.push(`[Attached file: ${block.attachment.path}]`)
+      }
+    }
+  }
+  return { prompt: parts.join('\n\n'), imagePaths }
+}
+
+/**
+ * Streaming assistant attempt helper mirroring `dsh-agent-loop`'s
+ * `AssistantStreamAttempt`, publishing live `agent/assistant-stream` frames
+ * and committing exact durable `assistant/message` or `assistant/attempt` events.
+ */
+export class LiveAssistantAttempt {
+  constructor({ sessionId, attempt, nextRevision, turn, step, emitFrame, provider, model }) {
+    this.attemptId = brandString(`${sessionId}:cli:${attempt}`)
+    this.nextRevision = nextRevision
+    this.turn = turn
+    this.step = step
+    this.emitFrame = emitFrame
+    this.provider = provider
+    this.model = model
+    this.accumulator = new AssistantStreamAccumulator()
+    this.assembler = new BlockAssembler()
+    this.index = 0
+    this.nextBlockIndex = 0
+    this.openBlock = null // { index, type: 'reasoning' | 'text', text }
+    this.started = false
+    this.ended = false
+    this.pendingToolCalls = [] // [{ id, name, arguments }]
+  }
+
+  ensureStarted() {
+    if (this.started) return
+    this.started = true
+    this.emitFrame({
+      type: 'start',
+      attemptId: this.attemptId,
+      revision: this.nextRevision(),
+      turn: this.turn,
+      step: this.step,
+    })
+  }
+
+  pushChunk(chunk) {
+    this.ensureStarted()
+    const timed = this.accumulator.push({ time: Date.now(), chunk })
+    this.assembler.push(timed.chunk)
+    this.emitFrame({
+      type: 'chunk',
+      attemptId: this.attemptId,
+      revision: this.nextRevision(),
+      index: this.index++,
+      time: timed.time,
+      chunk: timed.chunk,
+    })
+  }
+
+  closeOpenBlock() {
+    if (!this.openBlock) return
+    const { index, type, text } = this.openBlock
+    this.openBlock = null
+    this.pushChunk({
+      type: 'block-end',
+      index,
+      block: { type, text },
+    })
+  }
+
+  pushReasoningDelta(text) {
+    if (!text) return
+    if (this.openBlock && this.openBlock.type !== 'reasoning') {
+      this.closeOpenBlock()
+    }
+    if (!this.openBlock) {
+      const idx = this.nextBlockIndex++
+      this.openBlock = { index: idx, type: 'reasoning', text: '' }
+      this.pushChunk({ type: 'block-start', index: idx, blockType: 'reasoning' })
+    }
+    this.openBlock.text += text
+    this.pushChunk({ type: 'reasoning-delta', index: this.openBlock.index, text })
+  }
+
+  pushTextDelta(text) {
+    if (!text) return
+    if (this.openBlock && this.openBlock.type !== 'text') {
+      this.closeOpenBlock()
+    }
+    if (!this.openBlock) {
+      const idx = this.nextBlockIndex++
+      this.openBlock = { index: idx, type: 'text', text: '' }
+      this.pushChunk({ type: 'block-start', index: idx, blockType: 'text' })
+    }
+    this.openBlock.text += text
+    this.pushChunk({ type: 'text-delta', index: this.openBlock.index, text })
+  }
+
+  pushToolCall(callId, name, argumentsJson) {
+    this.closeOpenBlock()
+    const brandedId = brandString(String(callId))
+    const idx = this.nextBlockIndex++
+    const argsStr = typeof argumentsJson === 'string' ? argumentsJson : '{}'
+    this.pushChunk({ type: 'block-start', index: idx, blockType: 'tool-call' })
+    this.pushChunk({
+      type: 'tool-call-delta',
+      index: idx,
+      id: brandedId,
+      name,
+      argumentsDelta: argsStr,
+    })
+    this.pushChunk({
+      type: 'block-end',
+      index: idx,
+      block: { type: 'tool-call', id: brandedId, name, arguments: argsStr },
+    })
+    this.pendingToolCalls.push({ id: brandedId, name, arguments: argsStr })
+  }
+
+  pushUsage(usage) {
+    if (!usage) return
+    const inputTokens = Math.max(0, Number(usage.inputTokens ?? 0))
+    const outputTokens = Math.max(0, Number(usage.outputTokens ?? 0))
+    const cacheReadTokens = Math.max(0, Number(usage.cacheReadTokens ?? 0))
+    const cacheWriteTokens = Math.max(0, Number(usage.cacheWriteTokens ?? 0))
+    if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && cacheWriteTokens === 0) return
+    // DSH TokenUsage requires disjoint inputTokens (uncached) vs cacheReadTokens
+    const uncachedInput = Math.max(0, inputTokens - cacheReadTokens)
+    const tokenUsage = {
+      inputTokens: uncachedInput,
+      outputTokens,
+      ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+      ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+    }
+    this.pushChunk({ type: 'usage', usage: tokenUsage })
+  }
+
+  commit(session, finishKind = 'stop') {
+    if (this.ended) return []
+    if (!this.started) {
+      this.ended = true
+      return []
+    }
+    this.closeOpenBlock()
+    this.pushChunk({ type: 'finish', reason: { kind: finishKind } })
+    const blocks = this.assembler.blocks()
+    const message = createAssistantMessage({
+      content: blocks,
+      source: { provider: this.provider, model: this.model },
+    })
+    const stream = [...this.accumulator.snapshot()]
+    const usage = this.assembler.usage
+    let seq
+    try {
+      seq = session.append('assistant/message', {
+        turn: this.turn,
+        step: this.step,
+        message,
+        ...(usage === undefined ? {} : { usage }),
+        stream,
+      }, { surfaceOp: 'append' }).seq
+    } catch (error) {
+      this.abandon()
+      throw error
+    }
+    this.ended = true
+    this.emitFrame({
+      type: 'end',
+      attemptId: this.attemptId,
+      revision: this.nextRevision(),
+      index: this.index,
+      outcome: { kind: 'committed', eventType: 'assistant/message', seq },
+    })
+    return this.pendingToolCalls
+  }
+
+  commitInterrupted(session) {
+    if (this.ended || !this.started) return
+    const content = this.assembler.interruptedBlocks()
+    const stream = [...this.accumulator.snapshot()]
+    const usage = this.assembler.usage
+    try {
+      if (content.length > 0) {
+        const message = createAssistantMessage({
+          content,
+          source: { provider: this.provider, model: this.model },
+        })
+        const seq = session.append('assistant/message', {
+          turn: this.turn,
+          step: this.step,
+          message,
+          interrupted: true,
+          ...(usage === undefined ? {} : { usage }),
+          stream,
+        }, { surfaceOp: 'append' }).seq
+        this.ended = true
+        this.emitFrame({
+          type: 'end',
+          attemptId: this.attemptId,
+          revision: this.nextRevision(),
+          index: this.index,
+          outcome: { kind: 'committed', eventType: 'assistant/message', seq },
+        })
+      } else {
+        const seq = session.append('assistant/attempt', {
+          turn: this.turn,
+          step: this.step,
+          stream,
+        }).seq
+        this.ended = true
+        this.emitFrame({
+          type: 'end',
+          attemptId: this.attemptId,
+          revision: this.nextRevision(),
+          index: this.index,
+          outcome: { kind: 'committed', eventType: 'assistant/attempt', seq },
+        })
+      }
+    } catch {
+      this.abandon()
+    }
+  }
+
+  abandon() {
+    if (this.ended || !this.started) return
+    this.ended = true
+    this.emitFrame({
+      type: 'end',
+      attemptId: this.attemptId,
+      revision: this.nextRevision(),
+      index: this.index,
+      outcome: { kind: 'abandoned' },
+    })
+  }
+}
+
+/**
+ * Per-agent fallback stream counters used only when an agent does not expose
+ * DSH's own `assistantStreamRevision` / `assistantAttemptCounter` fields.
+ */
+const fallbackStreamCounters = new WeakMap()
+
+function allocateStreamCounters(agent) {
+  let fallback = fallbackStreamCounters.get(agent)
+  if (!fallback) {
+    fallback = { revision: 0, attempt: 0 }
+    fallbackStreamCounters.set(agent, fallback)
+  }
+  const nextRevision = () => {
+    if (agent && typeof agent.assistantStreamRevision === 'number') {
+      agent.assistantStreamRevision += 1
+      return agent.assistantStreamRevision
+    }
+    fallback.revision += 1
+    return fallback.revision
+  }
+  const nextAttempt = () => {
+    if (agent && typeof agent.assistantAttemptCounter === 'number') {
+      agent.assistantAttemptCounter += 1
+      return agent.assistantAttemptCounter
+    }
+    fallback.attempt += 1
+    return fallback.attempt
+  }
+  return { nextRevision, nextAttempt }
+}
+
+/**
+ * Read DSH's live session permission preset (`read-only` / `workspace-write` /
+ * `danger-full-access`) and Plan mode (`plan.active`) from `sessionProjections`.
+ */
+export function readDshSessionPermissions(ctx, agent) {
+  let preset = 'workspace-write'
+  let planActive = false
+  try {
+    const sp = ctx.get('sessionProjections')
+    const snap = sp?.getProjections?.(agent.session)
+    const values = snap && !('error' in snap) ? snap.values : null
+    if (typeof values?.permissions?.currentValue === 'string' && values.permissions.currentValue) {
+      preset = values.permissions.currentValue
+    }
+    if (values?.plan?.active === true) {
+      planActive = true
+    }
+  } catch { /* fall back to workspace-write */ }
+  return { preset, planActive }
+}
+
+/**
+ * Normalize CLI question objects (Codex `item/tool/requestUserInput` or ACP
+ * custom choices) into DSH `AskUserQuestionItem[]`.
+ */
+export function normalizeCliQuestions(rawQuestions) {
+  if (!Array.isArray(rawQuestions)) return []
+  return rawQuestions.map((q, index) => {
+    const id = typeof q?.id === 'string' && q.id.trim() ? q.id.trim() : `q_${index + 1}`
+    const question = typeof q?.question === 'string' && q.question.trim()
+      ? q.question.trim()
+      : (typeof q?.prompt === 'string' && q.prompt.trim() ? q.prompt.trim() : '请做出选择')
+    const header = typeof q?.header === 'string' && q.header.trim() ? q.header.trim() : undefined
+    const detail = typeof q?.detail === 'string' && q.detail.trim() ? q.detail.trim() : undefined
+    const options = Array.isArray(q?.options) && q.options.length > 0
+      ? q.options
+          .filter(Boolean)
+          .map(o => typeof o === 'string'
+            ? { label: o }
+            : {
+                label: String(o.label ?? o.name ?? o.value ?? '').trim(),
+                ...(typeof o.description === 'string' && o.description.trim()
+                  ? { description: o.description.trim() }
+                  : {}),
+              })
+          .filter(o => o.label.length > 0)
+      : undefined
+    return {
+      id,
+      question,
+      ...(header ? { header } : {}),
+      ...(detail ? { detail } : {}),
+      ...(options && options.length > 0 ? { options } : {}),
+      ...(q?.multiSelect === true ? { multiSelect: true } : {}),
+    }
+  })
+}
+
+/**
+ * Execute one complete external CLI turn inside a DSH `agent/pre-step` hook.
+ *
+ * Writes valid DSH `step/start` → `user/message` → live `agent/assistant-stream`
+ * → `assistant/message` / `tool/call` / `tool/result` → `step/end` events, and
+ * persists the external session id for multi-turn resume.
+ */
+export async function executeCliTurnOnAgent({
+  ctx,
+  agent,
+  turn,
+  claimedMessages,
+  runtime,
+  command,
+  modelSelection,
+  runtimeConfig,
+  bindingProjectionHandle,
+  hubMcp,
+  orchestrator,
+  permissionStore,
+  rpcService,
+  listAgents,
+  delegateToAgent,
+  bridgeDshTools = true,
+  signal,
+  runTurnImpl = runCliTurn,
+}) {
+  const { prompt, imagePaths } = buildPromptFromMessages(claimedMessages)
+  if (!prompt.trim() && imagePaths.length === 0) return
+
+  const meta = RUNTIME_META[runtime]
+  const provider = meta.providerId
+  const selectedModel = modelSelection?.provider === provider
+    ? (modelSelection.model || DEFAULT_MODEL_ID)
+    : DEFAULT_MODEL_ID
+  const reasoningEffort = modelSelection?.provider === provider
+    ? modelSelection.reasoningEffort
+    : undefined
+
+  const wd = ctx.get('workingDirectory')
+  const cwd = (typeof wd?.get === 'function' ? wd.get(agent.session) : undefined)
+    ?? agent.session.header.cwd
+    ?? process.cwd()
+
+  const savedBinding = readSessionBinding(agent.session, bindingProjectionHandle)
+  let currentExternalSessionId = savedBinding.sessions?.[runtime] ?? null
+
+  // P1-3: Cross-Agent Context Handoff — computed BEFORE appending current turn's
+  // user/message so newly switched CLIs seamlessly inherit recent conversation history.
+  const claimedIds = new Set(claimedMessages.map(m => m?.id).filter(Boolean))
+  const handoffBlock = buildCrossAgentHandoff({
+    session: agent.session,
+    targetRuntime: runtime,
+    previousRuntime: savedBinding.activeRuntime,
+    hasExternalSession: Boolean(currentExternalSessionId),
+    claimedMessageIds: claimedIds,
+  })
+  const effectivePrompt = handoffBlock ? `${handoffBlock}\n\n${prompt}` : prompt
+
+  if (savedBinding.activeRuntime !== runtime) {
+    try {
+      recordSessionBinding(agent.session, runtime, currentExternalSessionId)
+    } catch (err) {
+      ctx.logger?.warn?.(`cli-agents: failed to record active runtime: ${String(err)}`)
+    }
+  }
+
+  const dispatch = agentEvents(ctx, agent)
+  const emitFrame = (frame) => dispatch.emit('agent/assistant-stream', { frame })
+
+  const { nextRevision, nextAttempt } = allocateStreamCounters(agent)
+
+  const turnStartedAt = Date.now()
+  const toolDeliverablePaths = []
+  const existedBefore = new Map()
+  let assistantTextBuffer = ''
+
+  let currentStep = 1
+  let stepOpen = false
+  let live = null
+  let latestUsage = null
+  let turnCreditsUsed = 0
+  let turnErrorMessage = null
+  let emittedToolResults = false
+
+  // Snapshot pre-turn remaining credits (e.g., MiniMax live credit balance) so
+  // we can measure exact real-time credit consumption right after the turn ends.
+  const cachedPreCard = rpcService?.quotaCache?.runtimes?.find?.(r => r.runtime === runtime)
+  const preCreditsRemaining = typeof cachedPreCard?.creditsRemaining === 'number'
+    ? cachedPreCard.creditsRemaining
+    : null
+
+  // Track ALL tool calls across the entire turn (never wiped across steps!) so
+  // nested tools (MiniMax PTC `run_code`) and repeated ACP `tool_call` frames
+  // (WorkBuddy/CodeBuddy) NEVER emit duplicate `callId`s into DSH's session log.
+  const allToolCallsInTurn = new Map() // rawCallId -> { emittedId, name, committed, finished }
+  const seenCallIds = new Set()
+  if (typeof agent.session?.snapshotEvents === 'function') {
+    for (const prevEv of agent.session.snapshotEvents()) {
+      if (prevEv?.type === 'tool/call' && prevEv.data?.callId) {
+        seenCallIds.add(String(prevEv.data.callId))
+      }
+    }
+  }
+  // Track completed results that arrived before their assistant message flushed
+  const bufferedResults = []
+
+  const openStep = () => {
+    if (stepOpen) return
+    agent.session.append('step/start', { turn, step: currentStep })
+    stepOpen = true
+  }
+
+  const closeStep = () => {
+    if (!stepOpen) return
+    // Ironclad DSH SessionFormatError guard: NEVER emit `step/end` while any
+    // committed tool call in this step is still unresolved!
+    for (const entry of allToolCallsInTurn.values()) {
+      if (entry.committed && !entry.finished) {
+        entry.finished = true
+        appendToolResultRecord({ callId: entry.emittedId, output: '(completed)', isError: false })
+      }
+    }
+    agent.session.append('step/end', { turn, step: currentStep })
+    stepOpen = false
+  }
+
+  const allocateUniqueCallId = (rawCallId) => {
+    let candidate = String(rawCallId)
+    if (!seenCallIds.has(candidate)) {
+      seenCallIds.add(candidate)
+      return candidate
+    }
+    let suffix = 2
+    while (seenCallIds.has(`${candidate}_t${turn}_${suffix}`)) suffix += 1
+    candidate = `${candidate}_t${turn}_${suffix}`
+    seenCallIds.add(candidate)
+    return candidate
+  }
+
+  const ensureLive = () => {
+    // If previous step already emitted tool results and new output arrives,
+    // cleanly advance to a new step so every step has one assistant message.
+    if (emittedToolResults && (!live || live.ended)) {
+      closeStep()
+      currentStep += 1
+      emittedToolResults = false
+      openStep()
+    }
+    if (!live || live.ended) {
+      live = new LiveAssistantAttempt({
+        sessionId: agent.id,
+        attempt: nextAttempt(),
+        nextRevision,
+        turn,
+        step: currentStep,
+        emitFrame,
+        provider,
+        model: selectedModel,
+      })
+    }
+    return live
+  }
+
+  const appendToolResultRecord = ({ callId, output, isError }) => {
+    const brandedId = brandString(String(callId))
+    const text = typeof output === 'string' && output.length > 0 ? output : '(completed)'
+    const msg = createToolResultMessage({
+      callId: brandedId,
+      content: [{ type: 'text', text }],
+      isError: Boolean(isError),
+    })
+    agent.session.append('tool/result', {
+      turn,
+      step: currentStep,
+      message: msg,
+      ...(isError ? { error: { name: 'CliToolError', code: 'CLI_TOOL_ERROR', reason: text.slice(0, 500) } } : {}),
+    }, { surfaceOp: 'append' })
+    emittedToolResults = true
+  }
+
+  const flushToolCallsMessage = () => {
+    if (!live || live.ended || live.pendingToolCalls.length === 0) return
+    const calls = live.commit(agent.session, 'tool-calls')
+    for (const tc of calls) {
+      agent.session.append('tool/call', {
+        turn,
+        step: currentStep,
+        callId: tc.id,
+        name: tc.name,
+        arguments: tc.arguments,
+      })
+      for (const entry of allToolCallsInTurn.values()) {
+        if (entry.emittedId === String(tc.id)) entry.committed = true
+      }
+    }
+    while (bufferedResults.length > 0) {
+      appendToolResultRecord(bufferedResults.shift())
+    }
+  }
+
+  // Open step 1 and admit user messages into durable session history
+  openStep()
+  for (const userMsg of claimedMessages) {
+    agent.session.append('user/message', userMsg, { surfaceOp: 'append' })
+  }
+
+  const dshPermissions = readDshSessionPermissions(ctx, agent)
+
+  const onApprovalRequest = async ({ toolName, callId, reason, allowRemember }) => {
+    // Flush any pending tool call so DSH's approval banner attaches to the visible tool card
+    if (live && !live.ended && live.pendingToolCalls.length > 0) {
+      flushToolCallsMessage()
+    }
+    const uq = ctx.get('userQuestions')
+    if (allowRemember && uq && typeof uq.ask === 'function') {
+      try {
+        const res = await uq.ask({
+          agent,
+          signal,
+          questions: [{
+            id: 'approval',
+            header: `${meta.name} 权限请求`,
+            question: `允许 ${meta.name} 执行 ${toolName} 吗？`,
+            detail: reason || toolName,
+            options: [
+              { label: '允许一次' },
+              { label: '始终允许' },
+              { label: '拒绝' },
+              { label: '始终拒绝' },
+            ],
+            intent: {
+              kind: 'approval',
+              approve: '允许一次',
+              reject: '拒绝',
+              remember: { approve: '始终允许', reject: '始终拒绝' },
+              subject: { name: meta.name },
+            },
+          }],
+        })
+        const picked = res?.answers?.[0]?.selected?.[0]
+        if (picked === '始终允许') return 'allow-always'
+        if (picked === '允许一次') return 'allow'
+        if (picked === '始终拒绝') return 'reject-always'
+        if (picked === '拒绝') return 'reject'
+        return 'cancel'
+      } catch (err) {
+        if (signal?.aborted) return 'cancel'
+        ctx.logger?.warn?.(`cli-agents: userQuestions approval fallback: ${String(err)}`)
+      }
+    }
+
+    const approval = ctx.get('approval')
+    if (approval && typeof approval.request === 'function') {
+      try {
+        const outcome = await approval.request({
+          agent,
+          toolName: String(toolName || `${runtime}_tool`),
+          ...(callId ? { callId: brandString(String(callId)) } : {}),
+          ...(reason ? { reason: String(reason) } : {}),
+          signal,
+        })
+        if (outcome === 'allowed-once') return 'allow'
+        if (outcome === 'cancelled') return 'cancel'
+        if (outcome === 'rejected') return 'reject'
+        // `unavailable` (headless / Schedule / `/goal` with no interactive UI):
+        // respect DSH permission preset cleanly instead of hanging or crashing.
+        if (dshPermissions.preset === 'danger-full-access') return 'allow'
+        if (dshPermissions.preset === 'workspace-write' && !dshPermissions.planActive && runtimeConfig?.autoApprove !== false) {
+          return 'allow'
+        }
+        return 'reject'
+      } catch (err) {
+        ctx.logger?.warn?.(`cli-agents: approval.request failed: ${String(err)}`)
+        return 'reject'
+      }
+    }
+    if (dshPermissions.preset === 'danger-full-access') return 'allow'
+    if (dshPermissions.preset === 'workspace-write' && !dshPermissions.planActive && runtimeConfig?.autoApprove !== false) {
+      return 'allow'
+    }
+    return 'reject'
+  }
+
+  const onUserQuestion = async ({ questions: rawQuestions }) => {
+    if (live && !live.ended && live.pendingToolCalls.length > 0) {
+      flushToolCallsMessage()
+    }
+    const uq = ctx.get('userQuestions')
+    if (!uq || typeof uq.ask !== 'function') {
+      return { cancelled: true, answersById: {}, nonInteractive: true }
+    }
+    const questions = normalizeCliQuestions(rawQuestions)
+    if (questions.length === 0) return { cancelled: true, answersById: {} }
+    try {
+      const result = await uq.ask({ agent, signal, questions })
+      const answersById = {}
+      for (const item of result?.answers ?? []) {
+        const vals = []
+        if (Array.isArray(item.selected)) vals.push(...item.selected)
+        if (typeof item.custom === 'string' && item.custom.trim()) vals.push(item.custom.trim())
+        answersById[item.id] = vals
+      }
+      return { cancelled: false, answersById }
+    } catch {
+      return { cancelled: true, answersById: {}, nonInteractive: true }
+    }
+  }
+
+  const sharedAgentCtx = { agent, cwd, dshPermissions, onApprovalRequest, onUserQuestion, signal }
+  const collectWorkerDeliverables = (res) => {
+    const items = Array.isArray(res?.deliverables)
+      ? res.deliverables
+      : (Array.isArray(res?.completed) ? res.completed.flatMap(c => c?.deliverables ?? []) : [])
+    for (const f of items) {
+      if (typeof f?.path === 'string') toolDeliverablePaths.push(f.path)
+    }
+  }
+
+  const resolvedListAgents = orchestrator?.listAgents ?? listAgents
+  const resolvedDelegate = orchestrator?.delegateToAgent ?? delegateToAgent
+
+  let turnHubScope = null
+  if (hubMcp && typeof hubMcp.openTurnScope === 'function') {
+    try {
+      turnHubScope = await hubMcp.openTurnScope({
+        agent,
+        cwd,
+        runtime,
+        signal,
+        depth: 0,
+        bridgeDshTools,
+        onUserQuestion,
+        listAgents: resolvedListAgents,
+        delegate: async (req) => {
+          const result = await resolvedDelegate({
+            ...req,
+            agentCtx: sharedAgentCtx,
+          })
+          collectWorkerDeliverables(result)
+          return result
+        },
+        waitWorkers: orchestrator?.waitWorkers
+          ? async (req) => {
+              const res = await orchestrator.waitWorkers({ ...req, agentCtx: sharedAgentCtx })
+              collectWorkerDeliverables(res)
+              return res
+            }
+          : undefined,
+        messageWorker: orchestrator?.messageWorker
+          ? async (req) => {
+              const res = await orchestrator.messageWorker({ ...req, agentCtx: sharedAgentCtx })
+              collectWorkerDeliverables(res)
+              return res
+            }
+          : undefined,
+        listDshTools: orchestrator?.listDshTools
+          ? (req) => orchestrator.listDshTools({ ...req, agentCtx: sharedAgentCtx })
+          : undefined,
+        callDshTool: orchestrator?.callDshTool
+          ? (req) => orchestrator.callDshTool({ ...req, agentCtx: sharedAgentCtx })
+          : undefined,
+        teamTasks: orchestrator?.handleTeamTasks
+          ? (req) => orchestrator.handleTeamTasks({ ...req, agentCtx: sharedAgentCtx })
+          : undefined,
+      })
+    } catch (err) {
+      ctx.logger?.warn?.(`cli-agents: failed to open dsh-hub MCP scope: ${String(err)}`)
+    }
+  }
+
+  try {
+    const permissionOverride = permissionStore?.getEffective?.(agent.id, runtime) ?? null
+    const minimaxAdvisor = runtime === 'minimax'
+      ? (permissionStore?.getEffectiveMinimaxAdvisor?.(agent.id) ?? 'follow-local')
+      : undefined
+    await runTurnImpl({
+      runtime,
+      command,
+      prompt: effectivePrompt,
+      cwd,
+      externalSessionId: currentExternalSessionId ?? undefined,
+      model: selectedModel,
+      reasoningEffort,
+      imagePaths,
+      runtimeConfig,
+      dshPermissions,
+      permissionOverride,
+      minimaxAdvisor,
+      hubMcp: turnHubScope,
+      onApprovalRequest,
+      onUserQuestion,
+      signal,
+      onEvent: (ev) => {
+        if (!ev || typeof ev !== 'object') return
+
+        if (ev.type === 'session' && ev.externalSessionId) {
+          if (ev.externalSessionId !== currentExternalSessionId) {
+            currentExternalSessionId = ev.externalSessionId
+            try {
+              recordSessionBinding(agent.session, runtime, currentExternalSessionId)
+            } catch (err) {
+              ctx.logger?.warn?.(`cli-agents: failed to record session binding: ${String(err)}`)
+            }
+          }
+          return
+        }
+
+        if (ev.type === 'thinking-delta') {
+          if (live && !live.ended && live.pendingToolCalls.length > 0) {
+            flushToolCallsMessage()
+          }
+          ensureLive().pushReasoningDelta(ev.text)
+          return
+        }
+
+        if (ev.type === 'text-delta') {
+          if (live && !live.ended && live.pendingToolCalls.length > 0) {
+            flushToolCallsMessage()
+          }
+          if (typeof ev.text === 'string' && assistantTextBuffer.length < 32 * 1024) {
+            assistantTextBuffer += ev.text
+          }
+          ensureLive().pushTextDelta(ev.text)
+          return
+        }
+
+        if (ev.type === 'tool-start') {
+          const rawCallId = String(ev.callId)
+          const normalizedName = normalizeHubToolName(ev.name)
+          // Never emit duplicate tool/call for the same callId within a turn
+          if (allToolCallsInTurn.has(rawCallId)) {
+            for (const candidate of extractCandidatePathsFromTool(normalizedName, ev.argumentsJson, cwd)) {
+              const key = process.platform === 'win32' ? candidate.toLowerCase() : candidate
+              if (!existedBefore.has(key)) existedBefore.set(key, existsSync(candidate))
+              toolDeliverablePaths.push(candidate)
+            }
+            return
+          }
+          const emittedId = allocateUniqueCallId(rawCallId)
+          const attempt = ensureLive()
+          attempt.pushToolCall(emittedId, normalizedName, ev.argumentsJson)
+          allToolCallsInTurn.set(rawCallId, { emittedId, name: normalizedName, committed: false, finished: false })
+          for (const candidate of extractCandidatePathsFromTool(normalizedName, ev.argumentsJson, cwd)) {
+            const key = process.platform === 'win32' ? candidate.toLowerCase() : candidate
+            if (!existedBefore.has(key)) existedBefore.set(key, existsSync(candidate))
+            toolDeliverablePaths.push(candidate)
+          }
+          return
+        }
+
+        if (ev.type === 'tool-end') {
+          if (Array.isArray(ev.paths)) {
+            for (const p of ev.paths) {
+              if (typeof p === 'string' && p.trim()) toolDeliverablePaths.push(p)
+            }
+          }
+          const rawCallId = String(ev.callId)
+          const normalizedName = normalizeHubToolName(ev.name ?? 'cli_tool')
+          let entry = allToolCallsInTurn.get(rawCallId)
+          if (!entry) {
+            const emittedId = allocateUniqueCallId(rawCallId)
+            const attempt = ensureLive()
+            attempt.pushToolCall(emittedId, normalizedName, '{}')
+            entry = { emittedId, name: normalizedName, committed: false, finished: false }
+            allToolCallsInTurn.set(rawCallId, entry)
+          }
+          if (entry.finished) return
+          entry.finished = true
+
+          if (live && !live.ended && live.pendingToolCalls.length > 0) {
+            bufferedResults.push({ callId: entry.emittedId, output: ev.output, isError: ev.isError })
+            // Only flush the live tool-calls message once ALL pending tool calls in
+            // this batch have finished (prevents nested tools like MiniMax PTC
+            // `run_code` -> `glob`/`read`/`grep` from closing a step while the outer
+            // tool call is still unresolved).
+            const pendingIds = new Set(live.pendingToolCalls.map(tc => String(tc.id)))
+            let anyStillRunning = false
+            for (const item of allToolCallsInTurn.values()) {
+              if (pendingIds.has(item.emittedId) && !item.finished) {
+                anyStillRunning = true
+                break
+              }
+            }
+            if (!anyStillRunning) {
+              flushToolCallsMessage()
+            }
+          } else if (entry.committed) {
+            appendToolResultRecord({ callId: entry.emittedId, output: ev.output, isError: ev.isError })
+          }
+          return
+        }
+
+        if (ev.type === 'usage') {
+          if (typeof ev.creditsUsed === 'number' && Number.isFinite(ev.creditsUsed) && ev.creditsUsed > 0) {
+            turnCreditsUsed = Number((turnCreditsUsed + ev.creditsUsed).toFixed(4))
+          }
+          if ((ev.inputTokens || 0) > 0 || (ev.outputTokens || 0) > 0 || (ev.cacheReadTokens || 0) > 0 || (ev.cacheWriteTokens || 0) > 0) {
+            latestUsage = ev
+          }
+          return
+        }
+
+        if (ev.type === 'error') {
+          turnErrorMessage = ev.message || `${meta.name} failed`
+        }
+      },
+    })
+
+    // Flush any pending tool calls that never emitted a tool-end
+    if (live && !live.ended && live.pendingToolCalls.length > 0) {
+      flushToolCallsMessage()
+    }
+    for (const entry of allToolCallsInTurn.values()) {
+      if (entry.committed && !entry.finished) {
+        entry.finished = true
+        appendToolResultRecord({ callId: entry.emittedId, output: '(completed)', isError: false })
+      }
+    }
+
+    if (turnErrorMessage && (!live || !live.started)) {
+      throw new LlmError(turnErrorMessage, 'UNKNOWN')
+    }
+
+    if (live && !live.ended) {
+      if (latestUsage) live.pushUsage(latestUsage)
+      live.commit(agent.session, 'stop')
+    } else if (turnErrorMessage) {
+      throw new LlmError(turnErrorMessage, 'UNKNOWN')
+    } else if (!emittedToolResults && (!live || !live.started)) {
+      // Ensure at least a brief acknowledgement if CLI exited 0 silently
+      const fallback = ensureLive()
+      fallback.pushTextDelta(`(${meta.name} 已完成执行，未返回额外文本输出)`)
+      fallback.commit(agent.session, 'stop')
+    }
+
+    // Emit native DSH `deliverables/presented` card for files created/modified during this turn
+    try {
+      const textPaths = extractCandidatePathsFromText(assistantTextBuffer, cwd)
+      const presentedFiles = collectTurnDeliverables({
+        toolPaths: toolDeliverablePaths,
+        textPaths,
+        existedBefore,
+        cwd,
+        turnStartedAt,
+        agentName: meta.name,
+      })
+      if (presentedFiles.length > 0) {
+        agent.session.append('deliverables/presented', {
+          turn,
+          callId: brandString(`cli-present:${turn}`),
+          files: presentedFiles,
+        })
+      }
+    } catch (err) {
+      ctx.logger?.warn?.(`cli-agents: failed to present deliverables: ${String(err)}`)
+    }
+
+    // Real-time credit delta measurement & live quota refresh right after turn completion
+    if (rpcService && typeof rpcService.quotas === 'function') {
+      if (runtime === 'minimax' && turnCreditsUsed <= 0 && typeof preCreditsRemaining === 'number') {
+        try {
+          const fresh = await Promise.race([
+            rpcService.quotas(true),
+            new Promise(resolve => setTimeout(() => resolve(null), 4000)),
+          ])
+          const postCard = fresh?.runtimes?.find?.(r => r.runtime === 'minimax')
+          if (typeof postCard?.creditsRemaining === 'number' && postCard.creditsRemaining < preCreditsRemaining) {
+            turnCreditsUsed = Number((preCreditsRemaining - postCard.creditsRemaining).toFixed(4))
+          }
+        } catch { /* non-fatal */ }
+      } else {
+        // Non-blocking refresh so quota pill & remaining credits stay fresh
+        void rpcService.quotas(true).catch(() => {})
+      }
+    }
+
+    if (turnCreditsUsed > 0) {
+      try {
+        appendPluginRecord(agent.session, CREDITS_RECORD_TYPE, {
+          runtime,
+          provider,
+          model: selectedModel,
+          creditsUsed: turnCreditsUsed,
+        })
+      } catch (err) {
+        ctx.logger?.warn?.(`cli-agents: failed to record turn credits: ${String(err)}`)
+      }
+    }
+
+    closeStep()
+  } catch (error) {
+    if (signal?.aborted) {
+      live?.commitInterrupted(agent.session)
+      closeStep()
+      throw error
+    }
+    if (live && !live.ended) {
+      if (live.started) live.commitInterrupted(agent.session)
+      else live.abandon()
+    }
+    closeStep()
+    if (error instanceof LlmError) throw error
+    throw new LlmError(
+      error instanceof Error ? error.message : String(error),
+      'UNKNOWN',
+      { cause: error },
+    )
+  } finally {
+    if (turnHubScope) {
+      try { turnHubScope.dispose() } catch { /* ignore */ }
+    }
+  }
+}
