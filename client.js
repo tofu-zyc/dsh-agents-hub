@@ -785,7 +785,9 @@ window.__ModuleLoader__.load({
       const load = async (force = false) => {
         if (!force && syncFromAccountUi() && state.status === 'ready') return
         if (inflight && !force) return inflight
-        const remoteAccount = typeof ctx.get === 'function' ? ctx.get('remote.account') : undefined
+        const remoteAccount = typeof ctx.get === 'function'
+          ? (ctx.get('remote:account') ?? ctx.get('remote.account'))
+          : undefined
         const accountUi = typeof ctx.get === 'function' ? ctx.get('accountUi') : undefined
         if (!remoteAccount || typeof remoteAccount.getBalance !== 'function') {
           syncFromAccountUi()
@@ -1650,7 +1652,9 @@ window.__ModuleLoader__.load({
         if (inflight) return inflight
         const promise = (async () => {
           try {
-            const remotePresets = typeof ctx.get === 'function' ? ctx.get('remote.agentPresets') : undefined
+            const remotePresets = typeof ctx.get === 'function'
+              ? (ctx.get('remote:agentPresets') ?? ctx.get('remote.agentPresets'))
+              : undefined
             let resp
             if (remotePresets && typeof remotePresets.list === 'function') {
               resp = await remotePresets.list()
@@ -1674,7 +1678,9 @@ window.__ModuleLoader__.load({
       const selectPreset = async (sessionId, presetId) => {
         if (!sessionId || !presetId) return { ok: true }
         try {
-          const remotePresets = typeof ctx.get === 'function' ? ctx.get('remote.agentPresets') : undefined
+          const remotePresets = typeof ctx.get === 'function'
+            ? (ctx.get('remote:agentPresets') ?? ctx.get('remote.agentPresets'))
+            : undefined
           if (remotePresets && typeof remotePresets.select === 'function') {
             return await remotePresets.select(sessionId, presetId)
           }

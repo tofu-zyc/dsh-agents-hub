@@ -578,3 +578,108 @@ test('dsh-agents-hub keeps global outermost agent/pre-step after same-id agent d
     if (typeof cleanup === 'function') cleanup()
   }
 })
+
+test('client.js resolves remote:account and remote:agentPresets colon keys first with dot fallback', async () => {
+  const src = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  const ReactMock = {
+    createElement: (...args) => ({ args }),
+    Fragment: Symbol('Fragment'),
+    useState: (v) => [v, () => {}],
+    useMemo: (fn) => fn(),
+    useCallback: (fn) => fn,
+    useEffect() {},
+    useLayoutEffect() {},
+    useRef: (v) => ({ current: v }),
+    useSyncExternalStore: (_sub, get) => get(),
+  }
+
+  for (const mode of ['colon-only', 'dot-only']) {
+    let loadedDef = null
+    const sandbox = {
+      window: { __ModuleLoader__: { load(def) { loadedDef = def } } },
+      document: {
+        visibilityState: 'hidden',
+        head: { appendChild() {} },
+        body: {},
+        createElement: (tag) => ({ tag, dataset: {}, textContent: '', remove() {} }),
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      setTimeout: () => 1,
+      clearTimeout() {},
+      setInterval: () => 2,
+      clearInterval() {},
+      requestAnimationFrame(fn) { fn() },
+      Date, Math, Array, Object, Set, String, Number, Boolean, Promise, Error,
+    }
+    vm.runInNewContext(src, sandbox, { filename: 'client.js' })
+    const plugin = loadedDef.factory((mod) => {
+      if (mod === 'react') return ReactMock
+      if (mod === 'react-dom') return { createPortal: (node) => node }
+      throw new Error(`unexpected require: ${mod}`)
+    })
+
+    const calls = { balance: 0, presetList: 0, presetSelect: [] }
+    const sep = mode === 'colon-only' ? ':' : '.'
+    const services = {
+      [`remote${sep}account`]: {
+        getBalance: async () => {
+          calls.balance += 1
+          return { ok: true, value: { wallets: [{ currency: 'CNY', available: '12.34' }] } }
+        },
+      },
+      [`remote${sep}agentPresets`]: {
+        list: async () => {
+          calls.presetList += 1
+          return { ok: true, value: { presets: [{ id: 'standard', isDefault: true }, { id: 'chat' }] } }
+        },
+        select: async (sessionId, presetId) => {
+          calls.presetSelect.push([sessionId, presetId])
+          return { ok: true }
+        },
+      },
+    }
+
+    const registered = []
+    const disposers = []
+    const mockCtx = {
+      get: (key) => services[key],
+      slots: {
+        inject(_name, fn) { return fn() },
+        register(opts, comp) {
+          registered.push({ opts, comp })
+          return () => {}
+        },
+      },
+      sessions: {
+        list: { getSnapshot: () => ({ byId: {} }), subscribe: () => () => {} },
+        subagentAddress: () => undefined,
+      },
+      modelDirectories: {
+        directoryFor: () => ({
+          store: { getSnapshot: () => ({ status: 'ready', groups: [], current: null, pending: null, error: null }), subscribe: () => () => {} },
+          load: async () => {},
+          select: async () => ({ ok: true }),
+        }),
+      },
+      connection: { rpc: { call: async () => ({ ok: true, value: {} }) } },
+      effect(fn) { disposers.push(fn()) },
+      on() { return () => {} },
+      inject(_deps, fn) { fn(mockCtx) },
+    }
+
+    plugin.apply(mockCtx)
+    const heroInjected = registered[0].opts.inject('s1')
+    await heroInjected.balanceStore.load(true)
+    await heroInjected.presetStore.load()
+    const selectRes = await heroInjected.presetStore.selectPreset('s1', 'chat')
+
+    assert.equal(calls.balance, 1, `${mode}: balanceStore should resolve remote${sep}account`)
+    assert.equal(calls.presetList, 1, `${mode}: presetStore.load should resolve remote${sep}agentPresets`)
+    assert.deepEqual(calls.presetSelect, [['s1', 'chat']], `${mode}: presetStore.selectPreset should resolve remote${sep}agentPresets`)
+    assert.deepEqual(selectRes, { ok: true })
+    assert.equal(heroInjected.presetStore.getSnapshot().defaultId, 'standard')
+
+    for (const d of disposers) if (typeof d === 'function') d()
+  }
+})
