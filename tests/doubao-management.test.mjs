@@ -8,6 +8,7 @@ import { RUNTIME_IDS, parseDoubaoModels, runCliTurn, resolveRuntimeCommand } fro
 import { HubMcpServer } from '../hub-mcp.js'
 import { resolveRuntimePermission } from '../permissions.js'
 import { agentKeyFromProvider } from '../usage.js'
+import { parseDoubaoAuthStatus } from '../quota.js'
 import { actionsFor, changePackage, currentJob, packageInfo, startChange, updateArgs } from '../cli-manager.js'
 
 function temp(t) {
@@ -137,4 +138,14 @@ test('manager serializes actions and refreshes after error', async t => {
   assert.equal(currentJob().error,'failed')
   assert.ok(refreshed)
   assert.equal(currentJob().running,false)
+})
+
+test('parseDoubaoAuthStatus detects verified login, masks UID, and rejects unauthenticated output', () => {
+  const ok = parseDoubaoAuthStatus('登录成功，账号已通过验证\n用户 ID：3145072297390496\n设备 ID：2301702810120676\n')
+  assert.equal(ok.loggedIn, true)
+  assert.equal(ok.userId, '3145****0496')
+
+  assert.deepEqual(parseDoubaoAuthStatus('未登录，请先执行 doubao login'), { loggedIn: false, userId: null })
+  assert.deepEqual(parseDoubaoAuthStatus(''), { loggedIn: false, userId: null })
+  assert.deepEqual(parseDoubaoAuthStatus(null), { loggedIn: false, userId: null })
 })

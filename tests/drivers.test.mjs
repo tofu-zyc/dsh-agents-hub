@@ -19,6 +19,14 @@ import {
   parseKimiModelsOutput,
   parseKimiConfigToml,
   parseCodexModelsList,
+  mergeCodexContextWindows,
+  buildCodexWebSearchArgs,
+  formatCodexWebSearchOutput,
+  formatAnthropicServerToolResult,
+  createStreamJsonEventHandler,
+  resolveRuntimeCommand,
+  runCliTurn,
+  runZcodeAppServerTurn,
 } from '../drivers.js'
 
 test('unwrapWindowsCmdShim handles npm-style and pi-style shims', () => {
@@ -263,10 +271,310 @@ model = "qwen4-max"
   assert.deepEqual(kimiTomlModels[1].efforts.map(e => e.id), ['low', 'high', 'max'])
 
   const codexModels = parseCodexModelsList([
-    { id: 'gpt-6.3-astra', displayName: 'GPT-6.3-Astra', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'ultra' }], defaultReasoningEffort: 'low' },
+    { id: 'gpt-6.3-astra', displayName: 'GPT-6.3-Astra', context_window: 272000, supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'ultra' }], defaultReasoningEffort: 'low' },
     { id: 'gpt-reserve', visibility: 'hide' },
   ])
   assert.equal(codexModels.length, 1)
   assert.equal(codexModels[0].id, 'gpt-6.3-astra')
+  assert.equal(codexModels[0].contextWindow, 272000)
   assert.deepEqual(codexModels[0].efforts.map(e => e.id), ['low', 'ultra'])
+
+  const merged = mergeCodexContextWindows(
+    [{ id: 'gpt-6.3-astra', name: 'GPT-6.3-Astra' }, { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', contextWindow: 500000 }],
+    { 'gpt-6.3-astra': 272000, 'gpt-6.2-sol': 123456 },
+  )
+  assert.equal(merged[0].contextWindow, 272000)
+  assert.equal(merged[1].contextWindow, 500000)
+})
+
+test('buildCodexWebSearchArgs and formatCodexWebSearchOutput handle actions, results, and server-side search', () => {
+  assert.equal(buildCodexWebSearchArgs({ type: 'webSearch', query: '', action: null }).hasInfo, false)
+
+  const searchArgs = buildCodexWebSearchArgs({
+    type: 'webSearch',
+    query: 'dsh plugins',
+    action: { type: 'search', query: 'dsh plugins', queries: ['dsh plugins', 'deepseek harness'] },
+  })
+  assert.equal(searchArgs.hasInfo, true)
+  assert.equal(searchArgs.args.action, 'search')
+  assert.equal(searchArgs.args.query, 'dsh plugins')
+  assert.deepEqual(searchArgs.args.queries, ['dsh plugins', 'deepseek harness'])
+
+  const openPageOut = formatCodexWebSearchOutput({
+    type: 'webSearch',
+    query: '',
+    action: { type: 'openPage', url: 'https://example.com/docs' },
+    results: null,
+  })
+  assert.equal(openPageOut, 'Open page: https://example.com/docs (completed)')
+
+  const findInPageOut = formatCodexWebSearchOutput({
+    type: 'web_search',
+    query: '',
+    action: { type: 'find_in_page', url: 'https://example.com/docs', pattern: 'contextWindow' },
+    results: null,
+  })
+  assert.equal(findInPageOut, 'Find in page: "contextWindow" (https://example.com/docs) (completed)')
+
+  const resultsOut = formatCodexWebSearchOutput({
+    type: 'webSearch',
+    query: 'openai codex',
+    action: { type: 'search', query: 'openai codex' },
+    results: [
+      { title: 'Codex Docs', url: 'https://example.com/codex', snippet: 'CLI agent docs' },
+      { name: 'Release Notes', href: 'https://example.com/notes', summary: 'Latest changes' },
+    ],
+  })
+  assert.match(resultsOut, /Search: openai codex/)
+  assert.match(resultsOut, /1\. Codex Docs — https:\/\/example\.com\/codex/)
+  assert.match(resultsOut, /CLI agent docs/)
+  assert.match(resultsOut, /2\. Release Notes — https:\/\/example\.com\/notes/)
+})
+
+test('createCodexParser defers empty web_search start and emits populated query/results on completion', () => {
+  const events = []
+  const parser = createCodexParser(ev => events.push(ev))
+
+  parser.handle({ type: 'item.started', item: { id: 'ws-1', type: 'web_search', query: '', action: null } })
+  assert.equal(events.length, 0)
+
+  parser.handle({
+    type: 'item.completed',
+    item: {
+      id: 'ws-1',
+      type: 'web_search',
+      query: 'codex web search protocol',
+      action: { type: 'search', query: 'codex web search protocol' },
+      results: [{ title: 'Spec', url: 'https://example.com/spec', snippet: 'Item format' }],
+    },
+  })
+
+  assert.equal(events.length, 2)
+  assert.equal(events[0].type, 'tool-start')
+  assert.equal(events[0].name, 'codex_web_search')
+  assert.equal(JSON.parse(events[0].argumentsJson).query, 'codex web search protocol')
+  assert.equal(events[1].type, 'tool-end')
+  assert.equal(events[1].name, 'codex_web_search')
+  assert.equal(events[1].isError, false)
+  assert.match(events[1].output, /Search: codex web search protocol/)
+  assert.match(events[1].output, /Spec — https:\/\/example\.com\/spec/)
+})
+
+test('codex app-server defers empty webSearch item/started and emits populated item/completed', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cli-agents-codex-ws-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const mockCli = join(dir, 'mock-codex.cjs')
+  writeFileSync(mockCli, String.raw`
+    const { createInterface } = require('node:readline')
+    const send = obj => console.log(JSON.stringify(obj))
+    createInterface({ input: process.stdin }).on('line', line => {
+      if (!line.trim()) return
+      const msg = JSON.parse(line)
+      if (msg.method === 'initialize') {
+        send({ id: msg.id, result: { userAgent: 'mock/0.1' } })
+      } else if (msg.method === 'thread/start') {
+        send({ id: msg.id, result: { thread: { id: 'thr-ws-1' } } })
+      } else if (msg.method === 'turn/start') {
+        send({ id: msg.id, result: { turn: { id: 'turn-ws-1' } } })
+        send({ method: 'item/started', params: { item: { id: 'ws-app-1', type: 'webSearch', query: '', action: null } } })
+        send({ method: 'item/completed', params: { item: {
+          id: 'ws-app-1',
+          type: 'webSearch',
+          query: 'codex app-server',
+          action: { type: 'search', query: 'codex app-server', queries: ['codex app-server'] },
+          results: [{ title: 'App Server', url: 'https://example.com/app-server', snippet: 'JSON-RPC protocol' }],
+        } } })
+        send({ method: 'turn/completed', params: { turn: { id: 'turn-ws-1', status: 'completed' } } })
+      }
+    })
+  `)
+
+  const events = []
+  await runCliTurn({
+    runtime: 'codex',
+    command: mockCli,
+    cwd: dir,
+    prompt: 'search please',
+    signal: AbortSignal.timeout(8000),
+    onEvent: ev => events.push(ev),
+  })
+
+  const starts = events.filter(e => e.type === 'tool-start')
+  const ends = events.filter(e => e.type === 'tool-end')
+  assert.equal(starts.length, 1)
+  assert.equal(starts[0].name, 'codex_web_search')
+  assert.equal(JSON.parse(starts[0].argumentsJson).query, 'codex app-server')
+  assert.equal(ends.length, 1)
+  assert.equal(ends[0].name, 'codex_web_search')
+  assert.equal(ends[0].isError, false)
+  assert.match(ends[0].output, /App Server — https:\/\/example\.com\/app-server/)
+})
+
+test('createKimiAcpUpdateHandler ignores empty intermediate rawInput and falls back from empty rawOutput to content', () => {
+  const events = []
+  const handler = createKimiAcpUpdateHandler(ev => events.push(ev))
+
+  handler.handle({ sessionUpdate: 'tool_call', toolCallId: 'acp-1', title: 'search', rawInput: {} })
+  handler.handle({ sessionUpdate: 'tool_call_update', toolCallId: 'acp-1', status: 'in_progress', rawInput: {} })
+  handler.handle({ sessionUpdate: 'tool_call_update', toolCallId: 'acp-1', status: 'in_progress', rawInput: '   ' })
+  assert.equal(events.length, 0)
+
+  handler.handle({ sessionUpdate: 'tool_call_update', toolCallId: 'acp-1', status: 'in_progress', rawInput: { query: 'hello' } })
+  assert.equal(events.length, 1)
+  assert.equal(events[0].type, 'tool-start')
+  assert.deepEqual(JSON.parse(events[0].argumentsJson), { query: 'hello' })
+
+  handler.handle({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'acp-1',
+    status: 'completed',
+    rawOutput: {},
+    content: [
+      { type: 'content', content: { type: 'text', text: 'real output' } },
+      { type: 'diff', path: 'src/a.js', newText: 'const x = 1' },
+    ],
+  })
+  assert.equal(events.length, 2)
+  assert.equal(events[1].type, 'tool-end')
+  assert.match(events[1].output, /real output/)
+  assert.match(events[1].output, /diff: src\/a\.js/)
+})
+
+test('createStreamJsonEventHandler handles Anthropic server_tool_use, web_search_tool_result, and web_fetch_tool_result', () => {
+  const events = []
+  const handler = createStreamJsonEventHandler(ev => events.push(ev))
+
+  handler.handle({
+    type: 'assistant',
+    message: {
+      content: [
+        { type: 'server_tool_use', id: 'srv-ws-1', name: 'web_search', input: { query: 'dsh plugin' } },
+        {
+          type: 'web_search_tool_result',
+          tool_use_id: 'srv-ws-1',
+          content: [{ title: 'DSH Docs', url: 'https://example.com/dsh', page_age: '2d ago', snippet: 'Guide' }],
+        },
+        { type: 'server_tool_use', id: 'srv-ws-2', name: 'web_search', input: { query: 'fail case' } },
+        {
+          type: 'web_search_tool_result',
+          tool_use_id: 'srv-ws-2',
+          content: { type: 'web_search_tool_result_error', error_code: 'too_many_requests' },
+        },
+        { type: 'server_tool_use', id: 'srv-wf-1', name: 'web_fetch', input: { url: 'https://example.com/page' } },
+        {
+          type: 'web_fetch_tool_result',
+          tool_use_id: 'srv-wf-1',
+          content: { url: 'https://example.com/page', content: { title: 'Page Title', source: { data: 'Page body text' } } },
+        },
+      ],
+    },
+  })
+
+  assert.equal(events[0].type, 'tool-start')
+  assert.equal(events[0].name, 'web_search')
+  assert.equal(JSON.parse(events[0].argumentsJson).query, 'dsh plugin')
+  assert.equal(events[1].type, 'tool-end')
+  assert.equal(events[1].isError, false)
+  assert.match(events[1].output, /DSH Docs \(2d ago\) — https:\/\/example\.com\/dsh/)
+
+  assert.equal(events[3].type, 'tool-end')
+  assert.equal(events[3].isError, true)
+  assert.equal(events[3].output, 'too_many_requests')
+
+  assert.equal(events[5].type, 'tool-end')
+  assert.equal(events[5].isError, false)
+  assert.match(events[5].output, /Page Title — https:\/\/example\.com\/page/)
+  assert.match(events[5].output, /Page body text/)
+
+  assert.equal(formatAnthropicServerToolResult({
+    type: 'web_fetch_tool_result',
+    content: { type: 'web_fetch_tool_result_error', error_code: 'url_not_accessible' },
+  }).isError, true)
+})
+
+test('codex app-server maps imageView, imageGeneration, and collabAgentToolCall items', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cli-agents-codex-items-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const mockCli = join(dir, 'mock-codex-items.cjs')
+  writeFileSync(mockCli, String.raw`
+    const { createInterface } = require('node:readline')
+    const send = obj => console.log(JSON.stringify(obj))
+    createInterface({ input: process.stdin }).on('line', line => {
+      if (!line.trim()) return
+      const msg = JSON.parse(line)
+      if (msg.method === 'initialize') {
+        send({ id: msg.id, result: { userAgent: 'mock/0.1' } })
+      } else if (msg.method === 'thread/start') {
+        send({ id: msg.id, result: { thread: { id: 'thr-it-1' } } })
+      } else if (msg.method === 'turn/start') {
+        send({ id: msg.id, result: { turn: { id: 'turn-it-1' } } })
+        send({ method: 'item/completed', params: { item: { id: 'iv-1', type: 'imageView', path: 'C:/tmp/a.png' } } })
+        send({ method: 'item/started', params: { item: { id: 'ig-1', type: 'imageGeneration', status: 'in_progress' } } })
+        send({ method: 'item/completed', params: { item: { id: 'ig-1', type: 'imageGeneration', status: 'completed', revisedPrompt: 'a cute cat' } } })
+        send({ method: 'item/started', params: { item: { id: 'co-1', type: 'collabAgentToolCall', tool: 'spawnAgent', prompt: 'run tests', model: 'gpt-6' } } })
+        send({ method: 'item/completed', params: { item: { id: 'co-1', type: 'collabAgentToolCall', tool: 'spawnAgent', status: 'completed', agentsStates: { 'agent-1': { status: 'completed' } } } } })
+        send({ method: 'turn/completed', params: { turn: { id: 'turn-it-1', status: 'completed' } } })
+      }
+    })
+  `)
+
+  const events = []
+  await runCliTurn({
+    runtime: 'codex',
+    command: mockCli,
+    cwd: dir,
+    prompt: 'items',
+    signal: AbortSignal.timeout(8000),
+    onEvent: ev => events.push(ev),
+  })
+
+  const ends = events.filter(e => e.type === 'tool-end')
+  assert.deepEqual(ends.map(e => e.name), ['codex_view_image', 'codex_image_gen', 'codex_collab'])
+  assert.match(ends[0].output, /C:\/tmp\/a\.png/)
+  assert.match(ends[1].output, /a cute cat/)
+  assert.match(ends[2].output, /Collab: spawnAgent/)
+  assert.match(ends[2].output, /agent-1: completed/)
+})
+
+test('runZcodeAppServerTurn defers empty tool.updated until real input arrives', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cli-agents-zcode-tool-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const mockCli = join(dir, 'mock-zcode.cjs')
+  writeFileSync(mockCli, String.raw`
+    const { createInterface } = require('node:readline')
+    const send = obj => console.log(JSON.stringify(obj))
+    createInterface({ input: process.stdin }).on('line', line => {
+      if (!line.trim()) return
+      const msg = JSON.parse(line)
+      if (msg.method === 'initialize') {
+        send({ id: msg.id, result: { ok: true } })
+      } else if (msg.method === 'session/create') {
+        send({ id: msg.id, result: { session: { sessionId: 'z-1' } } })
+      } else if (msg.method === 'session/subscribe') {
+        send({ id: msg.id, result: { ok: true } })
+      } else if (msg.method === 'session/send') {
+        send({ id: msg.id, result: { ok: true } })
+        send({ method: 'session/event', params: { type: 'tool.updated', payload: { toolCallId: 'zt-1', toolName: 'search', status: 'pending', input: {} } } })
+        send({ method: 'session/event', params: { type: 'tool.updated', payload: { toolCallId: 'zt-1', toolName: 'search', status: 'running', input: { query: 'zcode docs' } } } })
+        send({ method: 'session/event', params: { type: 'tool.updated', payload: { toolCallId: 'zt-1', toolName: 'search', status: 'completed', result: { output: 'found 3 results' } } } })
+        send({ method: 'session/event', params: { type: 'turn.completed', payload: { response: 'done' } } })
+      }
+    })
+  `)
+
+  const events = []
+  await runZcodeAppServerTurn({
+    resolved: resolveRuntimeCommand('zcode', mockCli),
+    prompt: 'hi',
+    cwd: dir,
+    signal: AbortSignal.timeout(8000),
+    onEvent: ev => events.push(ev),
+  })
+
+  const starts = events.filter(e => e.type === 'tool-start')
+  const ends = events.filter(e => e.type === 'tool-end')
+  assert.equal(starts.length, 1)
+  assert.deepEqual(JSON.parse(starts[0].argumentsJson), { query: 'zcode docs' })
+  assert.equal(ends.length, 1)
+  assert.match(ends[0].output, /found 3 results/)
 })

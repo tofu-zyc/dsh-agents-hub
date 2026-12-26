@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import vm from 'node:vm'
 import { join, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { registerHooks } from 'node:module'
 import {
   normalizeResetTime,
   parseAgyUsage,
@@ -19,6 +20,30 @@ import {
 } from '../usage.js'
 
 const pluginDir = join(dirname(fileURLToPath(import.meta.url)), '..')
+const dshAlphaNm = join(pluginDir, '..', '.dsh-runtime', 'alpha', 'node_modules', '@deepseek-ai', 'dsh', 'node_modules')
+if (existsSync(dshAlphaNm)) {
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      try {
+        return nextResolve(specifier, context)
+      } catch (err) {
+        if (specifier.startsWith('@deepseek-ai/')) {
+          const [scope, pkg, ...rest] = specifier.split('/')
+          const pkgDir = join(dshAlphaNm, scope, pkg)
+          const pkgJsonPath = join(pkgDir, 'package.json')
+          if (existsSync(pkgJsonPath)) {
+            const pkgJson = JSON.parse(readFileSync(pkgJsonPath, 'utf8'))
+            const sub = rest.length > 0 ? `./${rest.join('/')}` : '.'
+            const exp = pkgJson.exports?.[sub]
+            const target = typeof exp === 'string' ? exp : (exp?.default ?? exp?.import ?? pkgJson.main ?? 'lib/index.js')
+            return { url: pathToFileURL(join(pkgDir, target)).href, shortCircuit: true }
+          }
+        }
+        throw err
+      }
+    },
+  })
+}
 
 test('parseCodexRateLimits extracts plan, 5h/7d remaining percentages, and reset ISO times', () => {
   const card = parseCodexRateLimits({
@@ -428,5 +453,79 @@ test('createUsageProjection and UsageLedger track per-session and persistent cro
     assert.equal(cleared.agents.length, 0)
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('CliVirtualLlmAdapter.resolveModel always includes context.contextWindow', async () => {
+  const { CliVirtualLlmAdapter } = await import('../index.js')
+  const codexAdapter = new CliVirtualLlmAdapter('codex', () => ({ command: 'codex', models: [] }))
+  codexAdapter.discoveredById.set('gpt-6.3-astra', { id: 'gpt-6.3-astra', name: 'GPT-6.3-Astra', contextWindow: 272_000, efforts: [] })
+  const codexInfo = await codexAdapter.resolveModel('cli-codex', 'gpt-6.3-astra')
+  assert.equal(codexInfo.context?.contextWindow, 272_000)
+
+  const codexDefault = await codexAdapter.resolveModel('cli-codex', 'default')
+  assert.ok(Number.isInteger(codexDefault.context?.contextWindow) && codexDefault.context.contextWindow > 0)
+
+  const doubaoAdapter = new CliVirtualLlmAdapter('doubao', () => ({ command: 'doubao', models: [] }))
+  const doubaoDefault = await doubaoAdapter.resolveModel('cli-doubao', 'default')
+  assert.ok(Number.isInteger(doubaoDefault.context?.contextWindow) && doubaoDefault.context.contextWindow > 0)
+})
+
+test('dsh-agents-hub keeps global outermost agent/pre-step after same-id agent disposal', async () => {
+  const { apply } = await import('../index.js')
+  const listeners = new Map()
+  const effects = []
+  const register = (event, fn, opts = {}) => {
+    const arr = listeners.get(event) ?? []
+    const entry = { fn, opts }
+    if (opts.prepend) arr.unshift(entry)
+    else arr.push(entry)
+    listeners.set(event, arr)
+    return () => {
+      const idx = arr.indexOf(entry)
+      if (idx >= 0) arr.splice(idx, 1)
+    }
+  }
+  const fakeCtx = {
+    root: { provide() {} },
+    provide() {},
+    on: register,
+    effect(fn) { effects.push(fn()) },
+    inject() {},
+    get() { return undefined },
+    logger: { warn() {}, info() {}, debug() {} },
+    sessionProjections: { register: async () => ({ stateOf: () => ({ sessions: {}, activeRuntime: null }) }) },
+    llm: { registerAdapter: () => () => {} },
+    agents: { values: () => [], get: () => undefined },
+  }
+  fakeCtx.root.reflect = { provide() {}, get() { return undefined } }
+  fakeCtx.reflect = fakeCtx.root.reflect
+  await apply(fakeCtx, { codex: { enabled: false }, doubao: { enabled: false } })
+
+  // Simulate preset child mounting a prepended pre-step hook right before agent/created
+  const presetOrder = []
+  const presetHook = async (_ev, next) => { presetOrder.push('preset'); return next() }
+  register('agent/pre-step', presetHook, { prepend: true })
+  const agent1 = { id: 'same-session', session: { header: {}, archived: false } }
+  const agent2 = { id: 'same-session', session: { header: {}, archived: false } }
+  for (const l of [...(listeners.get('agent/created') ?? [])]) l.fn({ agent: agent2 })
+  for (const l of [...(listeners.get('agent/disposed') ?? [])]) l.fn({ agent: agent1 })
+
+  const preStepListeners = listeners.get('agent/pre-step') ?? []
+  assert.ok(preStepListeners.length >= 2)
+  assert.equal(preStepListeners[0].opts.global, true)
+  assert.notEqual(preStepListeners[0].fn, presetHook)
+
+  // Verify the outermost pre-step is our handler (intercepts before presetHook)
+  const decision = await preStepListeners[0].fn(
+    { agent: agent2, messages: [], turn: 1, step: 1, signal: new AbortController().signal, modelSelection: { provider: 'cli-codex', model: 'gpt-6.3-astra' } },
+    () => { presetOrder.push('inner'); return { kind: 'enter', messages: [] } },
+  ).catch((err) => err)
+  // Either intercepted (because runtime disabled throws UNSUPPORTED_OPTION before presetHook runs)
+  assert.ok(decision instanceof Error)
+  assert.equal(presetOrder.length, 0)
+
+  for (const cleanup of effects) {
+    if (typeof cleanup === 'function') cleanup()
   }
 })

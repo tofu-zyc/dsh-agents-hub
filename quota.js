@@ -975,6 +975,88 @@ export async function fetchOpenCodeQuota(command = 'opencode', timeoutMs = 6_000
   }
 }
 
+function maskAccountId(id) {
+  if (typeof id !== 'string') return null
+  const trimmed = id.trim()
+  if (!trimmed) return null
+  if (trimmed.length >= 8) {
+    return `${trimmed.slice(0, 4)}****${trimmed.slice(-4)}`
+  }
+  return trimmed
+}
+
+/** Parse `doubao auth status` stdout into `{ loggedIn, userId }`. */
+export function parseDoubaoAuthStatus(stdout) {
+  if (typeof stdout !== 'string' || !stdout.trim()) {
+    return { loggedIn: false, userId: null }
+  }
+  const text = stdout.trim()
+  if (/未登录|未通过验证|请先登录|not logged in|login required|unauthorized/i.test(text)) {
+    return { loggedIn: false, userId: null }
+  }
+  const uidMatch = /(?:用户\s*ID|user[_\s]*id)[：:]\s*([^\s]+)/i.exec(text)
+  const userId = uidMatch ? maskAccountId(uidMatch[1]) : null
+  const explicitlyAuthed = /登录成功|已通过验证|已登录|logged in|authenticated|用户\s*ID|user[_\s]*id/i.test(text)
+  return {
+    loggedIn: explicitlyAuthed || text.length > 0,
+    userId,
+  }
+}
+
+export async function fetchDoubaoQuota(command = 'doubao', timeoutMs = 12_000) {
+  const meta = RUNTIME_META.doubao
+  const resolved = resolveRuntimeCommand('doubao', command)
+  if (!resolved) {
+    return {
+      runtime: 'doubao',
+      providerId: meta?.providerId ?? 'cli-doubao',
+      name: meta?.name ?? '豆包',
+      billingType: 'subscription',
+      status: 'unavailable',
+      plan: null,
+      windows: [],
+      credits: null,
+      billingUrl: 'https://www.doubao.com',
+      billingLabel: '前往豆包官网',
+      note: '未检测到豆包 CLI（可在上方一键安装 @bytedance/doubao-cli）。',
+      updatedAt: Date.now(),
+    }
+  }
+  const out = await runQuickCommand(resolved.command, [...resolved.prefixArgs, 'auth', 'status'], { timeoutMs }).catch(() => null)
+  const auth = parseDoubaoAuthStatus(out)
+  if (auth.loggedIn) {
+    const uidPart = auth.userId ? `（UID ${auth.userId}）` : ''
+    return {
+      runtime: 'doubao',
+      providerId: meta?.providerId ?? 'cli-doubao',
+      name: meta?.name ?? '豆包',
+      billingType: 'subscription',
+      status: 'ok',
+      plan: '已登录',
+      windows: [],
+      credits: null,
+      billingUrl: 'https://www.doubao.com',
+      billingLabel: '前往豆包官网',
+      note: `已通过豆包账号验证${uidPart}。豆包 CLI 暂未开放剩余额度 / 用量查询接口，因此仅展示登录状态。`,
+      updatedAt: Date.now(),
+    }
+  }
+  return {
+    runtime: 'doubao',
+    providerId: meta?.providerId ?? 'cli-doubao',
+    name: meta?.name ?? '豆包',
+    billingType: 'subscription',
+    status: 'unavailable',
+    plan: null,
+    windows: [],
+    credits: null,
+    billingUrl: 'https://www.doubao.com',
+    billingLabel: '前往豆包官网',
+    note: '未确认豆包登录状态，请在终端执行 doubao login 后点击刷新。',
+    updatedAt: Date.now(),
+  }
+}
+
 /**
  * Fetch live quota cards for all enabled CLI runtimes in parallel.
  *
@@ -994,16 +1076,7 @@ export async function fetchAllQuotas({ enabledRuntimes, getCommand }) {
       if (runtime === 'qoder') return await fetchQoderQuota(getCommand('qoder'))
       if (runtime === 'zcode') return await fetchZcodeQuota(getCommand('zcode'))
       if (runtime === 'claude') return await fetchClaudeQuota(getCommand('claude'))
-      if (runtime === 'doubao') {
-        const resolved = resolveRuntimeCommand(runtime, getCommand(runtime))
-        const auth = resolved && await runQuickCommand(resolved.command, [...resolved.prefixArgs, 'auth', 'status'], { timeoutMs: 8000 })
-        return {
-          runtime, name: '豆包', providerId: 'cli-doubao', billingType: 'subscription',
-          status: auth != null ? 'ok' : 'unavailable', plan: auth != null ? '已登录' : null,
-          windows: [], credits: null, updatedAt: Date.now(),
-          note: !resolved ? '未检测到豆包 CLI' : auth != null ? '豆包 CLI 未提供剩余额度。' : '未确认登录状态，请在终端运行 doubao login 后重新扫描。',
-        }
-      }
+      if (runtime === 'doubao') return await fetchDoubaoQuota(getCommand('doubao'))
       if (runtime === 'opencode') return await fetchOpenCodeQuota(getCommand('opencode'))
       return null
     } catch (err) {

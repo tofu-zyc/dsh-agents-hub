@@ -18,6 +18,7 @@ import {
   RUNTIME_IDS,
   RUNTIME_META,
   discoverModels,
+  readCodexModelContextWindows,
   readMinimaxLocalAdvisor,
   resolveRuntimeCommand,
 } from './drivers.js'
@@ -350,7 +351,7 @@ Object.defineProperty(CliAgentsService.prototype, '@deepseek-ai/dsh-typert-proto
  * Advertises live CLI models and reasoning efforts in DSH's native Model Picker.
  * Direct `stream()` calls are rejected because turns are driven through `agent/pre-step`.
  */
-class CliVirtualLlmAdapter extends LlmAdapter {
+export class CliVirtualLlmAdapter extends LlmAdapter {
   constructor(runtime, getRuntimeConfig) {
     super()
     this.runtime = runtime
@@ -360,6 +361,8 @@ class CliVirtualLlmAdapter extends LlmAdapter {
     this.cache = null
     this.cacheTime = 0
     this.inflight = null
+    this.codexContextCache = null
+    this.codexContextCacheTime = 0
   }
 
   providerInfo(provider) {
@@ -402,10 +405,28 @@ class CliVirtualLlmAdapter extends LlmAdapter {
     const found = this.discoveredById.get(model)
     const efforts = found?.efforts ?? this.meta.efforts ?? []
     const defaultEffort = found?.defaultEffort
+    let contextWindow = typeof found?.contextWindow === 'number' && Number.isFinite(found.contextWindow) && found.contextWindow > 0
+      ? Math.trunc(found.contextWindow)
+      : undefined
+    if (!contextWindow && this.runtime === 'codex' && model && model !== DEFAULT_MODEL_ID) {
+      const now = Date.now()
+      if (!this.codexContextCache || now - this.codexContextCacheTime > 60_000) {
+        this.codexContextCache = readCodexModelContextWindows()
+        this.codexContextCacheTime = now
+      }
+      const cachedCtx = this.codexContextCache?.[model]
+      if (typeof cachedCtx === 'number' && Number.isFinite(cachedCtx) && cachedCtx > 0) {
+        contextWindow = Math.trunc(cachedCtx)
+      }
+    }
+    if (!contextWindow) {
+      contextWindow = this.meta.defaultContextWindow ?? 200_000
+    }
     const info = {
       provider,
       id: model,
       name: found?.name ?? (model === DEFAULT_MODEL_ID ? `${this.meta.name} 默认模型` : model),
+      context: { contextWindow },
       ...(efforts.length > 0 ? {
         reasoning: {
           efforts,
@@ -950,53 +971,39 @@ export async function apply(ctx, config) {
     return { kind: 'enter', messages: [] }
   }
 
-  // 4. Mount an outermost `agent/pre-step` interceptor per Agent AFTER preset setup
-  //    completes (`agent/created` / `agent-preset/selected`).
-  //    Why per-agent instead of only at plugin boot?
-  //    Preset child plugins like `time-context` mount during each agent's setup
-  //    and call `ctx.on('agent/pre-step', ..., { prepend: true })` AFTER startup;
-  //    re-prepending inside `agent/created` guarantees we sit strictly outermost
-  //    before `time-context` and every other preset hook, preventing injected
-  //    context messages from re-entering `ReactLoopAgent.step()` after a CLI turn.
-  const perAgentDisposers = new Map()
-  const attachOutermostPreStep = (agent) => {
-    if (!agent?.id) return
-    const prev = perAgentDisposers.get(agent.id)
-    if (prev) {
-      try { prev() } catch { /* ignore */ }
+  // 4. Maintain a single global outermost `agent/pre-step` interceptor.
+  //    Why global + re-prepend instead of a per-agent Map keyed by `agent.id`?
+  //    - Re-prepending after `agent/created` / `agent-preset/selected` keeps us
+  //      strictly outermost before preset child hooks like `time-context` and
+  //      `compaction-basic`, preventing them from running on CLI-routed turns.
+  //    - A single global listener avoids the same-id replacement race where an
+  //      old agent's `agent/disposed` deletes the new agent's interceptor!
+  let disposeGlobalPreStep = null
+  const ensureOutermostPreStep = () => {
+    if (disposed) return
+    if (disposeGlobalPreStep) {
+      try { disposeGlobalPreStep() } catch { /* ignore */ }
+      disposeGlobalPreStep = null
     }
-    const dispose = ctx.on('agent/pre-step', async (ev, next) => {
-      if (ev.agent !== agent) return next()
-      return handleCliPreStep(ev, next)
-    }, { prepend: true })
-    perAgentDisposers.set(agent.id, dispose)
+    disposeGlobalPreStep = ctx.on('agent/pre-step', (ev, next) => handleCliPreStep(ev, next), {
+      prepend: true,
+      global: true,
+    })
   }
 
   ctx.effect(() => () => {
-    for (const dispose of perAgentDisposers.values()) {
-      try { dispose() } catch { /* ignore */ }
+    if (disposeGlobalPreStep) {
+      try { disposeGlobalPreStep() } catch { /* ignore */ }
+      disposeGlobalPreStep = null
     }
-    perAgentDisposers.clear()
   })
 
-  // Attach to any already-existing agents at plugin activation time
-  if (typeof ctx.agents?.values === 'function') {
-    for (const agent of ctx.agents.values()) attachOutermostPreStep(agent)
-  }
+  ensureOutermostPreStep()
 
   ctx.on('agent/created', ({ agent }) => {
     syncModelForCliPreset(agent)
-    attachOutermostPreStep(agent)
-  })
-
-  ctx.on('agent/disposed', ({ agent }) => {
-    if (!agent?.id) return
-    const dispose = perAgentDisposers.get(agent.id)
-    if (dispose) {
-      perAgentDisposers.delete(agent.id)
-      try { dispose() } catch { /* ignore */ }
-    }
-  })
+    ensureOutermostPreStep()
+  }, { global: true })
 
   ctx.on('session/event', (session, event) => {
     if (event.type === 'assistant/message') {
@@ -1012,10 +1019,9 @@ export async function apply(ctx, config) {
     if (agent) {
       syncModelForCliPreset(agent)
       // Re-prepend after the newly selected preset finishes mounting its child plugins
-      attachOutermostPreStep(agent)
+      ensureOutermostPreStep()
       setImmediate(() => {
-        const current = ctx.agents.get(session.id)
-        if (current) attachOutermostPreStep(current)
+        if (!disposed) ensureOutermostPreStep()
       })
     }
   })

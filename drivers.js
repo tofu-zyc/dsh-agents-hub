@@ -40,6 +40,7 @@ export const RUNTIME_META = {
     providerName: 'Codex CLI',
     description: 'OpenAI Codex 原生 CLI（多轮续聊 + 工具流式展示）',
     defaultCommand: 'codex',
+    defaultContextWindow: 272_000,
     order: 20,
     efforts: [
       { id: 'low', name: 'Low' },
@@ -56,6 +57,7 @@ export const RUNTIME_META = {
     providerName: 'Kimi CLI',
     description: 'Kimi Code 原生 CLI（stream-json 多轮续聊 + 工具展示）',
     defaultCommand: 'kimi',
+    defaultContextWindow: 256_000,
     order: 21,
     efforts: [],
   },
@@ -67,6 +69,7 @@ export const RUNTIME_META = {
     providerName: 'Pi Coding Agent',
     description: 'Pi 原生 CLI（实时思考/回复流 + 多轮续聊）',
     defaultCommand: 'pi',
+    defaultContextWindow: 200_000,
     order: 22,
     efforts: [
       { id: 'off', name: 'Off' },
@@ -86,6 +89,7 @@ export const RUNTIME_META = {
     providerName: 'Antigravity CLI',
     description: 'Antigravity (agy) 原生 CLI（ACP 实时流 + 多轮续聊）',
     defaultCommand: 'agy',
+    defaultContextWindow: 1_000_000,
     billingType: 'subscription',
     order: 23,
     efforts: [],
@@ -98,6 +102,7 @@ export const RUNTIME_META = {
     providerName: 'WorkBuddy / CodeBuddy',
     description: '腾讯 WorkBuddy / CodeBuddy CLI（标准 ACP + 积分倍率）',
     defaultCommand: 'codebuddy',
+    defaultContextWindow: 200_000,
     billingType: 'credits',
     order: 24,
     efforts: [
@@ -117,6 +122,7 @@ export const RUNTIME_META = {
     providerName: 'MiniMax Code CLI',
     description: 'MiniMax Code CLI（mcode acp · M4 / 积分制）',
     defaultCommand: 'mcode',
+    defaultContextWindow: 200_000,
     billingType: 'credits',
     order: 25,
     efforts: [
@@ -135,6 +141,7 @@ export const RUNTIME_META = {
     providerName: 'Qoder CLI',
     description: '阿里 Qoder CLI（stream-json + 积分制）',
     defaultCommand: 'qoderclicn',
+    defaultContextWindow: 200_000,
     billingType: 'credits',
     order: 26,
     efforts: [
@@ -151,6 +158,7 @@ export const RUNTIME_META = {
     providerName: 'ZCode CLI',
     description: '智谱 ZCode CLI（GLM 编程代理 · 积分 / Coding Plan）',
     defaultCommand: 'zcode',
+    defaultContextWindow: 200_000,
     billingType: 'credits',
     order: 27,
     efforts: [],
@@ -163,6 +171,7 @@ export const RUNTIME_META = {
     providerName: 'Claude Code CLI',
     description: 'Anthropic Claude Code CLI（stream-json 原生驱动）',
     defaultCommand: 'claude',
+    defaultContextWindow: 200_000,
     billingType: 'subscription',
     order: 28,
     efforts: [
@@ -176,7 +185,7 @@ export const RUNTIME_META = {
     id: 'doubao', presetId: 'cli-doubao', providerId: 'cli-doubao',
     name: '豆包', providerName: '豆包 CLI',
     description: '豆包 CLI · ACP 会话与原生权限',
-    defaultCommand: 'doubao', billingType: 'subscription', order: 30,
+    defaultCommand: 'doubao', defaultContextWindow: 256_000, billingType: 'subscription', order: 30,
     efforts: [],
   },
   opencode: {
@@ -187,6 +196,7 @@ export const RUNTIME_META = {
     providerName: 'OpenCode CLI',
     description: 'OpenCode 原生 ACP CLI（多模型 / 思维链 / HTTP MCP）',
     defaultCommand: 'opencode',
+    defaultContextWindow: 200_000,
     billingType: 'byok',
     order: 29,
     efforts: [
@@ -362,6 +372,136 @@ export function extractText(content) {
   return ''
 }
 
+function positiveInt(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.trunc(value)
+    : undefined
+}
+
+function isMeaningfulToolInput(value) {
+  if (value === undefined || value === null) return false
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    return trimmed !== '' && trimmed !== '{}'
+  }
+  if (typeof value === 'object' && !Array.isArray(value)) {
+    return Object.keys(value).length > 0
+  }
+  return true
+}
+
+function parseContextCount(text) {
+  if (typeof text === 'number') return positiveInt(text)
+  if (typeof text !== 'string') return undefined
+  const m = /^\s*(\d+(?:\.\d+)?)\s*([kKmM])?\s*$/.exec(text)
+  if (!m) return undefined
+  const base = Number(m[1])
+  if (!Number.isFinite(base) || base <= 0) return undefined
+  const unit = (m[2] || '').toLowerCase()
+  const mult = unit === 'm' ? 1_000_000 : (unit === 'k' ? 1_000 : 1)
+  return positiveInt(Math.round(base * mult))
+}
+
+/**
+ * Build structured arguments for a Codex `web_search` / `webSearch` item.
+ * Reports `hasInfo: false` when `item/started` arrives with empty fields so
+ * callers can wait for `item/completed` instead of locking `{"query":""}`.
+ */
+export function buildCodexWebSearchArgs(item) {
+  const action = item?.action && typeof item.action === 'object' ? item.action : null
+  const rawActionType = typeof action?.type === 'string' ? action.type.trim() : ''
+  const queries = Array.isArray(action?.queries)
+    ? action.queries.filter(q => typeof q === 'string' && q.trim()).map(q => q.trim())
+    : []
+  const query = [item?.query, action?.query, queries[0]]
+    .find(v => typeof v === 'string' && v.trim())?.trim() || ''
+  const url = typeof action?.url === 'string' && action.url.trim() ? action.url.trim() : ''
+  const pattern = typeof action?.pattern === 'string' && action.pattern.trim() ? action.pattern.trim() : ''
+
+  const args = {}
+  if (rawActionType && rawActionType !== 'other') args.action = rawActionType
+  if (query) args.query = query
+  if (queries.length > 0) args.queries = queries
+  if (url) args.url = url
+  if (pattern) args.pattern = pattern
+
+  const hasInfo = Boolean(query || queries.length > 0 || url || pattern || (rawActionType && rawActionType !== 'other'))
+  return { hasInfo, args: hasInfo ? args : { query: '' } }
+}
+
+/**
+ * Format a completed Codex `web_search` / `webSearch` item into readable text.
+ * Handles `action` metadata, plural `results`, legacy `result`/`output`, and
+ * OpenAI server-side searches where `results` is `null`.
+ */
+export function formatCodexWebSearchOutput(item) {
+  if (item?.error) {
+    return String(item.error.message ?? item.error)
+  }
+
+  const { args } = buildCodexWebSearchArgs(item)
+  const actionType = (args.action || '').toLowerCase()
+  const headerLines = []
+  if (actionType === 'openpage' || actionType === 'open_page') {
+    if (args.url) headerLines.push(`Open page: ${args.url}`)
+  } else if (actionType === 'findinpage' || actionType === 'find_in_page') {
+    if (args.pattern && args.url) headerLines.push(`Find in page: "${args.pattern}" (${args.url})`)
+    else if (args.pattern) headerLines.push(`Find in page: "${args.pattern}"`)
+    else if (args.url) headerLines.push(`Find in page: ${args.url}`)
+  } else if (Array.isArray(args.queries) && args.queries.length > 1) {
+    headerLines.push(`Queries: ${args.queries.join(' | ')}`)
+  } else if (args.query) {
+    headerLines.push(`Search: ${args.query}`)
+  }
+
+  const resultLines = []
+  const maxEntries = 20
+  const maxChars = 8000
+  let totalChars = 0
+  if (Array.isArray(item?.results) && item.results.length > 0) {
+    for (const entry of item.results.slice(0, maxEntries)) {
+      let line = ''
+      if (typeof entry === 'string') {
+        line = entry.trim()
+      } else if (entry && typeof entry === 'object') {
+        const title = [entry.title, entry.name].find(v => typeof v === 'string' && v.trim())?.trim() || ''
+        const link = [entry.url, entry.link, entry.href].find(v => typeof v === 'string' && v.trim())?.trim() || ''
+        const snippet = [entry.snippet, entry.summary, entry.description, entry.text, entry.content]
+          .find(v => typeof v === 'string' && v.trim())?.trim() || ''
+        const parts = []
+        if (title && link) parts.push(`${title} — ${link}`)
+        else if (title) parts.push(title)
+        else if (link) parts.push(link)
+        if (snippet) parts.push(snippet)
+        line = parts.length > 0 ? parts.join('\n  ') : (extractText(entry) || safeJson(entry))
+      } else if (entry !== null && entry !== undefined) {
+        line = String(entry)
+      }
+      if (!line) continue
+      const nextLine = `${resultLines.length + 1}. ${line}`
+      if (totalChars + nextLine.length > maxChars && resultLines.length > 0) {
+        resultLines.push(`... (${item.results.length - resultLines.length} more results truncated)`)
+        break
+      }
+      resultLines.push(nextLine)
+      totalChars += nextLine.length
+    }
+    if (item.results.length > maxEntries && totalChars <= maxChars) {
+      resultLines.push(`... (${item.results.length - maxEntries} more results truncated)`)
+    }
+  } else {
+    const legacy = extractText(item?.result ?? item?.output).trim()
+    if (legacy) resultLines.push(legacy)
+  }
+
+  if (headerLines.length > 0 && resultLines.length > 0) {
+    return `${headerLines.join('\n')}\n\n${resultLines.join('\n')}`
+  }
+  if (resultLines.length > 0) return resultLines.join('\n')
+  if (headerLines.length > 0) return `${headerLines.join('\n')} (completed)`
+  return 'Search completed'
+}
+
 // ---------------------------------------------------------------------------
 // 1. Codex CLI parser & runner
 // ---------------------------------------------------------------------------
@@ -434,14 +574,17 @@ export function createCodexParser(emit) {
             argumentsJson: safeJson({ changes: item.changes ?? [] }),
           })
         } else if (item.type === 'web_search') {
-          const name = 'codex_web_search'
-          activeTools.set(itemId, name)
-          emit({
-            type: 'tool-start',
-            callId: itemId,
-            name,
-            argumentsJson: safeJson({ query: item.query ?? '' }),
-          })
+          const { hasInfo, args } = buildCodexWebSearchArgs(item)
+          if (hasInfo) {
+            const name = 'codex_web_search'
+            activeTools.set(itemId, name)
+            emit({
+              type: 'tool-start',
+              callId: itemId,
+              name,
+              argumentsJson: safeJson(args),
+            })
+          }
         }
         return
       }
@@ -537,12 +680,13 @@ export function createCodexParser(emit) {
 
         if (item.type === 'web_search') {
           const name = activeTools.get(itemId) ?? 'codex_web_search'
+          const { args } = buildCodexWebSearchArgs(item)
           if (!activeTools.has(itemId)) {
             emit({
               type: 'tool-start',
               callId: itemId,
               name,
-              argumentsJson: safeJson({ query: item.query ?? '' }),
+              argumentsJson: safeJson(args),
             })
           }
           activeTools.delete(itemId)
@@ -550,8 +694,8 @@ export function createCodexParser(emit) {
             type: 'tool-end',
             callId: itemId,
             name,
-            output: extractText(item.result ?? item.query ?? 'Search completed'),
-            isError: false,
+            output: formatCodexWebSearchOutput(item),
+            isError: item.status === 'failed' || Boolean(item.error),
           })
         }
       }
@@ -707,6 +851,14 @@ export function createKimiAcpUpdateHandler(emit) {
       if (item.type === 'content' && item.content) {
         const t = extractText(item.content)
         if (t) parts.push(t)
+      } else if (item.type === 'diff') {
+        const header = `diff: ${item.path || '(file)'}`
+        const detail = typeof item.newText === 'string' && item.newText
+          ? item.newText.slice(0, 600)
+          : (typeof item.oldText === 'string' && item.oldText ? item.oldText.slice(0, 600) : '')
+        parts.push(detail ? `${header}\n${detail}` : header)
+      } else if (item.type === 'terminal') {
+        parts.push(`terminal: ${item.terminalId || ''}`.trim())
       } else {
         const t = extractText(item)
         if (t) parts.push(t)
@@ -768,10 +920,7 @@ export function createKimiAcpUpdateHandler(emit) {
       if (kind === 'tool_call') {
         const callId = String(update.toolCallId ?? `kimi_${randomUUID().slice(0, 8)}`)
         const name = String(update.title ?? update.kind ?? 'kimi_tool')
-        const hasRealInput = update.rawInput !== undefined
-          && update.rawInput !== null
-          && !(typeof update.rawInput === 'string' && update.rawInput.trim() === '')
-          && !(typeof update.rawInput === 'object' && !Array.isArray(update.rawInput) && Object.keys(update.rawInput).length === 0)
+        const hasRealInput = isMeaningfulToolInput(update.rawInput)
         let entry = tools.get(callId)
         if (!entry) {
           entry = {
@@ -817,7 +966,7 @@ export function createKimiAcpUpdateHandler(emit) {
         if (typeof update.title === 'string' && update.title && !entry.started) {
           entry.name = update.title
         }
-        if (update.rawInput !== undefined && !entry.started) {
+        if (isMeaningfulToolInput(update.rawInput) && !entry.started) {
           entry.rawInput = update.rawInput
           entry.started = true
           emit({
@@ -828,9 +977,12 @@ export function createKimiAcpUpdateHandler(emit) {
           })
         }
 
-        const chunkText = update.rawOutput !== undefined
+        const rawOutText = (update.rawOutput !== undefined && update.rawOutput !== null)
           ? extractText(update.rawOutput)
-          : extractUpdateText(update.content)
+          : ''
+        const trimmedRawOut = rawOutText.trim()
+        const meaningfulRawOut = trimmedRawOut && trimmedRawOut !== '{}' && trimmedRawOut !== '[]' ? rawOutText : ''
+        const chunkText = meaningfulRawOut || extractUpdateText(update.content)
         if (chunkText) entry.lastOutput = chunkText
 
         if ((update.status === 'completed' || update.status === 'failed' || update.status === 'error') && !entry.finished) {
@@ -2039,7 +2191,7 @@ export function runCodexAppServerTurn(options) {
     onEvent,
   } = options
 
-  const target = resolveSpawnTarget(command, env)
+  const target = resolveRuntimeCommand('codex', command) ?? resolveSpawnTarget(command, env)
   if (!target) {
     return Promise.reject(new Error(`Executable "${command}" not found in PATH`))
   }
@@ -2340,8 +2492,32 @@ export function runCodexAppServerTurn(options) {
           startedTools.set(id, { name })
           onEvent({ type: 'tool-start', callId: id, name, argumentsJson: safeJson(item.arguments ?? {}) })
         } else if (item.type === 'webSearch') {
-          startedTools.set(id, { name: 'codex_web_search' })
-          onEvent({ type: 'tool-start', callId: id, name: 'codex_web_search', argumentsJson: safeJson({ query: item.query ?? '' }) })
+          const { hasInfo, args } = buildCodexWebSearchArgs(item)
+          if (hasInfo) {
+            startedTools.set(id, { name: 'codex_web_search' })
+            onEvent({ type: 'tool-start', callId: id, name: 'codex_web_search', argumentsJson: safeJson(args) })
+          }
+        } else if (item.type === 'imageView') {
+          startedTools.set(id, { name: 'codex_view_image' })
+          onEvent({ type: 'tool-start', callId: id, name: 'codex_view_image', argumentsJson: safeJson({ path: item.path ?? '' }) })
+        } else if (item.type === 'imageGeneration') {
+          const genArgs = {}
+          if (typeof item.prompt === 'string' && item.prompt.trim()) genArgs.prompt = item.prompt.trim()
+          if (typeof item.revisedPrompt === 'string' && item.revisedPrompt.trim()) genArgs.revisedPrompt = item.revisedPrompt.trim()
+          if (Object.keys(genArgs).length > 0) {
+            startedTools.set(id, { name: 'codex_image_gen' })
+            onEvent({ type: 'tool-start', callId: id, name: 'codex_image_gen', argumentsJson: safeJson(genArgs) })
+          }
+        } else if (item.type === 'collabAgentToolCall') {
+          if (item.tool || item.prompt) {
+            const collabArgs = {
+              ...(item.tool ? { tool: item.tool } : {}),
+              ...(item.prompt ? { prompt: item.prompt } : {}),
+              ...(item.model ? { model: item.model } : {}),
+            }
+            startedTools.set(id, { name: 'codex_collab' })
+            onEvent({ type: 'tool-start', callId: id, name: 'codex_collab', argumentsJson: safeJson(collabArgs) })
+          }
         }
         return
       }
@@ -2400,10 +2576,10 @@ export function runCodexAppServerTurn(options) {
           })
           return
         }
-        if (item.type === 'mcpToolCall' || item.type === 'webSearch') {
+        if (item.type === 'mcpToolCall') {
           const name = startedTools.get(id)?.name ?? String(item.tool ?? item.name ?? 'codex_tool')
           if (!startedTools.has(id)) {
-            onEvent({ type: 'tool-start', callId: id, name, argumentsJson: safeJson(item.arguments ?? item.query ?? {}) })
+            onEvent({ type: 'tool-start', callId: id, name, argumentsJson: safeJson(item.arguments ?? {}) })
           }
           startedTools.delete(id)
           onEvent({
@@ -2412,6 +2588,88 @@ export function runCodexAppServerTurn(options) {
             name,
             output: extractText(item.result ?? item.output ?? item.error) || `${name} completed`,
             isError: item.status === 'failed' || Boolean(item.error),
+          })
+          return
+        }
+        if (item.type === 'webSearch') {
+          const name = startedTools.get(id)?.name ?? 'codex_web_search'
+          const { args } = buildCodexWebSearchArgs(item)
+          if (!startedTools.has(id)) {
+            onEvent({ type: 'tool-start', callId: id, name, argumentsJson: safeJson(args) })
+          }
+          startedTools.delete(id)
+          onEvent({
+            type: 'tool-end',
+            callId: id,
+            name,
+            output: formatCodexWebSearchOutput(item),
+            isError: item.status === 'failed' || Boolean(item.error),
+          })
+          return
+        }
+        if (item.type === 'imageView') {
+          const name = startedTools.get(id)?.name ?? 'codex_view_image'
+          if (!startedTools.has(id)) {
+            onEvent({ type: 'tool-start', callId: id, name, argumentsJson: safeJson({ path: item.path ?? '' }) })
+          }
+          startedTools.delete(id)
+          onEvent({
+            type: 'tool-end',
+            callId: id,
+            name,
+            output: `Viewed image: ${item.path || ''}`.trim(),
+            isError: false,
+          })
+          return
+        }
+        if (item.type === 'imageGeneration') {
+          const name = startedTools.get(id)?.name ?? 'codex_image_gen'
+          const genArgs = {
+            ...(typeof item.prompt === 'string' && item.prompt.trim() ? { prompt: item.prompt.trim() } : {}),
+            ...(typeof item.revisedPrompt === 'string' && item.revisedPrompt.trim() ? { revisedPrompt: item.revisedPrompt.trim() } : {}),
+          }
+          if (!startedTools.has(id)) {
+            onEvent({ type: 'tool-start', callId: id, name, argumentsJson: safeJson(genArgs) })
+          }
+          startedTools.delete(id)
+          const parts = []
+          if (item.revisedPrompt) parts.push(`Prompt: ${item.revisedPrompt}`)
+          if (item.status) parts.push(`Status: ${item.status}`)
+          onEvent({
+            type: 'tool-end',
+            callId: id,
+            name,
+            output: parts.join('\n') || 'Image generation completed',
+            isError: item.status === 'failed',
+          })
+          return
+        }
+        if (item.type === 'collabAgentToolCall') {
+          const name = startedTools.get(id)?.name ?? 'codex_collab'
+          if (!startedTools.has(id)) {
+            const collabArgs = {
+              ...(item.tool ? { tool: item.tool } : {}),
+              ...(item.prompt ? { prompt: item.prompt } : {}),
+              ...(item.model ? { model: item.model } : {}),
+            }
+            onEvent({ type: 'tool-start', callId: id, name, argumentsJson: safeJson(collabArgs) })
+          }
+          startedTools.delete(id)
+          const lines = []
+          const head = [item.tool ? `Collab: ${item.tool}` : 'Collab', item.status ? `(${item.status})` : ''].filter(Boolean).join(' ')
+          lines.push(head)
+          if (item.agentsStates && typeof item.agentsStates === 'object') {
+            for (const [agentKey, state] of Object.entries(item.agentsStates)) {
+              const stLabel = typeof state === 'string' ? state : (state?.status ?? safeJson(state))
+              lines.push(`- ${agentKey}: ${stLabel}`)
+            }
+          }
+          onEvent({
+            type: 'tool-end',
+            callId: id,
+            name,
+            output: lines.join('\n'),
+            isError: item.status === 'failed',
           })
           return
         }
@@ -2944,10 +3202,12 @@ export function parsePiModelsOutput(stdout) {
     if (seen.has(id)) continue
     seen.add(id)
     const supportsThinking = thinking === 'yes'
+    const contextWindow = parseContextCount(context)
     models.push({
       id,
       name: `${model} (${provider})`,
       description: context ? `context ${context}${supportsThinking ? ' · thinking' : ''}` : undefined,
+      ...(contextWindow ? { contextWindow } : {}),
       supportsThinking,
       efforts: supportsThinking ? RUNTIME_META.pi.efforts : [],
     })
@@ -3014,8 +3274,9 @@ export function parseKimiModelsOutput(stdout) {
       ? info.displayName.trim()
       : alias
     const providerLabel = typeof info.provider === 'string' ? info.provider : ''
-    const ctxSize = typeof info.maxContextSize === 'number' && info.maxContextSize > 0
-      ? `${Math.round(info.maxContextSize / 1000)}K ctx`
+    const contextWindow = positiveInt(info.maxContextSize ?? info.contextWindow ?? info.context_window)
+    const ctxSize = contextWindow
+      ? `${Math.round(contextWindow / 1000)}K ctx`
       : ''
     const descParts = [providerLabel, ctxSize].filter(Boolean)
     const efforts = normalizeEfforts(info.supportEfforts)
@@ -3023,6 +3284,7 @@ export function parseKimiModelsOutput(stdout) {
       id: alias,
       name: displayName === alias ? alias : `${displayName} (${alias})`,
       ...(descParts.length > 0 ? { description: descParts.join(' · ') } : {}),
+      ...(contextWindow ? { contextWindow } : {}),
       efforts,
       ...(typeof info.defaultEffort === 'string' ? { defaultEffort: info.defaultEffort } : {}),
     })
@@ -3045,10 +3307,12 @@ export function parseCodexModelsList(list) {
     const name = item.displayName ?? item.display_name ?? item.name ?? id
     const efforts = normalizeEfforts(item.supportedReasoningEfforts ?? item.supported_reasoning_levels)
     const defaultEffort = item.defaultReasoningEffort ?? item.default_reasoning_level
+    const contextWindow = positiveInt(item.context_window ?? item.contextWindow ?? item.max_context_window)
     models.push({
       id,
       name: String(name),
       ...(typeof item.description === 'string' && item.description ? { description: item.description } : {}),
+      ...(contextWindow ? { contextWindow } : {}),
       efforts,
       ...(typeof defaultEffort === 'string' ? { defaultEffort } : {}),
     })
@@ -3124,6 +3388,41 @@ export function queryCodexAppServerModels(command, { timeoutMs = 6000, env = pro
   })
 }
 
+/** Read a `{ slug: contextWindow }` map from `$CODEX_HOME/models_cache.json`. */
+export function readCodexModelContextWindows(env = process.env) {
+  const codexHome = env.CODEX_HOME || join(homedir(), '.codex')
+  const cachePath = join(codexHome, 'models_cache.json')
+  if (!existsSync(cachePath)) return {}
+  try {
+    const parsed = JSON.parse(readFileSync(cachePath, 'utf8'))
+    const raw = Array.isArray(parsed?.models) ? parsed.models : (Array.isArray(parsed) ? parsed : [])
+    const map = {}
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue
+      const id = item.id ?? item.model ?? item.slug
+      const ctx = positiveInt(item.context_window ?? item.contextWindow ?? item.max_context_window)
+      if (typeof id === 'string' && id && ctx) {
+        map[id] = ctx
+      }
+    }
+    return map
+  } catch {
+    return {}
+  }
+}
+
+/** Merge `contextWindow` metadata from a `{ id: contextWindow }` map into Codex models. */
+export function mergeCodexContextWindows(models, contextWindowMap) {
+  if (!Array.isArray(models) || !contextWindowMap || typeof contextWindowMap !== 'object') {
+    return Array.isArray(models) ? models : []
+  }
+  return models.map((m) => {
+    if (!m || m.contextWindow) return m
+    const ctx = positiveInt(contextWindowMap[m.id])
+    return ctx ? { ...m, contextWindow: ctx } : m
+  })
+}
+
 /** Fallback: read `$CODEX_HOME/models_cache.json` if app-server RPC is unavailable. */
 export function readCodexModelsCache(env = process.env) {
   const codexHome = env.CODEX_HOME || join(homedir(), '.codex')
@@ -3156,10 +3455,12 @@ export function parseKimiConfigToml(tomlText) {
       current.provider,
       current.maxContextSize ? `${Math.round(current.maxContextSize / 1000)}K ctx` : '',
     ].filter(Boolean)
+    const contextWindow = positiveInt(current.maxContextSize)
     models.push({
       id: current.alias,
       name: displayName === current.alias ? current.alias : `${displayName} (${current.alias})`,
       ...(descParts.length > 0 ? { description: descParts.join(' · ') } : {}),
+      ...(contextWindow ? { contextWindow } : {}),
       efforts: normalizeEfforts(current.supportEfforts),
       ...(current.defaultEffort ? { defaultEffort: current.defaultEffort } : {}),
     })
@@ -3271,6 +3572,8 @@ export async function discoverModels(runtime, command, configuredModels = []) {
     discovered = await queryCodexAppServerModels(command, { timeoutMs: 12000 })
     if (discovered.length === 0) {
       discovered = readCodexModelsCache()
+    } else {
+      discovered = mergeCodexContextWindows(discovered, readCodexModelContextWindows())
     }
   } else if (runtime === 'kimi') {
     const out = await runQuickCommand(command, ['provider', 'list', '--json'], { timeoutMs: 12000 })
@@ -3341,6 +3644,172 @@ export async function discoverModels(runtime, command, configuredModels = []) {
 }
 
 /**
+ * Format Anthropic-style server tool results (`web_search_tool_result` and
+ * `web_fetch_tool_result`) emitted inside `stream-json` assistant messages.
+ */
+export function formatAnthropicServerToolResult(blk) {
+  const type = blk?.type
+  const content = blk?.content
+  if (type === 'web_search_tool_result') {
+    if (content && typeof content === 'object' && !Array.isArray(content) && content.type === 'web_search_tool_result_error') {
+      return { output: String(content.error_code || 'web_search error'), isError: true }
+    }
+    if (Array.isArray(content)) {
+      const lines = []
+      const maxEntries = 20
+      const maxChars = 8000
+      let totalChars = 0
+      for (const entry of content.slice(0, maxEntries)) {
+        if (!entry || typeof entry !== 'object') continue
+        const title = typeof entry.title === 'string' ? entry.title.trim() : ''
+        const url = typeof entry.url === 'string' ? entry.url.trim() : ''
+        const pageAge = typeof entry.page_age === 'string' && entry.page_age.trim() ? ` (${entry.page_age.trim()})` : ''
+        const snippet = [entry.snippet, entry.summary, entry.description]
+          .find(v => typeof v === 'string' && v.trim())?.trim() || ''
+        const head = title && url ? `${title}${pageAge} — ${url}` : (title || url)
+        const line = head ? (snippet ? `${head}\n  ${snippet}` : head) : (extractText(entry) || safeJson(entry))
+        const formatted = `${lines.length + 1}. ${line}`
+        if (totalChars + formatted.length > maxChars && lines.length > 0) {
+          lines.push(`... (${content.length - lines.length} more results truncated)`)
+          break
+        }
+        lines.push(formatted)
+        totalChars += formatted.length
+      }
+      if (content.length > maxEntries && totalChars <= maxChars) {
+        lines.push(`... (${content.length - maxEntries} more results truncated)`)
+      }
+      return { output: lines.length > 0 ? lines.join('\n') : '(no results)', isError: false }
+    }
+    return { output: extractText(content) || '(no results)', isError: false }
+  }
+  if (type === 'web_fetch_tool_result') {
+    if (content && typeof content === 'object' && content.type === 'web_fetch_tool_result_error') {
+      return { output: String(content.error_code || 'web_fetch error'), isError: true }
+    }
+    const url = typeof content?.url === 'string' ? content.url.trim() : ''
+    const title = typeof content?.content?.title === 'string' ? content.content.title.trim() : ''
+    const data = content?.content?.source?.data
+    const body = data !== undefined ? extractText(data).trim() : extractText(content).trim()
+    const header = [title, url].filter(Boolean).join(' — ')
+    const text = header && body ? `${header}\n\n${body}` : (header || body || '(fetched)')
+    return { output: text.length > 8000 ? `${text.slice(0, 8000)}\n... (truncated)` : text, isError: false }
+  }
+  return { output: extractText(content), isError: Boolean(blk?.is_error) }
+}
+
+/**
+ * Create a stateful JSON event handler for Claude/Qoder `stream-json` output.
+ * Handles `tool_use`, `tool_result`, plus Anthropic server tools
+ * (`server_tool_use`, `web_search_tool_result`, `web_fetch_tool_result`).
+ */
+export function createStreamJsonEventHandler(onEvent, { onSession } = {}) {
+  let sawStreamedText = false
+  let sawError = false
+  const toolNames = new Map()
+
+  return {
+    get sawError() { return sawError },
+    resetAttempt() {
+      sawStreamedText = false
+      sawError = false
+    },
+    handle(obj) {
+      if (!obj || typeof obj !== 'object') return
+      if (typeof obj.session_id === 'string' && obj.session_id) {
+        onSession?.(obj.session_id)
+        onEvent({ type: 'session', externalSessionId: obj.session_id })
+      }
+      if (obj.type === 'stream_event' && obj.event) {
+        const ev = obj.event
+        if (ev.type === 'content_block_delta' && ev.delta) {
+          if (ev.delta.type === 'thinking_delta' && typeof ev.delta.thinking === 'string') {
+            onEvent({ type: 'thinking-delta', text: ev.delta.thinking })
+          } else if (ev.delta.type === 'text_delta' && typeof ev.delta.text === 'string') {
+            sawStreamedText = true
+            onEvent({ type: 'text-delta', text: ev.delta.text })
+          }
+        }
+        return
+      }
+      if (obj.type === 'assistant' && Array.isArray(obj.message?.content)) {
+        for (const blk of obj.message.content) {
+          if (!blk || typeof blk !== 'object') continue
+          if (blk.type === 'thinking' && typeof blk.thinking === 'string' && !sawStreamedText) {
+            onEvent({ type: 'thinking-delta', text: blk.thinking })
+          } else if (blk.type === 'text' && typeof blk.text === 'string' && !sawStreamedText) {
+            onEvent({ type: 'text-delta', text: blk.text })
+          } else if (blk.type === 'tool_use' || blk.type === 'server_tool_use') {
+            const callId = String(blk.id || randomUUID())
+            const name = String(blk.name || (blk.type === 'server_tool_use' ? 'server_tool' : 'tool'))
+            toolNames.set(callId, name)
+            onEvent({
+              type: 'tool-start',
+              callId,
+              name,
+              argumentsJson: safeJson(blk.input ?? {}),
+            })
+          } else if (blk.type === 'web_search_tool_result' || blk.type === 'web_fetch_tool_result') {
+            const callId = String(blk.tool_use_id || '')
+            const fallbackName = blk.type.replace(/_tool_result$/, '')
+            const name = toolNames.get(callId) ?? fallbackName
+            if (callId && !toolNames.has(callId)) {
+              toolNames.set(callId, name)
+              onEvent({ type: 'tool-start', callId, name, argumentsJson: '{}' })
+            }
+            const formatted = formatAnthropicServerToolResult(blk)
+            onEvent({
+              type: 'tool-end',
+              callId,
+              name,
+              output: formatted.output,
+              isError: formatted.isError,
+            })
+          }
+        }
+        sawStreamedText = false
+        return
+      }
+      if (obj.type === 'user' && Array.isArray(obj.message?.content)) {
+        for (const blk of obj.message.content) {
+          if (blk?.type === 'tool_result') {
+            const callId = String(blk.tool_use_id || '')
+            const knownName = toolNames.get(callId)
+            onEvent({
+              type: 'tool-end',
+              callId,
+              ...(knownName ? { name: knownName } : {}),
+              output: extractText(blk.content),
+              isError: Boolean(blk.is_error),
+            })
+          }
+        }
+        return
+      }
+      if (obj.type === 'result') {
+        if (obj.is_error && obj.result) {
+          sawError = true
+          onEvent({ type: 'error', message: String(obj.result) })
+        }
+        const rawCredits = obj.total_credits ?? obj.credits_used ?? obj.usage?.credits
+        const creditsUsed = typeof rawCredits === 'number' && Number.isFinite(rawCredits) && rawCredits > 0 ? rawCredits : 0
+        if ((obj.usage && typeof obj.usage === 'object') || creditsUsed > 0) {
+          const u = obj.usage ?? {}
+          onEvent({
+            type: 'usage',
+            inputTokens: Number(u.input_tokens ?? 0),
+            outputTokens: Number(u.output_tokens ?? 0),
+            cacheReadTokens: Number(u.cache_read_input_tokens ?? 0),
+            cacheWriteTokens: Number(u.cache_creation_input_tokens ?? 0),
+            ...(creditsUsed > 0 ? { creditsUsed } : {}),
+          })
+        }
+      }
+    },
+  }
+}
+
+/**
  * Shared Claude/Qoder-compatible `-p --output-format stream-json` turn driver
  * with live thinking/text streaming, tool calls, `--resume`, and `dsh-hub` MCP.
  */
@@ -3405,8 +3874,9 @@ async function runStreamJsonCliTurn({
     const onOuterAbort = () => attemptController.abort(signal.reason ?? new DOMException('Aborted', 'AbortError'))
     signal?.addEventListener('abort', onOuterAbort, { once: true })
 
-    let sawStreamedText = false
-    let sawError = false
+    const streamHandler = createStreamJsonEventHandler(onEvent, {
+      onSession: (id) => { latestSessionId = id },
+    })
     let exitCode = 0
     let stderr = ''
     try {
@@ -3416,76 +3886,7 @@ async function runStreamJsonCliTurn({
         cwd,
         env: process.env,
         signal: attemptController.signal,
-        onJson: (obj) => {
-          if (!obj || typeof obj !== 'object') return
-          if (typeof obj.session_id === 'string' && obj.session_id) {
-            latestSessionId = obj.session_id
-            onEvent({ type: 'session', externalSessionId: obj.session_id })
-          }
-          if (obj.type === 'stream_event' && obj.event) {
-            const ev = obj.event
-            if (ev.type === 'content_block_delta' && ev.delta) {
-              if (ev.delta.type === 'thinking_delta' && typeof ev.delta.thinking === 'string') {
-                onEvent({ type: 'thinking-delta', text: ev.delta.thinking })
-              } else if (ev.delta.type === 'text_delta' && typeof ev.delta.text === 'string') {
-                sawStreamedText = true
-                onEvent({ type: 'text-delta', text: ev.delta.text })
-              }
-            }
-            return
-          }
-          if (obj.type === 'assistant' && Array.isArray(obj.message?.content)) {
-            for (const blk of obj.message.content) {
-              if (!blk || typeof blk !== 'object') continue
-              if (blk.type === 'thinking' && typeof blk.thinking === 'string' && !sawStreamedText) {
-                onEvent({ type: 'thinking-delta', text: blk.thinking })
-              } else if (blk.type === 'text' && typeof blk.text === 'string' && !sawStreamedText) {
-                onEvent({ type: 'text-delta', text: blk.text })
-              } else if (blk.type === 'tool_use') {
-                onEvent({
-                  type: 'tool-start',
-                  callId: String(blk.id || randomUUID()),
-                  name: String(blk.name || 'tool'),
-                  argumentsJson: safeJson(blk.input ?? {}),
-                })
-              }
-            }
-            sawStreamedText = false
-            return
-          }
-          if (obj.type === 'user' && Array.isArray(obj.message?.content)) {
-            for (const blk of obj.message.content) {
-              if (blk?.type === 'tool_result') {
-                onEvent({
-                  type: 'tool-end',
-                  callId: String(blk.tool_use_id || ''),
-                  output: extractText(blk.content),
-                  isError: Boolean(blk.is_error),
-                })
-              }
-            }
-            return
-          }
-          if (obj.type === 'result') {
-            if (obj.is_error && obj.result) {
-              sawError = true
-              onEvent({ type: 'error', message: String(obj.result) })
-            }
-            const rawCredits = obj.total_credits ?? obj.credits_used ?? obj.usage?.credits
-            const creditsUsed = typeof rawCredits === 'number' && Number.isFinite(rawCredits) && rawCredits > 0 ? rawCredits : 0
-            if ((obj.usage && typeof obj.usage === 'object') || creditsUsed > 0) {
-              const u = obj.usage ?? {}
-              onEvent({
-                type: 'usage',
-                inputTokens: Number(u.input_tokens ?? 0),
-                outputTokens: Number(u.output_tokens ?? 0),
-                cacheReadTokens: Number(u.cache_read_input_tokens ?? 0),
-                cacheWriteTokens: Number(u.cache_creation_input_tokens ?? 0),
-                ...(creditsUsed > 0 ? { creditsUsed } : {}),
-              })
-            }
-          }
-        },
+        onJson: (obj) => streamHandler.handle(obj),
       })
       exitCode = res.exitCode
       stderr = res.stderr
@@ -3503,7 +3904,7 @@ async function runStreamJsonCliTurn({
       continue
     }
 
-    if (exitCode !== 0 && !sawError && !abortedForSteer) {
+    if (exitCode !== 0 && !streamHandler.sawError && !abortedForSteer) {
       const detail = stderr.trim().split(/\r?\n/).slice(-6).join('\n')
       onEvent({
         type: 'error',
@@ -3584,10 +3985,18 @@ async function queryAcpSessionModels(resolved, acpArgs = ['acp'], { timeoutMs = 
                 const desc = credits
                   ? credits
                   : (typeof m.description === 'string' ? m.description : undefined)
+                const contextWindow = positiveInt(
+                  m._meta?.contextWindow
+                  ?? m._meta?.context_window
+                  ?? m._meta?.maxContextSize
+                  ?? m._meta?.['minimax-code/model']?.contextWindow
+                  ?? m.contextWindow,
+                )
                 return {
                   id: m.modelId,
                   name: m.name && m.name !== m.modelId ? `${m.name} (${m.modelId})` : m.modelId,
                   ...(desc ? { description: desc } : {}),
+                  ...(contextWindow ? { contextWindow } : {}),
                   ...(efforts.length > 0 ? { efforts } : (sharedEfforts.length > 0 ? { efforts: sharedEfforts } : {})),
                 }
               })
@@ -3779,8 +4188,9 @@ function mapZcodeAvailableModels(available) {
     seen.add(id)
     const providerLabel = item.providerLabel || providerId
     const label = item.label || modelId
-    const ctxText = typeof item.contextWindow === 'number' && item.contextWindow > 0
-      ? `${Math.round(item.contextWindow / 1000)}K ctx`
+    const contextWindow = positiveInt(item.contextWindow ?? item.context_window ?? item.maxContextSize)
+    const ctxText = contextWindow
+      ? `${Math.round(contextWindow / 1000)}K ctx`
       : ''
     const rawLevels = Array.isArray(item.reasoning?.levels) ? item.reasoning.levels : []
     const efforts = rawLevels
@@ -3792,6 +4202,7 @@ function mapZcodeAvailableModels(available) {
       id,
       name: `${label} (${providerLabel})`,
       description: [providerLabel, ctxText].filter(Boolean).join(' · '),
+      ...(contextWindow ? { contextWindow } : {}),
       ...(efforts.length > 0 ? { efforts } : {}),
       ...(defaultEffort ? { defaultEffort } : {}),
     })
@@ -3895,15 +4306,17 @@ async function queryZcodeAppServerModels(resolved, { timeoutMs = 10000 } = {}) {
 export function readZcodeModels(homeDir = homedir()) {
   const models = []
   const seen = new Set()
-  const add = (providerId, modelId, providerLabel, efforts = [], defaultEffort) => {
+  const add = (providerId, modelId, providerLabel, efforts = [], defaultEffort, contextWindow) => {
     if (!providerId || !modelId) return
     const id = `${providerId}/${modelId}`
     if (seen.has(id)) return
     seen.add(id)
+    const cw = positiveInt(contextWindow)
     models.push({
       id,
       name: `${modelId} (${providerLabel || providerId})`,
       description: providerLabel || providerId,
+      ...(cw ? { contextWindow: cw } : {}),
       ...(efforts.length > 0 ? { efforts } : {}),
       ...(defaultEffort ? { defaultEffort } : {}),
     })
@@ -3940,7 +4353,8 @@ export function readZcodeModels(homeDir = homedir()) {
           const mr = ruleByKey.get(`${r.providerId}/${mid}`)
           if (mr?.config?.enabled === false) continue
           const effs = effortsFor(mr)
-          add(r.providerId, String(mid), pLabel, effs, effs[effs.length - 1]?.id)
+          const cw = positiveInt(mr?.config?.contextWindow ?? mr?.config?.context_window)
+          add(r.providerId, String(mid), pLabel, effs, effs[effs.length - 1]?.id, cw)
         }
       }
 
@@ -3949,7 +4363,8 @@ export function readZcodeModels(homeDir = homedir()) {
         const pLabel = providerNameById.get(mr.providerId)
           || (mr.providerId.includes('bigmodel') ? 'BigModel Coding Plan' : mr.providerId)
         const effs = effortsFor(mr)
-        add(mr.providerId, String(mr.modelId), pLabel, effs, effs[effs.length - 1]?.id)
+        const cw = positiveInt(mr?.config?.contextWindow ?? mr?.config?.context_window)
+        add(mr.providerId, String(mr.modelId), pLabel, effs, effs[effs.length - 1]?.id, cw)
       }
     } catch { /* ignore */ }
   }
@@ -3962,7 +4377,7 @@ export function readZcodeModels(homeDir = homedir()) {
  * unlocking user custom models (`providerId/modelId`), live thinking/text streaming,
  * tool call cards, multi-turn resume, and `dsh-hub` HTTP MCP tool bridging.
  */
-async function runZcodeAppServerTurn({
+export async function runZcodeAppServerTurn({
   resolved,
   prompt,
   cwd,
@@ -4223,14 +4638,24 @@ async function runZcodeAppServerTurn({
               st.name = String(payload.toolName)
             }
 
-            if (!st.started) {
+            const status = String(payload.status || '').toLowerCase()
+            const isResultEvent = kind === 'result'
+              || status === 'completed'
+              || status === 'success'
+              || status === 'failed'
+              || status === 'error'
+
+            const explicitArgs = payload.input !== undefined || payload.args !== undefined || payload.arguments !== undefined
+              ? (payload.input ?? payload.args ?? payload.arguments)
+              : st.input
+            const hasArgs = isMeaningfulToolInput(explicitArgs)
+              || Boolean(st.inputRaw && st.inputRaw.trim() && st.inputRaw.trim() !== '{}')
+            if (!st.started && (hasArgs || isResultEvent)) {
               st.started = true
               let argsJson = '{}'
-              if (payload.input !== undefined || payload.args !== undefined || payload.arguments !== undefined) {
-                argsJson = safeJson(payload.input ?? payload.args ?? payload.arguments)
-              } else if (st.input !== undefined) {
-                argsJson = safeJson(st.input)
-              } else if (st.inputRaw && st.inputRaw.trim()) {
+              if (isMeaningfulToolInput(explicitArgs)) {
+                argsJson = safeJson(explicitArgs)
+              } else if (st.inputRaw && st.inputRaw.trim() && st.inputRaw.trim() !== '{}') {
                 argsJson = st.inputRaw.trim()
               }
               onEvent({
@@ -4241,12 +4666,6 @@ async function runZcodeAppServerTurn({
               })
             }
 
-            const status = String(payload.status || '').toLowerCase()
-            const isResultEvent = kind === 'result'
-              || status === 'completed'
-              || status === 'success'
-              || status === 'failed'
-              || status === 'error'
             if (isResultEvent && !st.finished) {
               st.finished = true
               const resObj = payload.result && typeof payload.result === 'object' ? payload.result : null
@@ -4422,9 +4841,15 @@ export function parseDoubaoModels(text) {
   try { data = JSON.parse(text) } catch { return [] }
   const models = data?.result?.models
   if (!Array.isArray(models)) return []
-  return models.filter(m => typeof m?.id === 'string' && m.id.trim()).map(m => ({
-    id: m.id, name: m.name || m.id, defaultEffort: m.default_effort,
-    efforts: (Array.isArray(m.efforts) ? m.efforts : [])
-      .filter(id => typeof id === 'string' && id).map(id => ({ id, name: id })),
-  }))
+  return models.filter(m => typeof m?.id === 'string' && m.id.trim()).map(m => {
+    const contextWindow = positiveInt(m.context_window ?? m.contextWindow ?? m.max_context_size)
+    return {
+      id: m.id,
+      name: m.name || m.id,
+      defaultEffort: m.default_effort,
+      ...(contextWindow ? { contextWindow } : {}),
+      efforts: (Array.isArray(m.efforts) ? m.efforts : [])
+        .filter(id => typeof id === 'string' && id).map(id => ({ id, name: id })),
+    }
+  })
 }
