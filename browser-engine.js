@@ -39,6 +39,9 @@ export const DEFAULT_PROXY_BYPASS_LIST = 'localhost;127.0.0.1;[::1];*.local;100.
 const PROXY_MODES = new Set(['auto', 'manual', 'direct'])
 
 let cachedWinProxy = { value: '', checkedAt: 0 }
+let cachedLinuxProxy = { value: '', checkedAt: 0 }
+const LINUX_PROXY_CACHE_MS = 10_000
+const KDE_PROXY_CONFIG_NAMES = ['kioworkerrc', 'kioslaverc']
 
 export function normalizeProxyUrl(raw) {
   const input = String(raw ?? '').trim()
@@ -57,6 +60,165 @@ export function normalizeProxyUrl(raw) {
     return `http://${input}`
   }
   return input
+}
+
+function stripGVariantString(raw) {
+  const text = String(raw ?? '').trim()
+  if (text === 'nothing') return ''
+  if (text.length >= 2 && text.startsWith("'") && text.endsWith("'")) {
+    return text.slice(1, -1).replace(/\\(['\\])/g, '$1')
+  }
+  return text
+}
+
+function formatProxyHostPort(host, port, scheme = 'http') {
+  const rawHost = String(host ?? '').trim()
+  const portNumber = Number(port)
+  if (!rawHost || /[\s/]/.test(rawHost) || !Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65535) {
+    return ''
+  }
+  const authority = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost
+  return `${scheme}://${authority}:${portNumber}`
+}
+
+/**
+ * Parse `gsettings list-recursively org.gnome.system.proxy` output.
+ * Only GNOME's manual proxy mode is mapped to a deterministic Chromium proxy.
+ * PAC / WPAD modes intentionally return '' so Chromium keeps its system default.
+ */
+export function parseGnomeProxySettings(output) {
+  const values = new Map()
+  for (const rawLine of String(output ?? '').split(/\r?\n/)) {
+    const match = rawLine.trim().match(/^(org\.gnome\.system\.proxy(?:\.(?:http|https|ftp|socks))?)\s+(\S+)\s+(.+)$/)
+    if (!match) continue
+    values.set(`${match[1]}|${match[2]}`, match[3].trim())
+  }
+  const mode = stripGVariantString(values.get('org.gnome.system.proxy|mode'))
+  if (mode !== 'manual') return ''
+  const read = (scope, scheme) => formatProxyHostPort(
+    stripGVariantString(values.get(`org.gnome.system.proxy.${scope}|host`)),
+    stripGVariantString(values.get(`org.gnome.system.proxy.${scope}|port`)),
+    scheme,
+  )
+  return read('https', 'http') || read('http', 'http') || read('socks', 'socks5')
+}
+
+function normalizeKdeProxyEntry(raw, kind) {
+  const text = String(raw ?? '').trim()
+  if (!text) return ''
+  // KDE commonly stores "http://127.0.0.1 7890" (host and port separated by a space).
+  const withScheme = text.match(/^([a-z][a-z0-9+.-]*):\/\/(\S+)\s+(\d{1,5})$/i)
+  if (withScheme) {
+    const rawScheme = withScheme[1].toLowerCase()
+    const scheme = rawScheme === 'socks' ? 'socks5' : rawScheme
+    return formatProxyHostPort(withScheme[2], withScheme[3], scheme)
+  }
+  const withoutScheme = text.match(/^(\S+)\s+(\d{1,5})$/)
+  if (withoutScheme) {
+    return formatProxyHostPort(withoutScheme[1], withoutScheme[2], kind === 'socks' ? 'socks5' : 'http')
+  }
+  let normalized = normalizeProxyUrl(text)
+  if (/^socks:\/\//i.test(normalized)) {
+    normalized = `socks5://${normalized.slice('socks://'.length)}`
+  } else if (kind === 'socks' && !/^[a-z][a-z0-9+.-]*:\/\//i.test(text) && /^http:\/\//i.test(normalized)) {
+    normalized = `socks5://${normalized.slice('http://'.length)}`
+  }
+  return normalized
+}
+
+/**
+ * Parse KDE's `[Proxy Settings]` section (`kioworkerrc` on Plasma 6,
+ * `kioslaverc` on Plasma 5 and some Plasma 6 setups).
+ */
+export function parseKdeProxyConfig(text) {
+  let inProxySection = false
+  const settings = new Map()
+  for (const rawLine of String(text ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue
+    if (line.startsWith('[') && line.endsWith(']')) {
+      inProxySection = line.slice(1, -1).trim().toLowerCase() === 'proxy settings'
+      continue
+    }
+    if (!inProxySection) continue
+    const separator = line.indexOf('=')
+    if (separator < 1) continue
+    const key = line.slice(0, separator).trim().replace(/\[[^\]]*\]$/, '').toLowerCase()
+    settings.set(key, line.slice(separator + 1).trim())
+  }
+  if (Number(settings.get('proxytype')) !== 1) return ''
+  const read = (key, kind) => normalizeKdeProxyEntry(settings.get(key), kind)
+  return read('httpsproxy', 'https') || read('httpproxy', 'http') || read('socksproxy', 'socks')
+}
+
+function detectGnomeSystemProxy(runCommand) {
+  try {
+    const output = runCommand('gsettings', ['list-recursively', 'org.gnome.system.proxy'])
+    return output == null ? null : parseGnomeProxySettings(output)
+  } catch {
+    return null
+  }
+}
+
+function detectKdeSystemProxy(env, readTextFile) {
+  const xdgConfigHome = String(env.XDG_CONFIG_HOME ?? '').trim()
+  const home = String(env.HOME ?? env.USERPROFILE ?? '').trim() || homedir()
+  const configHome = xdgConfigHome || join(home, '.config')
+  for (const filename of KDE_PROXY_CONFIG_NAMES) {
+    let text
+    try {
+      text = readTextFile(join(configHome, filename))
+    } catch {
+      continue
+    }
+    // An existing file without the section is not authoritative; let the other
+    // Plasma config name have a chance. A present section (even ProxyType=0)
+    // is authoritative and must not fall back to a stale file.
+    if (!/^\s*\[Proxy Settings\]\s*$/im.test(text)) continue
+    return parseKdeProxyConfig(text)
+  }
+  return null
+}
+
+function runTextCommand(command, args) {
+  try {
+    const res = spawnSync(command, args, { encoding: 'utf8', timeout: 2500, windowsHide: true })
+    if (res.error || res.status !== 0) return null
+    return res.stdout || ''
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Detect Linux desktop system proxies. Environment variables are handled first
+ * in resolveBrowserProxy; this covers manual GNOME (GSettings) and KDE configs.
+ */
+export function detectLinuxSystemProxy({
+  force = false,
+  platform = process.platform,
+  env = process.env,
+  runCommand = runTextCommand,
+  readTextFile = (filePath) => readFileSync(filePath, 'utf8'),
+} = {}) {
+  if (platform !== 'linux') return ''
+  const now = Date.now()
+  if (!force && now - cachedLinuxProxy.checkedAt < LINUX_PROXY_CACHE_MS) {
+    return cachedLinuxProxy.value
+  }
+  const readGnome = () => detectGnomeSystemProxy(runCommand)
+  const readKde = () => detectKdeSystemProxy(env, readTextFile)
+  const desktop = String(env.XDG_CURRENT_DESKTOP ?? '').toUpperCase()
+  let value
+  if (desktop.includes('KDE')) {
+    const kdeProxy = readKde()
+    value = kdeProxy !== null ? kdeProxy : (readGnome() ?? '')
+  } else {
+    const gnomeProxy = readGnome()
+    value = gnomeProxy !== null ? gnomeProxy : (readKde() ?? '')
+  }
+  cachedLinuxProxy = { value, checkedAt: now }
+  return value
 }
 
 export function detectWindowsSystemProxy({ force = false } = {}) {
@@ -91,6 +253,7 @@ export function resolveBrowserProxy(config = {}, {
   env = process.env,
   platform = process.platform,
   windowsSystemProxy = undefined,
+  linuxSystemProxy = undefined,
 } = {}) {
   const mode = PROXY_MODES.has(config.proxyMode) ? config.proxyMode : 'auto'
   if (mode === 'direct') {
@@ -110,6 +273,14 @@ export function resolveBrowserProxy(config = {}, {
     const sysProxy = windowsSystemProxy !== undefined ? normalizeProxyUrl(windowsSystemProxy) : detectWindowsSystemProxy()
     if (sysProxy) {
       return { mode: 'auto', server: sysProxy, source: 'windows-system' }
+    }
+  }
+  if (platform === 'linux') {
+    const sysProxy = linuxSystemProxy !== undefined
+      ? normalizeProxyUrl(linuxSystemProxy)
+      : detectLinuxSystemProxy({ platform, env })
+    if (sysProxy) {
+      return { mode: 'auto', server: sysProxy, source: 'linux-system' }
     }
   }
   return { mode: 'auto', server: '', source: 'system-default' }

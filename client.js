@@ -3524,7 +3524,11 @@ window.__ModuleLoader__.load({
                     return p.server ? `当前生效：手动 · ${p.server}` : '当前生效：未填写代理地址（点击保存后生效）'
                   }
                   if (p.server) {
-                    const src = p.source === 'env' ? '环境变量' : (p.source === 'windows-system' ? 'Windows 系统代理' : '自动')
+                    const src = p.source === 'env'
+                      ? '环境变量'
+                      : (p.source === 'windows-system'
+                          ? 'Windows 系统代理'
+                          : (p.source === 'linux-system' ? 'Linux 系统代理' : '自动'))
                     return `当前生效：${src} · ${p.server}`
                   }
                   return '当前生效：未检测到代理（跟随系统默认）'

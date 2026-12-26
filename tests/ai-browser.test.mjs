@@ -1,14 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   AiBrowserManager,
   buildChromiumLaunchArgs,
   detectBrowserExecutable,
+  detectLinuxSystemProxy,
   normalizeProxyUrl,
+  parseGnomeProxySettings,
+  parseKdeProxyConfig,
   resolveBrowserProxy,
   sanitizeUserAgent,
   validateNavigationUrl,
@@ -68,6 +71,22 @@ test('normalizeProxyUrl, resolveBrowserProxy, and proxy launch args handle auto/
   )
   assert.deepEqual(autoWin, { mode: 'auto', server: 'http://127.0.0.1:7890', source: 'windows-system' })
 
+  const autoLinux = resolveBrowserProxy(
+    { proxyMode: 'auto' },
+    { env: {}, platform: 'linux', linuxSystemProxy: '127.0.0.1:7891' },
+  )
+  assert.deepEqual(autoLinux, { mode: 'auto', server: 'http://127.0.0.1:7891', source: 'linux-system' })
+
+  const envBeatsLinuxSystem = resolveBrowserProxy(
+    { proxyMode: 'auto' },
+    {
+      env: { ALL_PROXY: 'socks5h://127.0.0.1:1080' },
+      platform: 'linux',
+      linuxSystemProxy: '127.0.0.1:7891',
+    },
+  )
+  assert.deepEqual(envBeatsLinuxSystem, { mode: 'auto', server: 'socks5://127.0.0.1:1080', source: 'env' })
+
   const manual = resolveBrowserProxy(
     { proxyMode: 'manual', proxyServer: 'socks5h://127.0.0.1:1080' },
     { env: { HTTP_PROXY: 'http://ignored:80' }, platform: 'linux' },
@@ -92,6 +111,163 @@ test('normalizeProxyUrl, resolveBrowserProxy, and proxy launch args handle auto/
   const directArgs = buildChromiumLaunchArgs({ proxy: direct, platform: 'win32' })
   assert.ok(directArgs.includes('--no-proxy-server'))
   assert.equal(directArgs.some(a => a.startsWith('--proxy-server=')), false)
+})
+
+test('parseGnomeProxySettings reads manual GNOME proxies with https/http/socks fallback and IPv6 support', () => {
+  const gnomeOutput = [
+    "org.gnome.system.proxy mode 'manual'",
+    "org.gnome.system.proxy.autoconfig-url ''",
+    "org.gnome.system.proxy.http host '127.0.0.1'",
+    'org.gnome.system.proxy.http port 7890',
+    "org.gnome.system.proxy.https host '10.0.0.8'",
+    'org.gnome.system.proxy.https port 8443',
+    "org.gnome.system.proxy.socks host '::1'",
+    'org.gnome.system.proxy.socks port 1080',
+  ].join('\n')
+  assert.equal(parseGnomeProxySettings(gnomeOutput), 'http://10.0.0.8:8443')
+
+  assert.equal(parseGnomeProxySettings([
+    "org.gnome.system.proxy mode 'manual'",
+    "org.gnome.system.proxy.https host ''",
+    'org.gnome.system.proxy.https port 0',
+    "org.gnome.system.proxy.http host '127.0.0.1'",
+    'org.gnome.system.proxy.http port 7890',
+    "org.gnome.system.proxy.socks host '::1'",
+    'org.gnome.system.proxy.socks port 1080',
+  ].join('\n')), 'http://127.0.0.1:7890')
+
+  assert.equal(parseGnomeProxySettings([
+    "org.gnome.system.proxy mode 'manual'",
+    "org.gnome.system.proxy.https host ''",
+    'org.gnome.system.proxy.https port 0',
+    "org.gnome.system.proxy.http host ''",
+    'org.gnome.system.proxy.http port 0',
+    "org.gnome.system.proxy.socks host '::1'",
+    'org.gnome.system.proxy.socks port 1080',
+  ].join('\n')), 'socks5://[::1]:1080')
+
+  assert.equal(parseGnomeProxySettings(
+    "org.gnome.system.proxy mode 'auto'\norg.gnome.system.proxy.https host '10.0.0.8'\norg.gnome.system.proxy.https port 8443",
+  ), '')
+  assert.equal(parseGnomeProxySettings(
+    "org.gnome.system.proxy mode 'none'\norg.gnome.system.proxy.http host '127.0.0.1'\norg.gnome.system.proxy.http port 7890",
+  ), '')
+})
+
+test('parseKdeProxyConfig reads manual KDE proxies in both spaced and URI formats', () => {
+  const kdeConfig = [
+    '[Proxy Settings]',
+    'ProxyType=1',
+    'httpProxy=http://127.0.0.1 7890',
+    'httpsProxy=http://10.0.0.9 8443',
+    'socksProxy=socks://127.0.0.1 1080',
+    'NoProxyFor=localhost,127.0.0.1',
+    '[Other]',
+    'httpsProxy=http://ignored:1',
+  ].join('\n')
+  assert.equal(parseKdeProxyConfig(kdeConfig), 'http://10.0.0.9:8443')
+
+  assert.equal(parseKdeProxyConfig([
+    '[Proxy Settings]',
+    'ProxyType=1',
+    'httpsProxy=',
+    'httpProxy=http://127.0.0.1 7890',
+    'socksProxy=socks://127.0.0.1 1080',
+  ].join('\n')), 'http://127.0.0.1:7890')
+
+  assert.equal(parseKdeProxyConfig([
+    '[Proxy Settings]',
+    'ProxyType=1',
+    'httpProxy=',
+    'httpsProxy=',
+    'socksProxy=socks://[::1] 1080',
+  ].join('\n')), 'socks5://[::1]:1080')
+
+  assert.equal(parseKdeProxyConfig([
+    '[Proxy Settings]',
+    'ProxyType=1',
+    'socksProxy=127.0.0.1:1080',
+  ].join('\n')), 'socks5://127.0.0.1:1080')
+
+  assert.equal(parseKdeProxyConfig([
+    '[Proxy Settings]',
+    'ProxyType=1',
+    'socksProxy=socks5h://127.0.0.1:1080',
+  ].join('\n')), 'socks5://127.0.0.1:1080')
+
+  assert.equal(parseKdeProxyConfig([
+    '[Proxy Settings]',
+    'ProxyType=0',
+    'httpProxy=http://127.0.0.1 7890',
+  ].join('\n')), '')
+  assert.equal(parseKdeProxyConfig([
+    '[Proxy Settings]',
+    'ProxyType=2',
+    'httpProxy=http://127.0.0.1 7890',
+  ].join('\n')), '')
+})
+
+test('detectLinuxSystemProxy reads GNOME/KDE settings and lets the active desktop win', () => {
+  const gnomeOutput = [
+    "org.gnome.system.proxy mode 'manual'",
+    "org.gnome.system.proxy.https host '10.0.0.8'",
+    'org.gnome.system.proxy.https port 8443',
+  ].join('\n')
+  const calls = []
+  const fromGnome = detectLinuxSystemProxy({
+    force: true,
+    platform: 'linux',
+    env: { XDG_CURRENT_DESKTOP: 'ubuntu:GNOME' },
+    runCommand: (command, args) => {
+      calls.push([command, args])
+      return gnomeOutput
+    },
+    readTextFile: () => {
+      throw new Error('ENOENT')
+    },
+  })
+  assert.equal(fromGnome, 'http://10.0.0.8:8443')
+  assert.deepEqual(calls, [['gsettings', ['list-recursively', 'org.gnome.system.proxy']]])
+
+  const configDir = mkdtempSync(join(tmpdir(), 'hub-linux-proxy-'))
+  try {
+    writeFileSync(join(configDir, 'kioslaverc'), '[Proxy Settings]\nProxyType=1\nhttpProxy=http://127.0.0.1 7890\n')
+    const kdeEnv = { XDG_CONFIG_HOME: configDir, XDG_CURRENT_DESKTOP: 'KDE' }
+    assert.equal(detectLinuxSystemProxy({
+      force: true,
+      platform: 'linux',
+      env: kdeEnv,
+      runCommand: () => null,
+    }), 'http://127.0.0.1:7890')
+
+    writeFileSync(join(configDir, 'kioworkerrc'), '[Proxy Settings]\nProxyType=0\n')
+    assert.equal(detectLinuxSystemProxy({
+      force: true,
+      platform: 'linux',
+      env: kdeEnv,
+      runCommand: () => gnomeOutput,
+    }), '')
+
+    assert.equal(detectLinuxSystemProxy({
+      force: true,
+      platform: 'linux',
+      env: { XDG_CONFIG_HOME: join(configDir, 'missing'), XDG_CURRENT_DESKTOP: 'KDE' },
+      runCommand: () => gnomeOutput,
+    }), 'http://10.0.0.8:8443')
+  } finally {
+    rmSync(configDir, { recursive: true, force: true })
+  }
+
+  let invoked = false
+  assert.equal(detectLinuxSystemProxy({
+    force: true,
+    platform: 'win32',
+    runCommand: () => {
+      invoked = true
+      return gnomeOutput
+    },
+  }), '')
+  assert.equal(invoked, false)
 })
 
 test('hub-mcp forwards browser screenshot images as native MCP image content blocks', async () => {
