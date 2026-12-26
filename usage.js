@@ -33,6 +33,7 @@ export const DEFAULT_PRICING_RULES = Object.freeze([
   // Anthropic Claude (via Antigravity / Pi / API)
   { match: /claude[- ]?opus/i, inputPerM: 5.0, cacheReadPerM: 0.5, cacheWritePerM: 6.25, outputPerM: 25.0 },
   { match: /claude[- ]?sonnet/i, inputPerM: 3.0, cacheReadPerM: 0.3, cacheWritePerM: 3.75, outputPerM: 15.0 },
+  { match: /claude[- ]?haiku[- ]?4[.-]5/i, inputPerM: 1.0, cacheReadPerM: 0.1, cacheWritePerM: 1.25, outputPerM: 5.0 },
   { match: /claude[- ]?haiku/i, inputPerM: 0.8, cacheReadPerM: 0.08, cacheWritePerM: 1.0, outputPerM: 4.0 },
 
   // Google Gemini / Antigravity
@@ -40,28 +41,34 @@ export const DEFAULT_PRICING_RULES = Object.freeze([
   { match: /gemini[- ]?(4[- ]?carbon|helium|4[- ]?hydrogen|2\.5[- ]?flash|3[- ]?flash)/i, inputPerM: 0.3, cacheReadPerM: 0.03, cacheWritePerM: 0.3, outputPerM: 2.5 },
 
   // Moonshot / Kimi Code
-  { match: /(^|\/)(kimi-for-coding|k3(\.\d+)?|k2(\.\d+)?|kimi-k2)/i, inputPerM: 0.6, cacheReadPerM: 0.15, cacheWritePerM: 0.6, outputPerM: 2.5 },
+  { match: /(?:^|\/|person-)(kimi-for-coding|k3(\.\d+)?|k2(\.\d+)?|kimi-k[23])/i, inputPerM: 0.6, cacheReadPerM: 0.15, cacheWritePerM: 0.6, outputPerM: 2.5 },
 
-  // DeepSeek (CNY 2/0.2/3 per 1M ≈ USD 0.28/0.028/0.42 per 1M)
-  { match: /(^|\/)deepseek/i, inputPerM: 0.28, cacheReadPerM: 0.028, cacheWritePerM: 0.28, outputPerM: 0.42 },
+  // DeepSeek (aligned 1:1 with official dsh-plugin-billing-card/billing-core.js USD off-peak list price)
+  { match: /(?:^|\/|person-)deepseek[-._ ]?v4[-._ ]?pro/i, inputPerM: 0.66, cacheReadPerM: 0.022, cacheWritePerM: 0, outputPerM: 1.98 },
+  { match: /(?:^|\/|person-)deepseek/i, inputPerM: 0.15, cacheReadPerM: 0.003, cacheWritePerM: 0, outputPerM: 0.6 },
 
   // Qwen
-  { match: /(^|\/)qwen4[- ]?max/i, inputPerM: 0.8, cacheReadPerM: 0.08, cacheWritePerM: 0.8, outputPerM: 3.2 },
-  { match: /(^|\/)qwen/i, inputPerM: 0.35, cacheReadPerM: 0.035, cacheWritePerM: 0.35, outputPerM: 1.4 },
+  { match: /(?:^|\/|person-)qwen4[- ]?max/i, inputPerM: 0.8, cacheReadPerM: 0.08, cacheWritePerM: 0.8, outputPerM: 3.2 },
+  { match: /(?:^|\/|person-)qwen/i, inputPerM: 0.35, cacheReadPerM: 0.035, cacheWritePerM: 0.35, outputPerM: 1.4 },
 
   // MiniMax (M4 / M3 / M2.7)
-  { match: /(^|\/)(minimax[- ]?m4|m4\b)/i, inputPerM: 0.5, cacheReadPerM: 0.05, cacheWritePerM: 0.5, outputPerM: 2.0 },
-  { match: /(^|\/)(minimax[- ]?m3|minimax[- ]?m2)/i, inputPerM: 0.25, cacheReadPerM: 0.03, cacheWritePerM: 0.25, outputPerM: 1.0 },
+  { match: /(?:^|\/|person-)(minimax[- ]?m4|m4\b)/i, inputPerM: 0.5, cacheReadPerM: 0.05, cacheWritePerM: 0.5, outputPerM: 2.0 },
+  { match: /(?:^|\/|person-)(minimax[- ]?m3|minimax[- ]?m2)/i, inputPerM: 0.25, cacheReadPerM: 0.03, cacheWritePerM: 0.25, outputPerM: 1.0 },
 
   // Zhipu GLM / ZCode
-  { match: /(^|\/)glm[- ]?5(\.\d+)?[- ]?flash/i, inputPerM: 0.15, cacheReadPerM: 0.02, cacheWritePerM: 0.15, outputPerM: 0.6 },
-  { match: /(^|\/)glm[- ]?5/i, inputPerM: 0.8, cacheReadPerM: 0.1, cacheWritePerM: 0.8, outputPerM: 3.2 },
-  { match: /(^|\/)glm[- ]?4/i, inputPerM: 0.3, cacheReadPerM: 0.04, cacheWritePerM: 0.3, outputPerM: 1.2 },
+  { match: /(?:^|\/|person-)glm[- ]?5(\.\d+)?[- ]?flash/i, inputPerM: 0.15, cacheReadPerM: 0.02, cacheWritePerM: 0.15, outputPerM: 0.6 },
+  { match: /(?:^|\/|person-)glm[- ]?5/i, inputPerM: 0.8, cacheReadPerM: 0.1, cacheWritePerM: 0.8, outputPerM: 3.2 },
+  { match: /(?:^|\/|person-)glm[- ]?4/i, inputPerM: 0.3, cacheReadPerM: 0.04, cacheWritePerM: 0.3, outputPerM: 1.2 },
+
+  // Doubao Seed models (opaque numeric aliases like "9" stay intentionally unpriced)
+  { match: /(?:^|\/)seed[-._ ]?lite/i, inputPerM: 0.05, cacheReadPerM: 0.01, cacheWritePerM: 0, outputPerM: 0.2 },
+  { match: /(?:^|\/)(?:seed[-._ ]?2|doubao[-._ ]?2)/i, inputPerM: 0.3, cacheReadPerM: 0.06, cacheWritePerM: 0, outputPerM: 1.2 },
 
   // Tencent Hunyuan / WorkBuddy
-  { match: /(^|\/)hy4free/i, inputPerM: 0, cacheReadPerM: 0, cacheWritePerM: 0, outputPerM: 0 },
-  { match: /(^|\/)hy4/i, inputPerM: 0.6, cacheReadPerM: 0.06, cacheWritePerM: 0.6, outputPerM: 2.4 },
-  { match: /(^|\/)hy3/i, inputPerM: 0.2, cacheReadPerM: 0.02, cacheWritePerM: 0.2, outputPerM: 0.8 },
+  { match: /(?:^|\/)(?:hy4free|hy4\.1-flash)(?!-paid)/i, inputPerM: 0, cacheReadPerM: 0, cacheWritePerM: 0, outputPerM: 0 },
+  { match: /(?:^|\/)hy4\.1-flash-paid/i, inputPerM: 0.05, cacheReadPerM: 0.005, cacheWritePerM: 0, outputPerM: 0.2 },
+  { match: /(?:^|\/)hy4/i, inputPerM: 0.6, cacheReadPerM: 0.06, cacheWritePerM: 0.6, outputPerM: 2.4 },
+  { match: /(?:^|\/)hy3/i, inputPerM: 0.2, cacheReadPerM: 0.02, cacheWritePerM: 0.2, outputPerM: 0.8 },
 ])
 
 /** Provider fallback pricing when CLI uses `"default"` model alias. */
@@ -577,10 +584,11 @@ export class UsageLedger {
     const add = (bucket = emptyBucket()) => delta.creditsOnly
       ? addCreditsOnly(bucket, delta.creditsUsed) : addIntoBucket(bucket, delta)
     data.updatedAt = Math.max(data.updatedAt, time)
-    data.totals = add(data.totals)
+    const totals = add(data.totals)
+    data.totals = delta.creditsOnly ? totals : { ...totals, priced: Boolean(totals.priced || delta.priced) }
     const byAgent = add(data.byAgent[agent])
     byAgent.lastUsedAt = Math.max(byAgent.lastUsedAt || 0, time)
-    data.byAgent[agent] = byAgent
+    data.byAgent[agent] = delta.creditsOnly ? byAgent : { ...byAgent, priced: Boolean(byAgent.priced || delta.priced) }
     const key = `${provider}/${model}`
     const route = add(data.byRoute[key])
     data.byRoute[key] = {
@@ -588,7 +596,8 @@ export class UsageLedger {
       lastUsedAt: Math.max(route.lastUsedAt || 0, time),
     }
     const day = localDateKey(time)
-    data.daily[day] = add(data.daily[day])
+    const daily = add(data.daily[day])
+    data.daily[day] = delta.creditsOnly ? daily : { ...daily, priced: Boolean(daily.priced || delta.priced) }
     const days = Object.keys(data.daily).sort()
     while (days.length > 60) delete data.daily[days.shift()]
   }

@@ -378,6 +378,44 @@ test('resolveModelPricing & estimateUsageUsd compute API-equivalent USD accurate
   const unpriced = estimateUsageUsd({ inputTokens: 1000, outputTokens: 500 }, unknown)
   assert.equal(unpriced.priced, false)
   assert.equal(unpriced.usd, 0)
+
+  // DeepSeek aligned 1:1 with billing-core.js USD list prices
+  assert.deepEqual(resolveModelPricing('cli-doubao', 'person-deepseek-v4-1-flash-261017'), {
+    inputPerM: 0.15, cacheReadPerM: 0.003, cacheWritePerM: 0, outputPerM: 0.6,
+  })
+  assert.deepEqual(resolveModelPricing('cli-zcode', 'deepseek/deepseek-v4-pro'), {
+    inputPerM: 0.66, cacheReadPerM: 0.022, cacheWritePerM: 0, outputPerM: 1.98,
+  })
+
+  // WorkBuddy free vs paid hy4.1-flash
+  assert.equal(resolveModelPricing('cli-workbuddy', 'hy4.1-flash').inputPerM, 0)
+  assert.ok(resolveModelPricing('cli-workbuddy', 'hy4.1-flash-paid').inputPerM > 0)
+
+  // Opaque Doubao numeric alias remains unpriced
+  assert.equal(resolveModelPricing('cli-doubao', '9'), null)
+
+  // UsageLedger propagates priced accurately
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-usage-priced-'))
+  try {
+    const ledger = new UsageLedger(join(dir, 'u.json'))
+    ledger.recordSessionEvent('s1', {
+      type: 'assistant/message',
+      seq: 1,
+      message: { source: { provider: 'cli-doubao', model: '9' } },
+      usage: { inputTokens: 1000, outputTokens: 200 },
+    })
+    assert.equal(ledger.snapshot().totals.priced, false)
+    assert.equal(ledger.snapshot().agents[0].priced, false)
+    ledger.recordSessionEvent('s1', {
+      type: 'assistant/message',
+      seq: 2,
+      message: { source: { provider: 'cli-codex', model: 'gpt-6.3-astra' } },
+      usage: { inputTokens: 1000, outputTokens: 200 },
+    })
+    assert.equal(ledger.snapshot().totals.priced, true)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('stale ledger instances merge token and credit deltas and do not resurrect a reset', () => {

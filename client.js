@@ -1727,6 +1727,47 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function parseModelBillingBadges(description) {
+      if (typeof description !== 'string' || !description) {
+        return { cleanSubline: '', creditLabel: null, isFreeCredit: false, noCreditLabel: null, highUsageLabel: null }
+      }
+      let clean = description
+      let creditLabel = null
+      let isFreeCredit = false
+
+      const mPrefix = /(?:^|[\s·(])x(\d+(?:\.\d+)?)(?:\s*credits?)?(?=$|[\s·),])/i.exec(clean)
+      const mSuffix = !mPrefix
+        ? /(?:^|[\s·(])(\d+(?:\.\d+)?)\s*(?:x\s*credits?|倍\s*积分?)(?=$|[\s·),])/i.exec(clean)
+        : null
+      const hit = mPrefix || mSuffix
+      if (hit) {
+        const val = Number(hit[1])
+        isFreeCredit = Number.isFinite(val) && val === 0
+        creditLabel = isFreeCredit ? '免费 x0' : `x${hit[1]} 积分`
+        clean = clean.replace(hit[0], ' ')
+      }
+
+      let noCreditLabel = null
+      if (/自定义\s*(?:API|模型)[（(]不扣积分[)）]/.test(clean)) {
+        noCreditLabel = '不扣积分'
+        clean = clean.replace(/自定义\s*(?:API|模型)[（(]不扣积分[)）]/g, ' ')
+      }
+
+      let highUsageLabel = null
+      const highMatch = /(1M\s*上下文高消耗|支持\s*Fast\s*加速[（(]高消耗[)）])/.exec(clean)
+      if (highMatch) {
+        highUsageLabel = highMatch[1].includes('Fast') ? 'Fast 高消耗' : '1M 高消耗'
+        clean = clean.replace(highMatch[0], ' ')
+      }
+
+      clean = clean
+        .replace(/\s*·\s*·\s*/g, ' · ')
+        .replace(/^[\s·]+|[\s·]+$/g, '')
+        .trim()
+
+      return { cleanSubline: clean, creditLabel, isFreeCredit, noCreditLabel, highUsageLabel }
+    }
+
     function presetLabelFor(preset) {
       const id = preset?.id || 'standard'
       const zh = PRESET_ZH_LABELS[id]
@@ -2430,13 +2471,8 @@ window.__ModuleLoader__.load({
                     const selected = state.current?.provider === group.id && state.current?.model === model.id
                     const highlighted = idx === highlightIdx
                     const subline = model.description || (model.id !== model.name && model.id !== 'default' ? model.id : '')
-                    const creditMatch = typeof model.description === 'string'
-                      ? model.description.match(/x(\d+(?:\.\d+)?)\s*credits?/i)
-                      : null
-                    const isFreeCredit = creditMatch && Number(creditMatch[1]) === 0
-                    const cleanSubline = creditMatch
-                      ? subline.replace(/x\d+(?:\.\d+)?\s*credits?/i, '').trim()
-                      : subline
+                    const badge = parseModelBillingBadges(model.description)
+                    const cleanSubline = model.description ? badge.cleanSubline : subline
                     return h('button', {
                       key: `${group.id}/${model.id}`,
                       ref: (node) => { itemRefs.current[idx] = node },
@@ -2452,10 +2488,16 @@ window.__ModuleLoader__.load({
                         h('span', { className: 'ca-row-title' }, model.name),
                         cleanSubline ? h('span', { className: 'ca-row-sub' }, cleanSubline) : null,
                       ),
-                      creditMatch
+                      badge.creditLabel
                         ? h('span', {
-                            className: `ca-credit-chip ${isFreeCredit ? 'ca-credit-free' : ''}`,
-                          }, isFreeCredit ? '免费 x0' : `x${creditMatch[1]} 积分`)
+                            className: `ca-credit-chip ${badge.isFreeCredit ? 'ca-credit-free' : ''}`,
+                          }, badge.creditLabel)
+                        : null,
+                      !badge.creditLabel && badge.noCreditLabel
+                        ? h('span', { className: 'ca-credit-chip ca-credit-free' }, badge.noCreditLabel)
+                        : null,
+                      badge.highUsageLabel
+                        ? h('span', { className: 'ca-credit-chip' }, badge.highUsageLabel)
                         : null,
                       selected ? h('span', { className: 'ca-row-check' }, h(CheckIcon)) : null,
                     )
@@ -3234,11 +3276,17 @@ window.__ModuleLoader__.load({
           h('div', { className: 'ca-kpi-grid' },
             h('div', { className: 'ca-kpi' },
               h('span', { className: 'ca-kpi-label' }, '累计等效费用'),
-              h('span', { className: 'ca-kpi-val' }, formatUsd(usage.totals.estimatedUsd)),
+              h('span', { className: 'ca-kpi-val' },
+                (usage.totals.totalTokens || 0) > 0 && usage.totals.priced === false && !(usage.totals.estimatedUsd > 0)
+                  ? '未定价'
+                  : formatUsd(usage.totals.estimatedUsd)),
             ),
             h('div', { className: 'ca-kpi' },
               h('span', { className: 'ca-kpi-label' }, '今日等效费用'),
-              h('span', { className: 'ca-kpi-val' }, formatUsd(usage.today.estimatedUsd)),
+              h('span', { className: 'ca-kpi-val' },
+                (usage.today.totalTokens || 0) > 0 && usage.today.priced === false && !(usage.today.estimatedUsd > 0)
+                  ? '未定价'
+                  : formatUsd(usage.today.estimatedUsd)),
             ),
             (usage.totals.creditsUsed || 0) > 0 ? h('div', { className: 'ca-kpi' },
               h('span', { className: 'ca-kpi-label' }, '累计实扣积分'),
@@ -3274,9 +3322,10 @@ window.__ModuleLoader__.load({
                     ),
                     h('div', { className: 'ca-agent-usage-right' },
                       h('span', { className: 'ca-agent-usage-usd' },
-                        (a.creditsUsed || 0) > 0
-                          ? `${formatCredits(a.creditsUsed)} · ${formatUsd(a.estimatedUsd)}`
-                          : formatUsd(a.estimatedUsd)),
+                        (() => {
+                          const usdText = a.priced === false && !(a.estimatedUsd > 0) ? '未定价' : formatUsd(a.estimatedUsd)
+                          return (a.creditsUsed || 0) > 0 ? `${formatCredits(a.creditsUsed)} · ${usdText}` : usdText
+                        })()),
                       h('span', { className: 'ca-agent-usage-tok' }, `${formatTokens(a.totalTokens)} tok`),
                     ),
                   )

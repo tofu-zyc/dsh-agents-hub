@@ -327,7 +327,11 @@ export class LiveAssistantAttempt {
     const cacheWriteTokens = Math.max(0, Number(usage.cacheWriteTokens ?? 0))
     if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && cacheWriteTokens === 0) return
     // DSH TokenUsage requires disjoint inputTokens (uncached) vs cacheReadTokens
-    const uncachedInput = Math.max(0, inputTokens - cacheReadTokens)
+    const uncachedInput = usage.inputTokensIncludesCache === false
+      ? inputTokens
+      : (usage.inputTokensIncludesCache === true
+          ? Math.max(0, inputTokens - cacheReadTokens)
+          : (inputTokens >= cacheReadTokens ? inputTokens - cacheReadTokens : inputTokens))
     const tokenUsage = {
       inputTokens: uncachedInput,
       outputTokens,
@@ -1154,10 +1158,29 @@ export async function executeCliTurnOnAgent({
 
         if (ev.type === 'usage') {
           if (typeof ev.creditsUsed === 'number' && Number.isFinite(ev.creditsUsed) && ev.creditsUsed > 0) {
-            turnCreditsUsed = Number((turnCreditsUsed + ev.creditsUsed).toFixed(4))
+            if (ev.creditsMode === 'total') {
+              turnCreditsUsed = Math.max(turnCreditsUsed, Number(ev.creditsUsed.toFixed(4)))
+            } else {
+              turnCreditsUsed = Number((turnCreditsUsed + ev.creditsUsed).toFixed(4))
+            }
           }
           if ((ev.inputTokens || 0) > 0 || (ev.outputTokens || 0) > 0 || (ev.cacheReadTokens || 0) > 0 || (ev.cacheWriteTokens || 0) > 0) {
-            latestUsage = ev
+            if (ev.cumulative === false && latestUsage) {
+              latestUsage = {
+                type: 'usage',
+                inputTokens: (latestUsage.inputTokens || 0) + (ev.inputTokens || 0),
+                outputTokens: (latestUsage.outputTokens || 0) + (ev.outputTokens || 0),
+                cacheReadTokens: (latestUsage.cacheReadTokens || 0) + (ev.cacheReadTokens || 0),
+                cacheWriteTokens: (latestUsage.cacheWriteTokens || 0) + (ev.cacheWriteTokens || 0),
+                reasoningTokens: (latestUsage.reasoningTokens || 0) + (ev.reasoningTokens || 0),
+                inputTokensIncludesCache: ev.inputTokensIncludesCache ?? latestUsage.inputTokensIncludesCache,
+                cumulative: true,
+              }
+            } else if (ev.cumulative === false) {
+              latestUsage = { ...ev }
+            } else {
+              latestUsage = ev
+            }
           }
           return
         }
@@ -1228,13 +1251,13 @@ export async function executeCliTurnOnAgent({
 
     // Real-time credit delta measurement & live quota refresh right after turn completion
     if (rpcService && typeof rpcService.quotas === 'function') {
-      if (runtime === 'minimax' && turnCreditsUsed <= 0 && typeof preCreditsRemaining === 'number') {
+      if ((runtime === 'minimax' || runtime === 'qoder') && turnCreditsUsed <= 0 && typeof preCreditsRemaining === 'number') {
         try {
           const fresh = await Promise.race([
             rpcService.quotas(true),
             new Promise(resolve => setTimeout(() => resolve(null), 4000)),
           ])
-          const postCard = fresh?.runtimes?.find?.(r => r.runtime === 'minimax')
+          const postCard = fresh?.runtimes?.find?.(r => r.runtime === runtime)
           if (typeof postCard?.creditsRemaining === 'number' && postCard.creditsRemaining < preCreditsRemaining) {
             turnCreditsUsed = Number((preCreditsRemaining - postCard.creditsRemaining).toFixed(4))
           }

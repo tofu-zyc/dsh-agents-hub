@@ -34,6 +34,7 @@ if (existsSync(DSH_ALPHA_NM)) {
 }
 
 const { executeCliTurnOnAgent, buildPromptFromMessages } = await import('../bridge.js')
+const { Session: DshSession } = await import('@deepseek-ai/dsh-session-store')
 
 function createMockSession(id = 'session-test-1') {
   const events = []
@@ -566,4 +567,79 @@ test('client.js includes mobile bottom-sheet, responsive breakpoints, hero/dock 
   assert.ok(src.includes('.ca-rt-top'))
   assert.ok(src.includes('.ca-rt-subrow'))
   assert.ok(src.includes('DSH 工具共享桥（插件工具 + MCP → 全部 CLI）'))
+})
+
+test('executeCliTurnOnAgent preserves disjoint inputTokens, accumulates non-cumulative steps, and dedupes total credits', async () => {
+  const mkAgent = (id) => {
+    const log = []
+    const session = DshSession.fromData({
+      header: { id, cwd: 'D:/program/test', version: 4, isSeeded: false, createdAt: Date.now() },
+      inheritedEventCount: 0,
+      snapshotEvents: () => [...log],
+      append: (evs) => { log.push(...(Array.isArray(evs) ? evs : [evs])) },
+    }, { mode: 'create' })
+    return {
+      id,
+      session,
+      inbox: { nextStep: [], nextTurn: [] },
+      on() { return () => {} },
+      events: createEventBus(),
+    }
+  }
+  const bus = createEventBus()
+  const fakeCtx = {
+    on: bus.on,
+    events: { dispatch: () => [] },
+    get: () => undefined,
+    logger: { warn() {}, info() {} },
+  }
+
+  // Case 1: disjoint inputTokens + non-cumulative multi-step usage + total credits
+  const agent1 = mkAgent('billing-disjoint')
+  await executeCliTurnOnAgent({
+    ctx: fakeCtx,
+    agent: agent1,
+    turn: 1,
+    claimedMessages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    runtime: 'claude',
+    command: 'claude',
+    modelSelection: { provider: 'cli-claude', model: 'sonnet' },
+    runtimeConfig: {},
+    bindingProjectionHandle: { stateOf: () => ({ sessions: {}, activeRuntime: null }) },
+    signal: new AbortController().signal,
+    runTurnImpl: async ({ onEvent }) => {
+      onEvent({ type: 'text-delta', text: 'ok' })
+      onEvent({ type: 'usage', inputTokens: 500, cacheReadTokens: 50000, outputTokens: 100, inputTokensIncludesCache: false, cumulative: false, creditsUsed: 0.4, creditsMode: 'total' })
+      onEvent({ type: 'usage', inputTokens: 300, cacheReadTokens: 20000, outputTokens: 50, inputTokensIncludesCache: false, cumulative: false, creditsUsed: 0.9, creditsMode: 'total' })
+    },
+  })
+  const msg1 = agent1.session.snapshotEvents().find(e => e.type === 'assistant/message')
+  assert.equal(msg1.data.usage.inputTokens, 800)
+  assert.equal(msg1.data.usage.cacheReadTokens, 70000)
+  assert.equal(msg1.data.usage.outputTokens, 150)
+  const cred1 = agent1.session.snapshotEvents().find(e => e.type === 'plugin:cli-agents/credits')
+  assert.equal(cred1.data.creditsUsed, 0.9)
+
+  // Case 2: inclusive inputTokens normalizes uncached input cleanly
+  const agent2 = mkAgent('billing-inclusive')
+  await executeCliTurnOnAgent({
+    ctx: fakeCtx,
+    agent: agent2,
+    turn: 1,
+    claimedMessages: [{ id: 'u2', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    runtime: 'codex',
+    command: 'codex',
+    modelSelection: { provider: 'cli-codex', model: 'gpt-6.3-astra' },
+    runtimeConfig: {},
+    bindingProjectionHandle: { stateOf: () => ({ sessions: {}, activeRuntime: null }) },
+    signal: new AbortController().signal,
+    runTurnImpl: async ({ onEvent }) => {
+      onEvent({ type: 'text-delta', text: 'ok' })
+      onEvent({ type: 'usage', inputTokens: 50500, cacheReadTokens: 50000, outputTokens: 200, inputTokensIncludesCache: true, cumulative: true })
+    },
+  })
+  const msg2 = agent2.session.snapshotEvents().find(e => e.type === 'assistant/message')
+  assert.equal(msg2.data.usage.inputTokens, 500)
+  assert.equal(msg2.data.usage.cacheReadTokens, 50000)
+  assert.equal(msg2.data.usage.outputTokens, 200)
 })

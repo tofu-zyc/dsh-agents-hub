@@ -403,6 +403,49 @@ function parseContextCount(text) {
 }
 
 /**
+ * Extract a numeric credit multiplier from ACP metadata or description text.
+ * Supports `"x0.53"`, `"x0.29 credits"`, `"0.5x"`, `"2x"`, `"1.5倍"`, or numbers >= 0.
+ */
+export function extractCreditMultiplier(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+    const label = raw === 0 ? 'x0.00' : `x${Number(raw.toFixed(4))}`
+    return { multiplier: raw, text: `${label} credits` }
+  }
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const mPrefix = /(?:^|[\s·(])x(\d+(?:\.\d+)?)(?:\s*credits?)?(?=$|[\s·),])/i.exec(trimmed)
+  if (mPrefix) {
+    const val = Number(mPrefix[1])
+    if (Number.isFinite(val) && val >= 0) {
+      return { multiplier: val, text: `x${mPrefix[1]} credits` }
+    }
+  }
+  const mSuffix = /(?:^|[\s·(])(\d+(?:\.\d+)?)\s*(?:x\s*credits?|倍\s*积分?)(?=$|[\s·),])/i.exec(trimmed)
+  if (mSuffix) {
+    const val = Number(mSuffix[1])
+    if (Number.isFinite(val) && val >= 0) {
+      return { multiplier: val, text: `x${mSuffix[1]} credits` }
+    }
+  }
+  return null
+}
+
+function inferInputIncludesCache(usageObj, defaultIncludesCache = true) {
+  if (!usageObj || typeof usageObj !== 'object') return defaultIncludesCache
+  const total = Number(usageObj.totalTokens ?? usageObj.total_tokens ?? 0)
+  const inp = Number(usageObj.inputTokens ?? usageObj.input_tokens ?? usageObj.prompt_tokens ?? 0)
+  const out = Number(usageObj.outputTokens ?? usageObj.output_tokens ?? usageObj.completion_tokens ?? 0)
+  const cr = Number(usageObj.cachedInputTokens ?? usageObj.cachedReadTokens ?? usageObj.cacheReadTokens ?? usageObj.cache_read_tokens ?? usageObj.cache_read_input_tokens ?? 0)
+  const cw = Number(usageObj.cacheWriteInputTokens ?? usageObj.cachedWriteTokens ?? usageObj.cacheWriteTokens ?? usageObj.cache_write_tokens ?? usageObj.cache_creation_input_tokens ?? 0)
+  if (total > 0 && cr > 0) {
+    if (Math.abs((inp + cr + cw + out) - total) <= 2) return false
+    if (Math.abs((inp + out) - total) <= 2 || Math.abs((inp + cw + out) - total) <= 2) return true
+  }
+  return defaultIncludesCache
+}
+
+/**
  * Build structured arguments for a Codex `web_search` / `webSearch` item.
  * Reports `hasInfo: false` when `item/started` arrives with empty fields so
  * callers can wait for `item/completed` instead of locking `{"query":""}`.
@@ -537,6 +580,8 @@ export function createCodexParser(emit) {
           cacheReadTokens: Number(ev.usage.cached_input_tokens ?? 0),
           cacheWriteTokens: Number(ev.usage.cache_write_input_tokens ?? 0),
           reasoningTokens: Number(ev.usage.reasoning_output_tokens ?? 0),
+          inputTokensIncludesCache: true,
+          cumulative: true,
         })
         return
       }
@@ -811,6 +856,8 @@ export function createKimiParser(emit) {
             inputTokens: Number(ev.usage.prompt_tokens ?? ev.usage.input_tokens ?? 0),
             outputTokens: Number(ev.usage.completion_tokens ?? ev.usage.output_tokens ?? 0),
             cacheReadTokens: Number(ev.usage.cache_read_tokens ?? 0),
+            inputTokensIncludesCache: inferInputIncludesCache(ev.usage, true),
+            cumulative: false,
           })
         }
         return
@@ -839,7 +886,8 @@ export function createKimiParser(emit) {
  *
  * @param {(event: object) => void} emit
  */
-export function createKimiAcpUpdateHandler(emit) {
+export function createKimiAcpUpdateHandler(emit, options = {}) {
+  const runtime = options?.runtime ?? ''
   // toolCallId -> { name, started, finished, rawInput, lastOutput }
   const tools = new Map()
 
@@ -877,21 +925,46 @@ export function createKimiAcpUpdateHandler(emit) {
 
       if (kind === 'usage_update') {
         const u = update._meta?.antigravity?.turnUsage ?? update.usage
-        const rawCredits = update._meta?.totalCredit
-          ?? update._meta?.credit
-          ?? update._meta?.credits
-          ?? update._meta?.usedCredits
-          ?? update._meta?.['codebuddy.ai/totalCredit']
-          ?? update._meta?.['codebuddy.ai/credits']
-          ?? update._meta?.['minimax-code/credits']
-          ?? u?.credits
-          ?? u?.total_credits
-        const creditsUsed = typeof rawCredits === 'number' && Number.isFinite(rawCredits) && rawCredits > 0
-          ? rawCredits
-          : (typeof rawCredits === 'string' && Number.isFinite(Number(rawCredits)) && Number(rawCredits) > 0
-              ? Number(rawCredits)
-              : 0)
+        const totalCreditCandidates = [
+          update._meta?.totalCredit,
+          update._meta?.['codebuddy.ai/totalCredit'],
+          u?.total_credits,
+        ]
+        const deltaCreditCandidates = [
+          update._meta?.credit,
+          update._meta?.credits,
+          update._meta?.usedCredits,
+          update._meta?.['codebuddy.ai/credits'],
+          update._meta?.['minimax-code/credits'],
+          u?.credits,
+        ]
+        const parseCreditVal = (v) => {
+          if (typeof v === 'number' && Number.isFinite(v) && v > 0) return v
+          if (typeof v === 'string' && v.trim() && Number.isFinite(Number(v)) && Number(v) > 0) return Number(v)
+          return 0
+        }
+        let creditsUsed = 0
+        let creditsMode = 'delta'
+        for (const cand of totalCreditCandidates) {
+          const val = parseCreditVal(cand)
+          if (val > 0) {
+            creditsUsed = val
+            creditsMode = 'total'
+            break
+          }
+        }
+        if (creditsUsed <= 0) {
+          for (const cand of deltaCreditCandidates) {
+            const val = parseCreditVal(cand)
+            if (val > 0) {
+              creditsUsed = val
+              creditsMode = 'delta'
+              break
+            }
+          }
+        }
         if ((u && typeof u === 'object') || creditsUsed > 0) {
+          const defaultIncludesCache = runtime === 'minimax' ? false : true
           emit({
             type: 'usage',
             inputTokens: Number(u?.inputTokens ?? u?.input_tokens ?? 0),
@@ -899,7 +972,9 @@ export function createKimiAcpUpdateHandler(emit) {
             cacheReadTokens: Number(u?.cachedReadTokens ?? u?.cache_read_tokens ?? 0),
             cacheWriteTokens: Number(u?.cachedWriteTokens ?? u?.cache_write_tokens ?? 0),
             reasoningTokens: Number(u?.thoughtTokens ?? u?.thinking_tokens ?? 0),
-            ...(creditsUsed > 0 ? { creditsUsed } : {}),
+            inputTokensIncludesCache: inferInputIncludesCache(u, defaultIncludesCache),
+            cumulative: true,
+            ...(creditsUsed > 0 ? { creditsUsed, creditsMode } : {}),
           })
         }
         return
@@ -1071,7 +1146,7 @@ export function runKimiStreamTurn(options) {
     let resolveSteerCancelWait = null
     let suppressUpdatesForCancel = false
     let replaying = false
-    const updateHandler = createKimiAcpUpdateHandler(onEvent)
+    const updateHandler = createKimiAcpUpdateHandler(onEvent, { runtime })
 
     steerChannel?.registerHandler?.(async (steerPayload) => {
       if (steerPayload?.prompt) pendingSteerPrompts.push(steerPayload.prompt)
@@ -1595,6 +1670,7 @@ export function runKimiStreamTurn(options) {
         }
         if (promptResult?.usage && typeof promptResult.usage === 'object') {
           const u = promptResult.usage
+          const defaultIncludesCache = runtime === 'minimax' ? false : true
           onEvent({
             type: 'usage',
             inputTokens: Number(u.inputTokens ?? u.input_tokens ?? 0),
@@ -1602,6 +1678,8 @@ export function runKimiStreamTurn(options) {
             cacheReadTokens: Number(u.cachedReadTokens ?? u.cache_read_tokens ?? 0),
             cacheWriteTokens: Number(u.cachedWriteTokens ?? u.cache_write_tokens ?? 0),
             reasoningTokens: Number(u.thoughtTokens ?? u.thinking_tokens ?? 0),
+            inputTokensIncludesCache: inferInputIncludesCache(u, defaultIncludesCache),
+            cumulative: true,
           })
         }
 
@@ -1713,6 +1791,8 @@ export function createPiParser(emit) {
             cacheReadTokens: Number(msg.usage.cacheRead ?? 0),
             cacheWriteTokens: Number(msg.usage.cacheWrite ?? 0),
             reasoningTokens: Number(msg.usage.reasoning ?? 0),
+            inputTokensIncludesCache: false,
+            cumulative: false,
           })
         }
         if (msg.stopReason === 'error' && msg.errorMessage) {
@@ -2089,6 +2169,8 @@ export function createAgyParser(emit) {
             outputTokens: Number(s.usage.output_tokens ?? 0),
             cacheReadTokens: Number(s.usage.cache_read_tokens ?? 0),
             reasoningTokens: Number(s.usage.thinking_tokens ?? 0),
+            inputTokensIncludesCache: inferInputIncludesCache(s.usage, true),
+            cumulative: false,
           })
         }
         return
@@ -2110,6 +2192,8 @@ export function createAgyParser(emit) {
             outputTokens: Number(r.usage.output_tokens ?? 0),
             cacheReadTokens: Number(r.usage.cache_read_tokens ?? 0),
             reasoningTokens: Number(r.usage.thinking_tokens ?? 0),
+            inputTokensIncludesCache: inferInputIncludesCache(r.usage, true),
+            cumulative: true,
           })
         }
         if (r.status && r.status !== 'SUCCESS') {
@@ -2241,6 +2325,8 @@ export function runCodexAppServerTurn(options) {
     const pending = new Map()
     const streamedItems = new Set()
     const startedTools = new Map() // itemId -> { name, args }
+    let prevThreadTotal = null
+    let turnAccumulated = null
 
     steerChannel?.registerHandler?.(async (steerPayload) => {
       const steerInput = [{ type: 'text', text: steerPayload.prompt || '', text_elements: [] }]
@@ -2677,15 +2763,51 @@ export function runCodexAppServerTurn(options) {
       }
 
       if (method === 'thread/tokenUsage/updated' && params.tokenUsage) {
-        const u = params.tokenUsage.last ?? params.tokenUsage.total
-        if (u && typeof u === 'object') {
+        const readBreakdown = (b) => b && typeof b === 'object' ? {
+          inputTokens: Number(b.inputTokens ?? 0),
+          cacheReadTokens: Number(b.cachedInputTokens ?? b.cacheReadTokens ?? 0),
+          cacheWriteTokens: Number(b.cacheWriteInputTokens ?? b.cacheWriteTokens ?? 0),
+          outputTokens: Number(b.outputTokens ?? 0),
+          reasoningTokens: Number(b.reasoningOutputTokens ?? 0),
+        } : null
+        const total = readBreakdown(params.tokenUsage.total)
+        const last = readBreakdown(params.tokenUsage.last)
+        let step = null
+        if (total) {
+          if (prevThreadTotal !== null) {
+            step = {
+              inputTokens: Math.max(0, total.inputTokens - prevThreadTotal.inputTokens),
+              cacheReadTokens: Math.max(0, total.cacheReadTokens - prevThreadTotal.cacheReadTokens),
+              cacheWriteTokens: Math.max(0, total.cacheWriteTokens - prevThreadTotal.cacheWriteTokens),
+              outputTokens: Math.max(0, total.outputTokens - prevThreadTotal.outputTokens),
+              reasoningTokens: Math.max(0, total.reasoningTokens - prevThreadTotal.reasoningTokens),
+            }
+          } else if (!externalSessionId) {
+            step = total
+          } else {
+            step = last ?? total
+          }
+          prevThreadTotal = total
+        } else if (last) {
+          step = last
+        }
+        if (step) {
+          if (!turnAccumulated) {
+            turnAccumulated = { ...step }
+          } else {
+            turnAccumulated = {
+              inputTokens: turnAccumulated.inputTokens + step.inputTokens,
+              cacheReadTokens: turnAccumulated.cacheReadTokens + step.cacheReadTokens,
+              cacheWriteTokens: turnAccumulated.cacheWriteTokens + step.cacheWriteTokens,
+              outputTokens: turnAccumulated.outputTokens + step.outputTokens,
+              reasoningTokens: turnAccumulated.reasoningTokens + step.reasoningTokens,
+            }
+          }
           onEvent({
             type: 'usage',
-            inputTokens: Number(u.inputTokens ?? 0),
-            cacheReadTokens: Number(u.cachedInputTokens ?? u.cacheReadTokens ?? 0),
-            cacheWriteTokens: Number(u.cacheWriteInputTokens ?? u.cacheWriteTokens ?? 0),
-            outputTokens: Number(u.outputTokens ?? 0),
-            reasoningTokens: Number(u.reasoningOutputTokens ?? 0),
+            ...turnAccumulated,
+            inputTokensIncludesCache: true,
+            cumulative: true,
           })
         }
         return
@@ -2808,6 +2930,7 @@ export function runCodexAppServerTurn(options) {
         let currentPrompt = prompt
         let currentImagePaths = imagePaths
         for (let pass = 0; pass < 20; pass += 1) {
+          turnAccumulated = null
           const turnDonePromise = new Promise((res, rej) => {
             resolveTurnDone = res
             rejectTurnDone = rej
@@ -3308,10 +3431,16 @@ export function parseCodexModelsList(list) {
     const efforts = normalizeEfforts(item.supportedReasoningEfforts ?? item.supported_reasoning_levels)
     const defaultEffort = item.defaultReasoningEffort ?? item.default_reasoning_level
     const contextWindow = positiveInt(item.context_window ?? item.contextWindow ?? item.max_context_window)
+    const fastTier = Array.isArray(item.serviceTiers)
+      ? item.serviceTiers.find(t => t && (t.id === 'priority' || /fast/i.test(String(t.name || ''))))
+      : null
+    const baseDesc = typeof item.description === 'string' ? item.description.trim() : ''
+    const fastNote = fastTier ? '支持 Fast 加速（高消耗）' : ''
+    const desc = [baseDesc, fastNote && !/fast|高消耗/i.test(baseDesc) ? fastNote : ''].filter(Boolean).join(' · ')
     models.push({
       id,
       name: String(name),
-      ...(typeof item.description === 'string' && item.description ? { description: item.description } : {}),
+      ...(desc ? { description: desc } : {}),
       ...(contextWindow ? { contextWindow } : {}),
       efforts,
       ...(typeof defaultEffort === 'string' ? { defaultEffort } : {}),
@@ -3801,7 +3930,9 @@ export function createStreamJsonEventHandler(onEvent, { onSession } = {}) {
             outputTokens: Number(u.output_tokens ?? 0),
             cacheReadTokens: Number(u.cache_read_input_tokens ?? 0),
             cacheWriteTokens: Number(u.cache_creation_input_tokens ?? 0),
-            ...(creditsUsed > 0 ? { creditsUsed } : {}),
+            inputTokensIncludesCache: false,
+            cumulative: true,
+            ...(creditsUsed > 0 ? { creditsUsed, creditsMode: 'total' } : {}),
           })
         }
       }
@@ -3979,17 +4110,33 @@ async function queryAcpSessionModels(resolved, acpArgs = ['acp'], { timeoutMs = 
                     .map(e => (typeof e === 'string' ? e : e?.value))
                     .filter(v => v && v !== 'default'),
                 )
-                const credits = typeof m._meta?.credits === 'string'
-                  ? m._meta.credits
-                  : (typeof m.description === 'string' && /credit/i.test(m.description) ? m.description : '')
-                const desc = credits
-                  ? credits
-                  : (typeof m.description === 'string' ? m.description : undefined)
+                const rawCredit = m._meta?.credits ?? m._meta?.creditMultiplier ?? m._meta?.multiplier ?? m.description
+                const creditInfo = extractCreditMultiplier(rawCredit)
+                const rawDesc = typeof m.description === 'string' ? m.description.trim() : ''
+                const strippedDesc = creditInfo
+                  ? rawDesc
+                      .replace(/(?:^|[\s·(])x\d+(?:\.\d+)?(?:\s*credits?)?(?=$|[\s·),])/ig, ' ')
+                      .replace(/(?:^|[\s·(])\d+(?:\.\d+)?\s*(?:x\s*credits?|倍\s*积分?)(?=$|[\s·),])/ig, ' ')
+                      .replace(/\s*·\s*·\s*/g, ' · ')
+                      .replace(/^[\s·]+|[\s·]+$/g, '')
+                      .trim()
+                  : rawDesc
+                const mmMeta = m._meta?.['minimax-code/model']
+                const extraHints = []
+                if (mmMeta?.contextWindowOptionHints?.['1000000'] === 'higher_usage') {
+                  extraHints.push('1M 上下文高消耗')
+                }
+                if (m.modelId.startsWith('custom_provider:')) {
+                  extraHints.push('自定义 API（不扣积分）')
+                }
+                const desc = [strippedDesc, ...extraHints, creditInfo?.text || ''].filter(Boolean).join(' · ')
                 const contextWindow = positiveInt(
-                  m._meta?.contextWindow
+                  mmMeta?.contextLimit
+                  ?? m._meta?.defaultContextWindow
+                  ?? m._meta?.maxInputTokens
+                  ?? m._meta?.contextWindow
                   ?? m._meta?.context_window
                   ?? m._meta?.maxContextSize
-                  ?? m._meta?.['minimax-code/model']?.contextWindow
                   ?? m.contextWindow,
                 )
                 return {
@@ -4147,7 +4294,7 @@ export function parseQoderModelsOutput(stdout) {
         models.push({
           id: modelId,
           name: `${displayName} (自定义)`,
-          description: `Qoder 自定义模型 · ${modelId.slice(0, 8)}`,
+          description: `Qoder 自定义模型（不扣积分） · ${modelId.slice(0, 8)}`,
           efforts: RUNTIME_META.qoder.efforts,
         })
       }
@@ -4198,10 +4345,12 @@ function mapZcodeAvailableModels(available) {
       .filter(Boolean)
       .map(v => ({ id: v, name: v.charAt(0).toUpperCase() + v.slice(1) }))
     const defaultEffort = typeof item.reasoning?.defaultLevel === 'string' ? item.reasoning.defaultLevel : undefined
+    const isCodingPlan = /bigmodel.*coding[-_]?plan/i.test(providerId)
+    const billingNote = isCodingPlan ? 'Coding Plan' : '自定义 API（不扣积分）'
     models.push({
       id,
       name: `${label} (${providerLabel})`,
-      description: [providerLabel, ctxText].filter(Boolean).join(' · '),
+      description: [providerLabel, ctxText, billingNote].filter(Boolean).join(' · '),
       ...(contextWindow ? { contextWindow } : {}),
       ...(efforts.length > 0 ? { efforts } : {}),
       ...(defaultEffort ? { defaultEffort } : {}),
@@ -4312,10 +4461,12 @@ export function readZcodeModels(homeDir = homedir()) {
     if (seen.has(id)) return
     seen.add(id)
     const cw = positiveInt(contextWindow)
+    const isCodingPlan = /bigmodel.*coding[-_]?plan/i.test(providerId)
+    const billingNote = isCodingPlan ? 'Coding Plan' : '自定义 API（不扣积分）'
     models.push({
       id,
       name: `${modelId} (${providerLabel || providerId})`,
-      description: providerLabel || providerId,
+      description: [providerLabel || providerId, billingNote].filter(Boolean).join(' · '),
       ...(cw ? { contextWindow: cw } : {}),
       ...(efforts.length > 0 ? { efforts } : {}),
       ...(defaultEffort ? { defaultEffort } : {}),
@@ -4698,6 +4849,8 @@ export async function runZcodeAppServerTurn({
                 cacheReadTokens: Number(u.cacheReadTokens ?? u.cache_read_tokens ?? 0),
                 cacheWriteTokens: Number(u.cacheWriteTokens ?? u.cache_write_tokens ?? 0),
                 reasoningTokens: Number(u.reasoningTokens ?? u.reasoning_tokens ?? 0),
+                inputTokensIncludesCache: inferInputIncludesCache(u, false),
+                cumulative: true,
               })
             }
             resolveTurnDone?.()

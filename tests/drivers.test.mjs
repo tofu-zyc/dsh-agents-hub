@@ -24,6 +24,7 @@ import {
   formatCodexWebSearchOutput,
   formatAnthropicServerToolResult,
   createStreamJsonEventHandler,
+  extractCreditMultiplier,
   resolveRuntimeCommand,
   runCliTurn,
   runZcodeAppServerTurn,
@@ -577,4 +578,95 @@ test('runZcodeAppServerTurn defers empty tool.updated until real input arrives',
   assert.deepEqual(JSON.parse(starts[0].argumentsJson), { query: 'zcode docs' })
   assert.equal(ends.length, 1)
   assert.match(ends[0].output, /found 3 results/)
+})
+
+test('extractCreditMultiplier parses varied formats and ignores non-multiplier text', () => {
+  assert.deepEqual(extractCreditMultiplier('x0.53'), { multiplier: 0.53, text: 'x0.53 credits' })
+  assert.deepEqual(extractCreditMultiplier('x0.00 credits'), { multiplier: 0, text: 'x0.00 credits' })
+  assert.deepEqual(extractCreditMultiplier('x0.29 credits'), { multiplier: 0.29, text: 'x0.29 credits' })
+  assert.deepEqual(extractCreditMultiplier('1.5倍积分'), { multiplier: 1.5, text: 'x1.5 credits' })
+  assert.deepEqual(extractCreditMultiplier(0.7), { multiplier: 0.7, text: 'x0.7 credits' })
+  assert.equal(extractCreditMultiplier('fast reasoning model'), null)
+  assert.equal(extractCreditMultiplier(''), null)
+})
+
+test('usage events emit accurate inputTokensIncludesCache, cumulative, and creditsMode flags', async (t) => {
+  // Pi: disjoint & per-step
+  const piEvents = []
+  const pi = createPiParser(ev => piEvents.push(ev))
+  pi.handle({ type: 'message_end', message: { role: 'assistant', content: [], usage: { input: 500, output: 100, cacheRead: 10000 } } })
+  assert.equal(piEvents[0].inputTokensIncludesCache, false)
+  assert.equal(piEvents[0].cumulative, false)
+
+  // Claude / Qoder stream-json: disjoint & cumulative
+  const sjEvents = []
+  const sj = createStreamJsonEventHandler(ev => sjEvents.push(ev))
+  sj.handle({ type: 'result', usage: { input_tokens: 400, cache_read_input_tokens: 8000, output_tokens: 200 }, total_credits: 1.25 })
+  assert.equal(sjEvents[0].inputTokensIncludesCache, false)
+  assert.equal(sjEvents[0].cumulative, true)
+  assert.equal(sjEvents[0].creditsMode, 'total')
+
+  // ACP: totalCredit vs credit
+  const acpEvents = []
+  const acp = createKimiAcpUpdateHandler(ev => acpEvents.push(ev), { runtime: 'workbuddy' })
+  acp.handle({ sessionUpdate: 'usage_update', _meta: { 'codebuddy.ai/totalCredit': 0.8 }, usage: { inputTokens: 1000, outputTokens: 50 } })
+  acp.handle({ sessionUpdate: 'usage_update', _meta: { 'codebuddy.ai/credits': 0.3 }, usage: { inputTokens: 2000, outputTokens: 100 } })
+  assert.equal(acpEvents[0].creditsMode, 'total')
+  assert.equal(acpEvents[1].creditsMode, 'delta')
+
+  // Codex app-server multi-step fresh thread sums step deltas cleanly
+  const dir = mkdtempSync(join(tmpdir(), 'cli-agents-codex-usage-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const mockCli = join(dir, 'mock-codex-usage.cjs')
+  writeFileSync(mockCli, String.raw`
+    const { createInterface } = require('node:readline')
+    const send = obj => console.log(JSON.stringify(obj))
+    createInterface({ input: process.stdin }).on('line', line => {
+      if (!line.trim()) return
+      const msg = JSON.parse(line)
+      if (msg.method === 'initialize') send({ id: msg.id, result: { userAgent: 'mock/0.1' } })
+      else if (msg.method === 'thread/start') send({ id: msg.id, result: { thread: { id: 'thr-u-1' } } })
+      else if (msg.method === 'thread/resume') send({ id: msg.id, result: { thread: { id: msg.params.threadId } } })
+      else if (msg.method === 'turn/start') {
+        send({ id: msg.id, result: { turn: { id: 'turn-u-1' } } })
+        if (msg.params.threadId === 'thr-resumed') {
+          // Prior thread already had 10000/2000; step 1 adds 500/50; step 2 adds 700/80
+          send({ method: 'thread/tokenUsage/updated', params: { tokenUsage: {
+            total: { inputTokens: 10500, cachedInputTokens: 300, outputTokens: 2050 },
+            last: { inputTokens: 500, cachedInputTokens: 300, outputTokens: 50 },
+          } } })
+          send({ method: 'thread/tokenUsage/updated', params: { tokenUsage: {
+            total: { inputTokens: 11200, cachedInputTokens: 600, outputTokens: 2130 },
+            last: { inputTokens: 700, cachedInputTokens: 300, outputTokens: 80 },
+          } } })
+        } else {
+          send({ method: 'thread/tokenUsage/updated', params: { tokenUsage: {
+            total: { inputTokens: 1000, cachedInputTokens: 200, outputTokens: 100 },
+            last: { inputTokens: 1000, cachedInputTokens: 200, outputTokens: 100 },
+          } } })
+          send({ method: 'thread/tokenUsage/updated', params: { tokenUsage: {
+            total: { inputTokens: 2500, cachedInputTokens: 1200, outputTokens: 300 },
+            last: { inputTokens: 1500, cachedInputTokens: 1000, outputTokens: 200 },
+          } } })
+        }
+        send({ method: 'turn/completed', params: { turn: { id: 'turn-u-1', status: 'completed' } } })
+      }
+    })
+  `)
+
+  const freshEv = []
+  await runCliTurn({ runtime: 'codex', command: mockCli, cwd: dir, prompt: 'fresh', signal: AbortSignal.timeout(8000), onEvent: e => freshEv.push(e) })
+  const freshLast = freshEv.filter(e => e.type === 'usage').at(-1)
+  assert.equal(freshLast.inputTokens, 2500)
+  assert.equal(freshLast.cacheReadTokens, 1200)
+  assert.equal(freshLast.outputTokens, 300)
+  assert.equal(freshLast.inputTokensIncludesCache, true)
+  assert.equal(freshLast.cumulative, true)
+
+  const resumedEv = []
+  await runCliTurn({ runtime: 'codex', command: mockCli, cwd: dir, externalSessionId: 'thr-resumed', prompt: 'resume', signal: AbortSignal.timeout(8000), onEvent: e => resumedEv.push(e) })
+  const resumedLast = resumedEv.filter(e => e.type === 'usage').at(-1)
+  assert.equal(resumedLast.inputTokens, 1200)
+  assert.equal(resumedLast.cacheReadTokens, 600)
+  assert.equal(resumedLast.outputTokens, 130)
 })
