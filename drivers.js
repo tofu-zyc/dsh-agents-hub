@@ -19,12 +19,14 @@ import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, parse } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { killProcessTree, resolveSpawnTarget, runJsonLinesProcess, runQuickCommand } from './exec.js'
+import { globalCommand } from './cli-manager.js'
 import { resolveRuntimePermission } from './permissions.js'
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
+const HUB_VERSION = JSON.parse(readFileSync(join(PLUGIN_DIR, 'package.json'), 'utf8')).version
 export const PI_HUB_EXTENSION_PATH = join(PLUGIN_DIR, 'pi-hub-extension.mjs')
 
 export const DEFAULT_MODEL_ID = 'default'
@@ -170,6 +172,13 @@ export const RUNTIME_META = {
       { id: 'max', name: 'Max' },
     ],
   },
+  doubao: {
+    id: 'doubao', presetId: 'cli-doubao', providerId: 'cli-doubao',
+    name: '豆包', providerName: '豆包 CLI',
+    description: '豆包 CLI · ACP 会话与原生权限',
+    defaultCommand: 'doubao', billingType: 'subscription', order: 30,
+    efforts: [],
+  },
   opencode: {
     id: 'opencode',
     presetId: 'cli-opencode',
@@ -199,6 +208,9 @@ export function resolveRuntimeCommand(runtime, configuredCommand) {
   const isMac = process.platform === 'darwin'
   const home = homedir()
   const candidates = []
+  if (runtime === 'qoder' && (!configuredCommand || configuredCommand === 'qoderclicn')) {
+    candidates.push(join(home, '.qoder-cn', 'bin', 'qoderclicn', isWin ? 'qoderclicn.exe' : 'qoderclicn'))
+  }
   if (typeof configuredCommand === 'string' && configuredCommand.trim()) {
     candidates.push(configuredCommand.trim())
   }
@@ -207,8 +219,17 @@ export function resolveRuntimeCommand(runtime, configuredCommand) {
     candidates.push(meta.defaultCommand)
   }
 
+  if (meta) candidates.push(globalCommand(meta.defaultCommand))
+  // Desktop launches can inherit a minimal PATH. Check standard user installers too.
+  if (isWin && meta) {
+    candidates.push(join(dirname(process.execPath), meta.defaultCommand + '.cmd'))
+    if (process.env.APPDATA) candidates.push(join(process.env.APPDATA, 'npm', meta.defaultCommand + '.cmd'))
+    if (runtime === 'kimi') candidates.push(join(home, '.kimi-code', 'bin', 'kimi.exe'))
+    if (runtime === 'pi') candidates.push(join(home, '.pi', 'agent', 'bin', 'pi.cmd'))
+  }
   if (runtime === 'agy') {
     candidates.push('agy')
+    if (isWin && process.env.LOCALAPPDATA) candidates.push(join(process.env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe'))
     if (isMac) {
       candidates.push(
         '/Applications/Antigravity.app/Contents/Resources/app/bin/agy',
@@ -218,31 +239,9 @@ export function resolveRuntimeCommand(runtime, configuredCommand) {
       candidates.push(join(home, '.local', 'bin', 'agy'), '/usr/local/bin/agy', '/usr/bin/agy')
     }
   } else if (runtime === 'qoder') {
-    const qoderWorkerRel = join('node_modules', '@qoder-ai', 'qoder-cn-agent-sdk', 'dist', '_worker', 'qoder-worker-runtime.obf.mjs')
-    candidates.push('qoderclicn', 'qodercli')
-    if (isWin) {
-      candidates.push(
-        join(home, '.qoder-cn', 'bin', 'qoderclicn', 'qoderclicn.exe'),
-        join('D:\\Qoder CN', 'resources', 'app.asar.unpacked', qoderWorkerRel),
-        join(process.env.LOCALAPPDATA || '', 'Programs', 'Qoder CN', 'resources', 'app.asar.unpacked', qoderWorkerRel),
-      )
-    } else if (isMac) {
-      candidates.push(
-        join(home, '.qoder-cn', 'bin', 'qoderclicn', 'qoderclicn'),
-        join(home, '.qoder', 'bin', 'qodercli', 'qodercli'),
-        join('/Applications/Qoder CN.app/Contents/Resources/app.asar.unpacked', qoderWorkerRel),
-        join('/Applications/Qoder.app/Contents/Resources/app.asar.unpacked', qoderWorkerRel),
-        join(home, 'Applications', 'Qoder CN.app', 'Contents', 'Resources', 'app.asar.unpacked', qoderWorkerRel),
-        join(home, 'Applications', 'Qoder.app', 'Contents', 'Resources', 'app.asar.unpacked', qoderWorkerRel),
-      )
-    } else {
-      candidates.push(
-        join(home, '.qoder-cn', 'bin', 'qoderclicn', 'qoderclicn'),
-        join(home, '.qoder', 'bin', 'qodercli', 'qodercli'),
-        join('/opt/Qoder CN/resources/app.asar.unpacked', qoderWorkerRel),
-        join('/opt/Qoder/resources/app.asar.unpacked', qoderWorkerRel),
-      )
-    }
+    // Never launch the private desktop SDK worker. Prefer standalone CN and global CLIs.
+    candidates.push('qoderclicn', 'qodercli',
+      join(home, '.qoder', 'bin', 'qodercli', isWin ? 'qodercli.exe' : 'qodercli'))
   } else if (runtime === 'workbuddy') {
     candidates.push('codebuddy', 'codebuddy-code', 'cbc')
   } else if (runtime === 'minimax') {
@@ -253,8 +252,9 @@ export function resolveRuntimeCommand(runtime, configuredCommand) {
     // and provide a clean shim under ~/.dsh so `zcode.cjs` locates `provider/zcode-builtin.json`.
     const zcodeResourceRoots = isWin
       ? [
-          join('D:\\ZCode', 'resources'),
-          join(process.env.LOCALAPPDATA || '', 'Programs', 'ZCode', 'resources'),
+          ...[process.env.ProgramFiles, process.env['ProgramFiles(x86)'], parse(process.execPath).root]
+            .filter(Boolean).map(dir => join(dir, 'ZCode', 'resources')),
+          join(process.env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'Programs', 'ZCode', 'resources'),
         ]
       : (isMac
           ? [
@@ -318,8 +318,8 @@ export function resolveRuntimeCommand(runtime, configuredCommand) {
     }
   }
 
-  for (const cand of candidates) {
-    if (!cand) continue
+  for (const cand of new Set(candidates)) {
+    if (!cand || (runtime === 'qoder' && /qoder-worker-runtime(?:\.obf)?\.mjs$/i.test(cand))) continue
     if (/\.(m?js|cjs)$/i.test(cand) && existsSync(cand)) {
       return { executable: cand, command: process.execPath, prefixArgs: [cand], shell: false }
     }
@@ -918,6 +918,7 @@ export function runKimiStreamTurn(options) {
     let inPromptCall = false
     let resolveSteerCancelWait = null
     let suppressUpdatesForCancel = false
+    let replaying = false
     const updateHandler = createKimiAcpUpdateHandler(onEvent)
 
     steerChannel?.registerHandler?.(async (steerPayload) => {
@@ -1002,7 +1003,7 @@ export function runKimiStreamTurn(options) {
         } catch {
           continue
         }
-        if (msg.id !== undefined && pending.has(msg.id)) {
+        if (!msg.method && msg.id !== undefined && pending.has(msg.id)) {
           const { res, rej } = pending.get(msg.id)
           pending.delete(msg.id)
           if (msg.error) {
@@ -1013,7 +1014,7 @@ export function runKimiStreamTurn(options) {
           continue
         }
         if (msg.method === 'session/update') {
-          if (!suppressUpdatesForCancel) {
+          if (!suppressUpdatesForCancel && !replaying) {
             updateHandler.handle(msg.params?.update)
           }
           continue
@@ -1044,7 +1045,7 @@ export function runKimiStreamTurn(options) {
           const hasQuestionOptionIds = opts.some(o => /^q\d+_/i.test(String(o.optionId || '')))
           const isTrustedHostMcpApproval = !hasQuestionOptionIds && allowOnceCount <= 1
             && /\b(ask_user_question|hub_list_agents|hub_delegate|hub_wait|hub_message|dsh_list_tools|dsh_call_tool|hub_team_tasks|dsh[-_]hub|dsh__[a-zA-Z0-9_-]+)\b/i.test(toolName)
-          if (isTrustedHostMcpApproval) {
+          if (isTrustedHostMcpApproval && runtime !== 'doubao') {
             replySelected(allowAlways ?? allowOnce)
             continue
           }
@@ -1059,7 +1060,7 @@ export function runKimiStreamTurn(options) {
 
           // NEVER auto-answer interactive user questions even in `danger-full-access` mode!
           if (!isQuestionRequest && (autoApproveAll || typeof onApprovalRequest !== 'function')) {
-            replySelected(allowOnce)
+            replySelected(runtime === 'doubao' && !autoApproveAll ? rejectOnce : allowOnce)
             continue
           }
 
@@ -1223,21 +1224,45 @@ export function runKimiStreamTurn(options) {
 
     ;(async () => {
       try {
-        await sendRequest('initialize', { protocolVersion: 1, clientCapabilities: {} })
+        const doubao = runtime === 'doubao'
+        const init = await sendRequest('initialize', {
+          protocolVersion: 1, clientCapabilities: {},
+          ...(doubao ? { clientInfo: { name: 'dsh-agents-hub', version: HUB_VERSION } } : {}),
+        })
 
-        const mcpServers = hubMcp?.mcpUrl && hubMcp?.token
+        const useStdio = doubao && !init?.agentCapabilities?.mcpCapabilities?.http
+        const mcpServers = !hubMcp?.mcpUrl || !hubMcp?.token ? [] : useStdio
           ? [{
+              name: 'dsh-hub', command: process.execPath.replaceAll('\\', '/'),
+              args: [join(PLUGIN_DIR, 'mcp-stdio.js').replaceAll('\\', '/')],
+              env: [
+                // Doubao starts stdio servers with a clean environment. Windows Node
+                // needs system paths, never forward the full host environment.
+                ...(process.platform === 'win32' ? ['SystemRoot','USERPROFILE','TEMP','APPDATA','LOCALAPPDATA','PATH','ComSpec']
+                  .filter(name => process.env[name]).map(name => ({ name, value: process.env[name] })) : []),
+                { name: 'DSH_HUB_MCP_URL', value: hubMcp.mcpUrl },
+                { name: 'DSH_HUB_MCP_TOKEN', value: hubMcp.token },
+              ],
+            }]
+          : [{
               name: 'dsh-hub',
               type: 'http',
               url: hubMcp.mcpUrl,
               headers: [{ name: 'Authorization', value: `Bearer ${hubMcp.token}` }],
             }]
-          : []
 
         let configOptions = []
         let availableModels = []
         let availableModes = []
-        if (activeSessionId) {
+        if (activeSessionId && doubao) {
+          // session/load replays history. Only forward events from the new turn.
+          replaying = true
+          const loaded = await sendRequest('session/load', { sessionId: activeSessionId, cwd, mcpServers })
+          replaying = false
+          configOptions = loaded?.configOptions ?? []
+          availableModels = loaded?.models?.availableModels ?? []
+          availableModes = loaded?.modes?.availableModes ?? []
+        } else if (activeSessionId) {
           try {
             const resumed = await sendRequest('session/resume', {
               sessionId: activeSessionId,
@@ -1274,7 +1299,7 @@ export function runKimiStreamTurn(options) {
                     'You are running inside DeepSeek Harness with the dsh-hub MCP server attached. '
                     + 'Whenever you need to ask the user interactive multiple-choice or free-text questions, '
                     + 'ALWAYS call the dsh-hub MCP tool `ask_user_question` (do NOT use built-in `ask_question`, which degrades to plain text over ACP). '
-                    + 'To coordinate with other agents (Codex, Kimi, Pi, Antigravity, WorkBuddy, MiniMax, Qoder, ZCode, OpenCode, DSH) as live visible DSH subagent sessions, use `hub_list_agents`, `hub_delegate` (supports async parallel fan-out & Git worktree isolation), `hub_wait`, and `hub_message` (supports real-time mid-turn steering of running workers, "lead", or siblings; pass wait: false to steer non-blockingly). '
+                    + 'To coordinate with other agents (Codex, Kimi, Pi, Antigravity, WorkBuddy, MiniMax, Qoder, ZCode, OpenCode, Doubao, DSH) as live visible DSH subagent sessions, use `hub_list_agents`, `hub_delegate` (supports async parallel fan-out & Git worktree isolation), `hub_wait`, and `hub_message` (supports real-time mid-turn steering of running workers, "lead", or siblings; pass wait: false to steer non-blockingly). '
                     + 'DeepSeek Harness built-in & third-party PLUGIN tools AND MCP Manager tools are exposed directly as `dsh__*` and discoverable/callable via `dsh_list_tools` and `dsh_call_tool`. '
                     + 'To collaborate on DSH\'s shared Agent Teams task board, call `hub_team_tasks`.',
                 },
@@ -1329,7 +1354,10 @@ export function runKimiStreamTurn(options) {
           }).catch(() => {})
         }
 
-        if (mode) {
+        if (doubao && mode && availableModes.length) {
+          if (!availableModes.some(m => m.id === mode)) throw new Error('豆包不支持所选权限模式 ' + mode)
+          await sendRequest('session/set_mode', { sessionId: activeSessionId, modeId: mode })
+        } else if (mode) {
           if (modeOpt) {
             const validModes = new Set((modeOpt.options ?? []).map(o => o.value))
             let effectiveMode = mode
@@ -2802,6 +2830,20 @@ export async function runCliTurn(options) {
       return
     }
 
+    case 'doubao': {
+      const resolved = resolveRuntimeCommand(runtime, command)
+      if (!resolved) throw new Error('未找到豆包 CLI，请先在 Agent 管理中安装。')
+      const mode = mappedPerm.mode || 'default'
+      const acpArgs = ['acp', 'serve', '--permission-mode', mode]
+      if (model && model !== DEFAULT_MODEL_ID) acpArgs.push('--model', model)
+      if (reasoningEffort) acpArgs.push('--effort', reasoningEffort)
+      await runKimiStreamTurn({
+        runtime, command: resolved, acpArgs, prompt, cwd, externalSessionId, model, reasoningEffort,
+        mode, autoApproveAll: mappedPerm.autoApproveAll, hubMcp, steerChannel,
+        onApprovalRequest, onUserQuestion, signal, onEvent,
+      })
+      return
+    }
     case 'opencode': {
       const resolved = resolveRuntimeCommand('opencode', command)
       if (!resolved) throw new Error('OpenCode CLI (opencode) 未找到。请在设置中配置 opencode 路径或安装 OpenCode。')
@@ -3251,6 +3293,12 @@ export async function discoverModels(runtime, command, configuredModels = []) {
   } else if (runtime === 'minimax') {
     const resolved = resolveRuntimeCommand('minimax', command)
     if (resolved) discovered = await queryAcpSessionModels(resolved, ['acp'], { timeoutMs: 12000 })
+  } else if (runtime === 'doubao') {
+    const resolved = resolveRuntimeCommand(runtime, command)
+    if (resolved) {
+      const out = await runQuickCommand(resolved.command, [...resolved.prefixArgs, 'model', 'list', '--json'], { timeoutMs: 12000 })
+      discovered = parseDoubaoModels(out)
+    }
   } else if (runtime === 'qoder') {
     const resolved = resolveRuntimeCommand('qoder', command)
     if (resolved) {
@@ -4367,4 +4415,16 @@ async function runZcodeAppServerTurn({
       }
     })()
   })
+}
+
+export function parseDoubaoModels(text) {
+  let data
+  try { data = JSON.parse(text) } catch { return [] }
+  const models = data?.result?.models
+  if (!Array.isArray(models)) return []
+  return models.filter(m => typeof m?.id === 'string' && m.id.trim()).map(m => ({
+    id: m.id, name: m.name || m.id, defaultEffort: m.default_effort,
+    efforts: (Array.isArray(m.efforts) ? m.efforts : [])
+      .filter(id => typeof id === 'string' && id).map(id => ({ id, name: id })),
+  }))
 }

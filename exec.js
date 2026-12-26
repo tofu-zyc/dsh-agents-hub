@@ -69,6 +69,13 @@ export function unwrapWindowsCmdShim(cmdPath) {
   }
   const baseDir = dirname(cmdPath)
 
+  // npm can also expose a native executable directly (e.g. OpenCode).
+  const binary = /^\s*"%dp0%\\(node_modules\\[^"\r\n]+[.]exe)"\s+%\*\s*$/im.exec(text)
+  if (binary) {
+    const exe = resolve(baseDir, binary[1])
+    if (isRunnableFile(exe)) return { command: exe, prefixArgs: [], shell: false }
+  }
+
   // Pattern 1: npm shim — "%_prog%"  "%dp0%\node_modules\...\bin.js" %*
   const npmMatch = /"%_prog%"\s+"%dp0%\\([^"]+)"\s+%\*/i.exec(text)
   if (npmMatch) {

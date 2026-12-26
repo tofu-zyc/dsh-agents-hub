@@ -1,6 +1,6 @@
 {
   "name": "dsh-agents-hub",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "author": "tofu-zyc <tofu.zyc@foxmail.com>",
   "license": "MIT",
   "homepage": "https://github.com/tofu-zyc/dsh-agents-hub#readme",
@@ -30,9 +30,10 @@
     "qoder",
     "zcode",
     "claude",
-    "opencode"
+    "opencode",
+    "doubao"
   ],
-  "description": "Multi-CLI Agent hub & orchestration plugin for DeepSeek Harness (DSH): integrate Codex, Kimi CLI, Pi, Antigravity, WorkBuddy, MiniMax Code, Qoder, ZCode, Claude Code, and OpenCode with on-demand setup, live quotas, native permissions, subagent orchestration, and MCP tool sharing.",
+  "description": "Multi-CLI Agent hub & orchestration plugin for DeepSeek Harness (DSH): integrate Codex, Kimi CLI, Pi, Antigravity, WorkBuddy, MiniMax Code, Qoder, ZCode, Claude Code, OpenCode, and Doubao with on-demand setup, live quotas, native permissions, subagent orchestration, and MCP tool sharing.",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -83,6 +84,8 @@
   "files": [
     "index.js",
     "exec.js",
+    "mcp-stdio.js",
+    "cli-manager.js",
     "drivers.js",
     "bridge.js",
     "quota.js",

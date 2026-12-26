@@ -317,6 +317,16 @@ export const AGENT_PERMISSION_CATALOG = Object.freeze({
     ]),
   }),
 
+  doubao: Object.freeze({
+    runtime: 'doubao', title: '豆包权限策略', supportsCustomMatrix: false,
+    presets: Object.freeze([
+      { id: 'follow-dsh', label: '跟随 DSH 权限', shortLabel: '跟随 DSH', desc: '跟随当前会话的权限', flagsText: '自动映射' },
+      { id: 'default', label: '始终确认', shortLabel: '始终确认', desc: '执行有副作用的操作前询问', acpMode: 'default', flagsText: 'mode=default' },
+      { id: 'auto', label: '风险操作确认', shortLabel: '风险确认', desc: '由豆包判断哪些操作需要确认', acpMode: 'auto', flagsText: 'mode=auto' },
+      { id: 'plan', label: '计划模式', shortLabel: '计划模式', desc: '先生成方案', acpMode: 'plan', flagsText: 'mode=plan' },
+      { id: 'bypass_permissions', label: '跳过审批', shortLabel: '跳过审批', desc: '允许豆包自动执行操作', acpMode: 'bypass_permissions', autoApproveAll: true, danger: true, flagsText: 'mode=bypass_permissions' },
+    ]),
+  }),
   opencode: Object.freeze({
     runtime: 'opencode',
     title: 'OpenCode 权限策略',
@@ -369,7 +379,7 @@ export function resolveRuntimePermission(runtime, dshPermissions = {}, runtimeCo
         flagsText: 'read-only · on-request (Plan)',
       }
     }
-    if (runtime === 'kimi' || runtime === 'agy' || runtime === 'workbuddy' || runtime === 'minimax' || runtime === 'zcode' || runtime === 'claude' || runtime === 'opencode') {
+    if (runtime === 'kimi' || runtime === 'agy' || runtime === 'workbuddy' || runtime === 'minimax' || runtime === 'zcode' || runtime === 'claude' || runtime === 'opencode' || runtime === 'doubao') {
       return { mode: 'plan', autoApproveAll: false, flagsText: 'mode=plan (Plan)' }
     }
     if (runtime === 'qoder') {
@@ -404,7 +414,7 @@ export function resolveRuntimePermission(runtime, dshPermissions = {}, runtimeCo
       }
     }
 
-    if (runtime === 'kimi' || runtime === 'agy' || runtime === 'workbuddy' || runtime === 'minimax' || runtime === 'opencode') {
+    if (runtime === 'kimi' || runtime === 'agy' || runtime === 'workbuddy' || runtime === 'minimax' || runtime === 'opencode' || runtime === 'doubao') {
       const p = cat.presets.find(x => x.id === norm.mode)
       if (p) {
         return {
@@ -490,6 +500,11 @@ export function resolveRuntimePermission(runtime, dshPermissions = {}, runtimeCo
     if (preset === 'read-only') return { mode: 'plan', autoApproveAll: false, flagsText: '--permission-mode plan' }
     if (preset === 'danger-full-access') return { mode: 'bypassPermissions', autoApproveAll: true, flagsText: '--permission-mode bypassPermissions' }
     return { mode: 'acceptEdits', autoApproveAll: false, flagsText: '--permission-mode acceptEdits' }
+  }
+
+  if (runtime === 'doubao') {
+    const mode = preset === 'read-only' ? 'plan' : preset === 'danger-full-access' ? 'bypass_permissions' : 'default'
+    return { mode, autoApproveAll: mode === 'bypass_permissions', flagsText: 'mode=' + mode }
   }
 
   if (runtime === 'opencode') {

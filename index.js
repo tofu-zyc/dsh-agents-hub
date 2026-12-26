@@ -37,6 +37,7 @@ import {
 import { HubMcpServer } from './hub-mcp.js'
 import { createHubOrchestrator } from './orchestrator.js'
 import { PermissionStore } from './permissions.js'
+import { describePackage, currentJob, globalPrefix, packageInfo, startChange } from './cli-manager.js'
 import { AiBrowserManager } from './browser-engine.js'
 
 export const name = 'dsh-agents-hub'
@@ -78,6 +79,7 @@ export const Config = z.object({
   qoder: runtimeEntrySchema.default({}),
   zcode: runtimeEntrySchema.default({}),
   claude: runtimeEntrySchema.default({}),
+  doubao: runtimeEntrySchema.default({}),
   opencode: runtimeEntrySchema.default({}),
 })
 
@@ -191,6 +193,24 @@ export class CliAgentsService extends TypertRemoteService {
     }
   }
 
+  async cliPackages() {
+    const prefix = await (this.npmPrefix ??= globalPrefix())
+    const entries = await Promise.all(this.status().runtimes.map(async item => {
+      const info = packageInfo(item.id, prefix, item.resolvedPath)
+      return [item.id, await describePackage(info)]
+    }))
+    return { packages: Object.fromEntries(entries), job: currentJob() }
+  }
+
+  async manageCli(runtime, action, key) {
+    if (!RUNTIME_IDS.includes(runtime)) throw new Error('不支持的 CLI')
+    const prefix = await (this.npmPrefix ??= globalPrefix())
+    const active = resolveRuntimeCommand(runtime, this.getCommand(runtime))?.executable
+    const info = packageInfo(runtime, prefix, active)
+    if (key !== info.key) throw new Error('CLI 安装状态已改变，请重新扫描后确认。')
+    return startChange(runtime, action, info, () => this.rescanRuntimes())
+  }
+
   setRuntimeConfig(runtime, enabled, command) {
     if (!this.permissionStore) return this.status()
     const parsedEnabled = typeof enabled === 'boolean' ? enabled : (enabled === null ? null : undefined)
@@ -206,6 +226,7 @@ export class CliAgentsService extends TypertRemoteService {
   }
 
   rescanRuntimes() {
+    this.npmPrefix = null
     this.syncRuntimes?.()
     this.invalidateQuotas()
     return this.status()
@@ -316,7 +337,7 @@ Object.defineProperty(CliAgentsService.prototype, '@deepseek-ai/dsh-typert-proto
     version: 1,
     methods: Object.freeze([
       'quotas', 'status', 'usage', 'resetUsage', 'mcpTools', 'permissions',
-      'setPermission', 'setMinimaxAdvisor', 'setRuntimeConfig', 'rescanRuntimes',
+      'setPermission', 'setMinimaxAdvisor', 'setRuntimeConfig', 'rescanRuntimes', 'cliPackages', 'manageCli',
       'browserStatus', 'browserPoll', 'browserAction', 'browserInput',
       'browserConfig', 'browserResolveHuman', 'browserClearProfile',
     ].map(method =>
@@ -417,7 +438,12 @@ export async function apply(ctx, config) {
   const getCommand = (runtime) => {
     const prefCmd = permissionStore.getRuntimePref(runtime)?.command
     if (typeof prefCmd === 'string' && prefCmd.trim()) return prefCmd.trim()
-    return getRuntimeConfig(runtime).command || RUNTIME_META[runtime].defaultCommand
+    const configured = getRuntimeConfig(runtime).command || RUNTIME_META[runtime].defaultCommand
+    // These drivers spawn their command directly, including on GUI hosts with a minimal PATH.
+    if (['codex', 'pi', 'kimi', 'agy'].includes(runtime)) {
+      return resolveRuntimeCommand(runtime, configured)?.executable || configured
+    }
+    return configured
   }
 
   const isRuntimeEnabled = (runtime) => {
@@ -437,11 +463,13 @@ export async function apply(ctx, config) {
     for (const runtime of RUNTIME_IDS) {
       const meta = RUNTIME_META[runtime]
       const cmd = getCommand(runtime)
-      const shouldMount = isRuntimeEnabled(runtime) && Boolean(resolveRuntimeCommand(runtime, cmd))
+      const target = isRuntimeEnabled(runtime) && resolveRuntimeCommand(runtime, cmd)
+      const shouldMount = Boolean(target)
+      const commandKey = cmd + '|' + (target?.executable ?? '')
       const existing = adapterHandles.get(runtime)
 
       if (shouldMount) {
-        if (existing && existing.commandKey === cmd) continue
+        if (existing && existing.commandKey === commandKey) continue
         if (existing) {
           try { existing.handle() } catch { /* ignore */ }
           adapterHandles.delete(runtime)
@@ -452,7 +480,7 @@ export async function apply(ctx, config) {
           command: getCommand(runtime),
         }))
         const handle = ctx.llm.registerAdapter([meta.providerId], adapter)
-        adapterHandles.set(runtime, { handle, commandKey: cmd })
+        adapterHandles.set(runtime, { handle, commandKey })
         adapterByRuntime.set(runtime, adapter)
         // Non-blocking pre-warm for newly enabled runtime
         setTimeout(() => {
@@ -509,6 +537,13 @@ export async function apply(ctx, config) {
   ctx.effect(() => () => { hubMcp.close() })
 
   syncRuntimeAdapters()
+  // GUI launches may not inherit npm's global bin directory on PATH.
+  let disposed = false
+  ctx.effect(() => () => { disposed = true })
+  rpcService.npmPrefix = globalPrefix()
+  void rpcService.npmPrefix.then(prefix => {
+    if (prefix && !disposed) syncRuntimeAdapters()
+  }).catch(() => {})
 
   orchestrator = createHubOrchestrator({
     ctx,

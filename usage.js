@@ -88,6 +88,7 @@ const PROVIDER_TO_AGENT = Object.freeze({
   'cli-zcode': 'zcode',
   'cli-claude': 'claude',
   'cli-opencode': 'opencode',
+  'cli-doubao': 'doubao',
 })
 
 export function agentKeyFromProvider(provider) {

@@ -807,13 +807,13 @@ export async function fetchQoderQuota(command = 'qoderclicn', timeoutMs = 8_000)
       credits: null,
       billingUrl: 'https://qoder.cn/',
       billingLabel: '前往 Qoder 额度中心',
-      note: '未检测到 Qoder CLI（安装 @qoder-ai/qodercli 或更新 Qoder CN 后可用）',
+      note: '未检测到 Qoder CLI（请安装独立版 Qoder CLI）',
       updatedAt: Date.now(),
     }
   }
   const out = await runQuickCommand(resolved.command, [...resolved.prefixArgs, 'status'], { timeoutMs })
   const text = typeof out === 'string' ? out : ''
-  const notLoggedIn = /not logged in/i.test(text)
+  const notLoggedIn = !text.trim() || /not logged in|未登录/i.test(text)
   const verMatch = text.match(/Version:\s*([^\r\n]+)/i)
   const credMatch = text.match(/Credits?:\s*([^\r\n]+)/i)
   const acctMatch = text.match(/(?:Account|Username):\s*([^\r\n]+)/i)
@@ -829,7 +829,7 @@ export async function fetchQoderQuota(command = 'qoderclicn', timeoutMs = 8_000)
       credits: null,
       billingUrl: 'https://qoder.cn/',
       billingLabel: '前往 Qoder 官网 / 额度中心',
-      note: 'Qoder CLI 当前未登录（请在终端运行 qoderclicn login，或安装最新 @qoder-ai/qodercli 后登录）。',
+      note: 'Qoder CLI 当前未登录（请在终端登录对应的 Qoder CLI）。',
       updatedAt: Date.now(),
     }
   }
@@ -994,6 +994,16 @@ export async function fetchAllQuotas({ enabledRuntimes, getCommand }) {
       if (runtime === 'qoder') return await fetchQoderQuota(getCommand('qoder'))
       if (runtime === 'zcode') return await fetchZcodeQuota(getCommand('zcode'))
       if (runtime === 'claude') return await fetchClaudeQuota(getCommand('claude'))
+      if (runtime === 'doubao') {
+        const resolved = resolveRuntimeCommand(runtime, getCommand(runtime))
+        const auth = resolved && await runQuickCommand(resolved.command, [...resolved.prefixArgs, 'auth', 'status'], { timeoutMs: 8000 })
+        return {
+          runtime, name: '豆包', providerId: 'cli-doubao', billingType: 'subscription',
+          status: auth != null ? 'ok' : 'unavailable', plan: auth != null ? '已登录' : null,
+          windows: [], credits: null, updatedAt: Date.now(),
+          note: !resolved ? '未检测到豆包 CLI' : auth != null ? '豆包 CLI 未提供剩余额度。' : '未确认登录状态，请在终端运行 doubao login 后重新扫描。',
+        }
+      }
       if (runtime === 'opencode') return await fetchOpenCodeQuota(getCommand('opencode'))
       return null
     } catch (err) {

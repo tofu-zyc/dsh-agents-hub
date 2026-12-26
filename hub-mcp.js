@@ -139,7 +139,7 @@ export const HUB_TOOL_DEFINITIONS = Object.freeze([
       properties: {
         agent: {
           type: 'string',
-          enum: ['codex', 'kimi', 'pi', 'agy', 'workbuddy', 'qoder', 'zcode', 'minimax', 'claude', 'opencode', 'dsh'],
+          enum: ['codex', 'kimi', 'pi', 'agy', 'workbuddy', 'qoder', 'zcode', 'minimax', 'claude', 'opencode', 'doubao', 'dsh'],
           description: 'Target agent to execute the delegated task.',
         },
         task: {

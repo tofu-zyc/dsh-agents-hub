@@ -123,7 +123,7 @@ test('normalizeResetTime handles unix seconds, ms, and ISO strings', () => {
   assert.equal(normalizeResetTime(''), null)
 })
 
-test('client.js registers all 4 UI slots cleanly inside a simulated browser module loader', () => {
+test('client.js registers UI slots and confirms CLI operations in settings', async () => {
   const src = readFileSync(join(pluginDir, 'client.js'), 'utf8')
   let loadedDef = null
   const styles = []
@@ -284,6 +284,55 @@ test('client.js registers all 4 UI slots cleanly inside a simulated browser modu
   } finally {
     ReactMock.useSyncExternalStore = prevUSES
   }
+
+  // Render the real settings component with the same mock stores as the other slots.
+  const settings = registered[7].comp()
+  const props = settings.args[1]
+  const snapshot = { packages: {
+    doubao: { key: 'v1', actions: ['update', 'uninstall'], name: '@bytedance/doubao-cli', source: 'npm', updateLabel: 'doubao update' },
+    qoder: { key: 'v2', actions: ['install'], name: 'Qoder CN', source: 'native' },
+  } }
+  const requests = []
+  props.runtimeStatusStore.packages = async args => {
+    if (!args) return snapshot
+    requests.push(args)
+    return { key: 'op', running: true, id: args.runtime, action: args.action }
+  }
+  const values = []
+  let index
+  ReactMock.useState = initial => {
+    const slot = index++
+    if (!(slot in values)) values[slot] = initial
+    return [values[slot], value => { values[slot] = typeof value === 'function' ? value(values[slot]) : value }]
+  }
+  const buttons = () => {
+    index = 0
+    const nodes = []
+    function visit(node) {
+      if (Array.isArray(node)) return node.forEach(visit)
+      if (!node?.args) return
+      if (node.args[0] === 'button') nodes.push(node.args)
+      node.args.slice(2).forEach(visit)
+    }
+    visit(settings.args[0](props))
+    return nodes
+  }
+  const effects = []
+  ReactMock.useEffect = fn => effects.push(fn)
+  buttons()
+  effects[0]()
+  await new Promise(resolve => setImmediate(resolve))
+  const find = label => buttons().find(([, opts, child]) => opts?.['aria-label'] === label || child === label)
+  assert.ok(find('安装 Qoder'))
+  assert.ok(find('卸载 豆包'))
+  find('更新 豆包')[1].onClick()
+  assert.equal(requests.length, 0)
+  find('取消')[1].onClick()
+  assert.equal(find('确认更新'), undefined)
+  find('更新 豆包')[1].onClick()
+  await find('确认更新')[1].onClick()
+  assert.deepEqual({ ...requests[0] }, { runtime: 'doubao', action: 'update', key: 'v1' })
+  assert.equal(find('安装 Qoder')[1].disabled, true)
 
   // Cleanup effects must run cleanly
   for (const d of disposers) if (typeof d === 'function') d()
