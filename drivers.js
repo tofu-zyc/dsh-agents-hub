@@ -924,6 +924,18 @@ export function createKimiAcpUpdateHandler(emit, options = {}) {
       const kind = update.sessionUpdate
 
       if (kind === 'usage_update') {
+        const ctxSize = positiveInt(update.size ?? update.contextWindow ?? update.context_window ?? update._meta?.contextWindow)
+        const rawUsed = update.used ?? update.contextUsed ?? update.context_used
+        const ctxUsed = typeof rawUsed === 'number' && Number.isFinite(rawUsed) && rawUsed > 0
+          ? Math.round(rawUsed)
+          : undefined
+        if (ctxSize || ctxUsed !== undefined) {
+          emit({
+            type: 'context',
+            ...(ctxSize ? { contextWindow: ctxSize } : {}),
+            ...(ctxUsed !== undefined ? { usedTokens: ctxUsed } : {}),
+          })
+        }
         const u = update._meta?.antigravity?.turnUsage ?? update.usage
         const totalCreditCandidates = [
           update._meta?.totalCredit,
@@ -1104,6 +1116,7 @@ export function runKimiStreamTurn(options) {
       autoApproveAll = false,
       hubMcp = null,
       steerChannel = null,
+      steerCancelTimeoutMs = 5000,
       onApprovalRequest,
       onUserQuestion,
       env = process.env,
@@ -1141,32 +1154,13 @@ export function runKimiStreamTurn(options) {
     const pending = new Map()
     const pendingCustomAnswers = []
     const pendingSteerPrompts = []
-    let cancellingForSteer = false
-    let inPromptCall = false
-    let resolveSteerCancelWait = null
+    const pendingServerRequests = new Map()
+    let activePass = null
+    let previousUnsettledPrompt = null
+    let loopFinished = false
     let suppressUpdatesForCancel = false
     let replaying = false
     const updateHandler = createKimiAcpUpdateHandler(onEvent, { runtime })
-
-    steerChannel?.registerHandler?.(async (steerPayload) => {
-      if (steerPayload?.prompt) pendingSteerPrompts.push(steerPayload.prompt)
-      if (inPromptCall && activeSessionId && !cancellingForSteer) {
-        cancellingForSteer = true
-        suppressUpdatesForCancel = true
-        try {
-          sendRaw({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: activeSessionId } })
-        } catch { /* ignore */ }
-        // Safety valve in case an ACP server ignores or delays replying to session/cancel
-        setTimeout(() => {
-          resolveSteerCancelWait?.()
-        }, 3000).unref?.()
-      }
-      return 'reprompt'
-    })
-
-    const cleanup = () => {
-      signal?.removeEventListener('abort', onAbort)
-    }
 
     const sendRaw = (obj) => {
       if (child.stdin && !child.stdin.destroyed && child.exitCode === null) {
@@ -1180,6 +1174,62 @@ export function runKimiStreamTurn(options) {
         pending.set(id, { res, rej })
         sendRaw({ jsonrpc: '2.0', id, method, params })
       })
+    }
+
+    const cancelPendingServerRequests = () => {
+      for (const cancelFn of [...pendingServerRequests.values()]) {
+        try { cancelFn() } catch { /* ignore */ }
+      }
+      pendingServerRequests.clear()
+    }
+
+    const triggerCancelActivePass = ({ timeoutMs = steerCancelTimeoutMs } = {}) => {
+      const targetPass = activePass
+      if (!targetPass || !activeSessionId || targetPass.cancelling) return
+      targetPass.cancelling = true
+      suppressUpdatesForCancel = true
+      try {
+        targetPass.abortController.abort(new DOMException('Interrupted for steer', 'AbortError'))
+      } catch { /* ignore */ }
+      cancelPendingServerRequests()
+      try {
+        sendRaw({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: activeSessionId } })
+      } catch { /* ignore */ }
+      // Per-pass safety valve in case an ACP server ignores or delays replying to
+      // session/cancel. Bound strictly to `targetPass` and cleared in `finally` so
+      // an expired timer from an earlier cancelled pass can NEVER abort the next pass!
+      const timer = setTimeout(() => {
+        if (activePass === targetPass && targetPass.cancelling) {
+          targetPass.resolveCancelWait?.()
+        }
+      }, timeoutMs)
+      timer.unref?.()
+      targetPass.cancelTimer = timer
+    }
+
+    steerChannel?.registerHandler?.(async (steerPayload) => {
+      if (settled || loopFinished) return 'ignored'
+      const steerText = steerPayload?.prompt
+        || (Array.isArray(steerPayload?.imagePaths) && steerPayload.imagePaths.length > 0
+          ? steerPayload.imagePaths.map(p => `[Attached image: ${p}]`).join('\n')
+          : '')
+      if (steerText) pendingSteerPrompts.push(steerText)
+      if (activePass && activeSessionId) {
+        triggerCancelActivePass({ timeoutMs: steerCancelTimeoutMs })
+      }
+      return 'reprompt'
+    })
+
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort)
+      if (activePass?.cancelTimer) {
+        clearTimeout(activePass.cancelTimer)
+        activePass.cancelTimer = null
+      }
+      if (activePass) {
+        try { activePass.abortController.abort(signal?.reason ?? new DOMException('Aborted', 'AbortError')) } catch { /* ignore */ }
+      }
+      cancelPendingServerRequests()
     }
 
     const finishOk = () => {
@@ -1253,7 +1303,19 @@ export function runKimiStreamTurn(options) {
           const rejectOnce = opts.find(o => o.kind === 'reject_once') ?? opts.find(o => o.kind === 'reject_always')
           const rejectAlways = opts.find(o => o.kind === 'reject_always') ?? rejectOnce
 
-          const replySelected = (opt) => sendRaw({
+          let replied = false
+          const replyOnce = (payload) => {
+            if (replied) return
+            replied = true
+            pendingServerRequests.delete(msg.id)
+            sendRaw(payload)
+          }
+          const replyCancelled = () => replyOnce({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { outcome: { outcome: 'cancelled' } },
+          })
+          const replySelected = (opt) => replyOnce({
             jsonrpc: '2.0',
             id: msg.id,
             result: opt
@@ -1291,6 +1353,8 @@ export function runKimiStreamTurn(options) {
             continue
           }
 
+          const passSignal = activePass?.abortController.signal
+          pendingServerRequests.set(msg.id, replyCancelled)
           ;(async () => {
             try {
               if (isQuestionRequest && typeof onUserQuestion === 'function') {
@@ -1324,6 +1388,7 @@ export function runKimiStreamTurn(options) {
                   : (isQuestionTitle ? '需要你的选择' : toolName)
 
                 const ans = await onUserQuestion({
+                  signal: passSignal,
                   questions: [{
                     id: `q_${qIdx}`,
                     header: headerText,
@@ -1336,6 +1401,7 @@ export function runKimiStreamTurn(options) {
                   }],
                 })
 
+                if (replied) return
                 if (!ans || ans.cancelled) {
                   replySelected(skipOpt ?? null)
                   return
@@ -1364,11 +1430,8 @@ export function runKimiStreamTurn(options) {
                       isError: false,
                     })
                   }
-                  suppressUpdatesForCancel = true
-                  sendRaw({ jsonrpc: '2.0', id: msg.id, result: { outcome: { outcome: 'cancelled' } } })
-                  try {
-                    sendRaw({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: activeSessionId } })
-                  } catch { /* ignore */ }
+                  replyCancelled()
+                  triggerCancelActivePass({ timeoutMs: steerCancelTimeoutMs })
                   return
                 }
                 replySelected(skipOpt ?? null)
@@ -1385,14 +1448,16 @@ export function runKimiStreamTurn(options) {
                 callId,
                 reason,
                 allowRemember: Boolean(allowAlways && allowAlways !== allowOnce && rejectAlways),
+                signal: passSignal,
               })
+              if (replied) return
               if (verdict === 'allow-always') replySelected(allowAlways)
               else if (verdict === 'allow') replySelected(allowOnce)
               else if (verdict === 'reject-always' && rejectAlways) replySelected(rejectAlways)
               else if (verdict === 'reject' && rejectOnce) replySelected(rejectOnce)
-              else sendRaw({ jsonrpc: '2.0', id: msg.id, result: { outcome: { outcome: 'cancelled' } } })
+              else replyCancelled()
             } catch {
-              sendRaw({ jsonrpc: '2.0', id: msg.id, result: { outcome: { outcome: 'cancelled' } } })
+              replyCancelled()
             }
           })()
           continue
@@ -1400,10 +1465,20 @@ export function runKimiStreamTurn(options) {
 
         // Bridge interactive ACP user-input / elicitation prompts to DSH `ctx.userQuestions`
         if ((msg.method === 'elicitation/create' || msg.method === 'session/request_user_input' || msg.method === 'user_input/request') && msg.id !== undefined) {
+          let replied = false
+          const replyOnce = (payload) => {
+            if (replied) return
+            replied = true
+            pendingServerRequests.delete(msg.id)
+            sendRaw(payload)
+          }
+          const replyDecline = () => replyOnce({ jsonrpc: '2.0', id: msg.id, result: { action: 'decline', answers: {} } })
+          const passSignal = activePass?.abortController.signal
+          pendingServerRequests.set(msg.id, replyDecline)
           ;(async () => {
             try {
               if (typeof onUserQuestion !== 'function') {
-                sendRaw({ jsonrpc: '2.0', id: msg.id, result: { action: 'decline', answers: {} } })
+                replyDecline()
                 return
               }
               const rawQuestions = Array.isArray(msg.params?.questions)
@@ -1414,12 +1489,13 @@ export function runKimiStreamTurn(options) {
                     question: String(msg.params?.message || msg.params?.prompt || '请选择或输入回复'),
                     options: Array.isArray(msg.params?.options) ? msg.params.options : undefined,
                   }]
-              const ans = await onUserQuestion({ questions: rawQuestions })
+              const ans = await onUserQuestion({ signal: passSignal, questions: rawQuestions })
+              if (replied) return
               if (!ans || ans.cancelled) {
-                sendRaw({ jsonrpc: '2.0', id: msg.id, result: { action: 'decline', answers: {} } })
+                replyDecline()
                 return
               }
-              sendRaw({
+              replyOnce({
                 jsonrpc: '2.0',
                 id: msg.id,
                 result: {
@@ -1429,7 +1505,7 @@ export function runKimiStreamTurn(options) {
                 },
               })
             } catch {
-              sendRaw({ jsonrpc: '2.0', id: msg.id, result: { action: 'decline', answers: {} } })
+              replyDecline()
             }
           })()
         }
@@ -1501,6 +1577,7 @@ export function runKimiStreamTurn(options) {
             availableModes = resumed?.modes?.availableModes ?? []
           } catch {
             try {
+              replaying = true
               const loaded = await sendRequest('session/load', {
                 sessionId: activeSessionId,
                 cwd,
@@ -1512,6 +1589,8 @@ export function runKimiStreamTurn(options) {
             } catch {
               // If old external session is missing/expired, start a fresh session transparently
               activeSessionId = null
+            } finally {
+              replaying = false
             }
           }
         }
@@ -1609,41 +1688,111 @@ export function runKimiStreamTurn(options) {
           }
         }
 
+        const sleepOrAbort = (ms, abortSignal) => new Promise((resolve) => {
+          if (abortSignal?.aborted) { resolve(); return }
+          const onAbort = () => { clearTimeout(t); resolve() }
+          const t = setTimeout(() => {
+            abortSignal?.removeEventListener('abort', onAbort)
+            resolve()
+          }, ms)
+          t.unref?.()
+          abortSignal?.addEventListener('abort', onAbort, { once: true })
+        })
+
+        const sendPromptWithCancelRetry = async (text, passState) => {
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            try {
+              return await sendRequest('session/prompt', {
+                sessionId: activeSessionId,
+                prompt: [{ type: 'text', text }],
+              })
+            } catch (err) {
+              const errMsg = String(err?.message || err || '')
+              const isStillCancelling = /being cancelled|already.*running|prompt.*in progress|session.*busy|turn.*in progress|active prompt/i.test(errMsg)
+              if (!isStillCancelling || attempt === 2 || passState.cancelling || signal?.aborted) {
+                throw err
+              }
+              if (previousUnsettledPrompt) {
+                await Promise.race([
+                  previousUnsettledPrompt.catch(() => {}),
+                  sleepOrAbort(2500, passState.abortController.signal),
+                ])
+              } else {
+                await sleepOrAbort(300 * (attempt + 1), passState.abortController.signal)
+              }
+              if (passState.cancelling || signal?.aborted) {
+                return null
+              }
+            }
+          }
+          return null
+        }
+
         let currentPromptText = prompt
         let promptResult = null
         // Allow seamless follow-up loops for BOTH:
         //   1. Real-time mid-turn steering (`steerChannel` -> warm `session/cancel` + immediate reprompt)
         //   2. Custom free-text answers to ACP `AskUserQuestion` prompts
         for (let pass = 0; pass < 20; pass += 1) {
+          if (signal?.aborted) {
+            throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+          }
+          // If the user steered while ACP was still booting (`initialize`/`session/new`/`session/resume`),
+          // admit it immediately and fold it into Pass 0 so we don't waste a whole turn on the stale prompt.
+          if (pass === 0 && pendingSteerPrompts.length > 0) {
+            const earlySteer = pendingSteerPrompts.splice(0).join('\n\n')
+            const committed = steerChannel?.commitRepromptStep?.()
+            const steerText = committed?.prompt || earlySteer
+            if (steerText) {
+              currentPromptText = currentPromptText
+                ? `${currentPromptText}\n\n${steerText}`
+                : steerText
+            }
+          }
+
           suppressUpdatesForCancel = false
-          cancellingForSteer = false
-          inPromptCall = true
+          let resolveCancelWait = null
+          const cancelWait = new Promise((res) => {
+            resolveCancelWait = () => res({ __steerCancelTimeout: true })
+          })
+          const passState = {
+            pass,
+            abortController: new AbortController(),
+            cancelling: false,
+            cancelTimer: null,
+            resolveCancelWait,
+          }
+          activePass = passState
+          let promptPromise = null
           try {
-            const promptPromise = sendRequest('session/prompt', {
-              sessionId: activeSessionId,
-              prompt: [{ type: 'text', text: currentPromptText }],
-            })
-            const cancelWait = new Promise((res) => {
-              resolveSteerCancelWait = () => res({ __steerCancelTimeout: true })
-            })
+            promptPromise = sendPromptWithCancelRetry(currentPromptText, passState)
             promptResult = await Promise.race([promptPromise, cancelWait])
             if (promptResult?.__steerCancelTimeout) {
-              // Suppress unhandled rejection if original prompt later errors on cancel
-              promptPromise.catch(() => {})
+              // Suppress unhandled rejection if original prompt later errors on cancel,
+              // and track it so the next pass can wait briefly if ACP reports "being cancelled".
+              const unsettled = promptPromise
+              previousUnsettledPrompt = unsettled
+              unsettled.then(
+                () => { if (previousUnsettledPrompt === unsettled) previousUnsettledPrompt = null },
+                () => { if (previousUnsettledPrompt === unsettled) previousUnsettledPrompt = null },
+              )
             }
           } catch (promptErr) {
-            if (!cancellingForSteer) throw promptErr
+            if (!passState.cancelling) throw promptErr
             promptResult = null
           } finally {
-            inPromptCall = false
-            resolveSteerCancelWait = null
+            if (passState.cancelTimer) {
+              clearTimeout(passState.cancelTimer)
+              passState.cancelTimer = null
+            }
+            passState.resolveCancelWait = null
+            if (activePass === passState) activePass = null
           }
           if (signal?.aborted) {
             throw signal.reason ?? new DOMException('Aborted', 'AbortError')
           }
           if (pendingSteerPrompts.length > 0) {
             const nextSteer = pendingSteerPrompts.splice(0).join('\n\n')
-            cancellingForSteer = false
             suppressUpdatesForCancel = false
             steerChannel?.commitRepromptStep?.()
             currentPromptText = nextSteer
@@ -1657,6 +1806,7 @@ export function runKimiStreamTurn(options) {
             '请直接基于用户的回答继续完成任务（不要提示“关闭了选项框”）。',
           ].join('\n')
         }
+        loopFinished = true
         // Surface structured auth/request errors returned in ACP _meta (e.g. CodeBuddy 401 refusal)
         const metaErr = promptResult?._meta?.['codebuddy.ai/errorMessage']
           || promptResult?._meta?.errorMessage
@@ -1784,16 +1934,28 @@ export function createPiParser(emit) {
           }
         }
         if (msg.usage) {
+          const inp = Number(msg.usage.input ?? 0)
+          const cacheRead = Number(msg.usage.cacheRead ?? 0)
+          const cacheWrite = Number(msg.usage.cacheWrite ?? 0)
           emit({
             type: 'usage',
-            inputTokens: Number(msg.usage.input ?? 0),
+            inputTokens: inp,
             outputTokens: Number(msg.usage.output ?? 0),
-            cacheReadTokens: Number(msg.usage.cacheRead ?? 0),
-            cacheWriteTokens: Number(msg.usage.cacheWrite ?? 0),
+            cacheReadTokens: cacheRead,
+            cacheWriteTokens: cacheWrite,
             reasoningTokens: Number(msg.usage.reasoning ?? 0),
             inputTokensIncludesCache: false,
             cumulative: false,
           })
+          const ctxWin = positiveInt(msg.contextWindow ?? msg.context_window ?? ev.contextWindow ?? ev.context_window)
+          const ctxUsed = Math.max(0, Math.round(inp + cacheRead + cacheWrite))
+          if (ctxWin || ctxUsed > 0) {
+            emit({
+              type: 'context',
+              ...(ctxWin ? { contextWindow: ctxWin } : {}),
+              ...(ctxUsed > 0 ? { usedTokens: ctxUsed } : {}),
+            })
+          }
         }
         if (msg.stopReason === 'error' && msg.errorMessage) {
           emit({ type: 'error', message: String(msg.errorMessage) })
@@ -1937,8 +2099,18 @@ export async function runPiRpcTurn({
     let agentRunning = true
     let sawError = false
     let sawEnd = false
-    const pendingPostEndSteers = []
+    const inflightSteerCmds = new Map() // cmdId -> { message, images }
     let settleTimer = null
+
+    const armSettleTimer = () => {
+      if (settleTimer) clearTimeout(settleTimer)
+      if (settled || agentRunning || !sawEnd || inflightSteerCmds.size > 0) return
+      // Brief grace window so a steer racing right against `agent_end` isn't cut off
+      settleTimer = setTimeout(() => {
+        if (!agentRunning && sawEnd && inflightSteerCmds.size === 0) finishOk()
+      }, 80)
+      settleTimer.unref?.()
+    }
 
     const parser = createPiParser((ev) => {
       if (ev.type === 'error') sawError = true
@@ -1953,6 +2125,7 @@ export async function runPiRpcTurn({
 
     const cleanup = () => {
       if (settleTimer) { clearTimeout(settleTimer); settleTimer = null }
+      inflightSteerCmds.clear()
       signal?.removeEventListener('abort', onAbort)
     }
 
@@ -1979,6 +2152,7 @@ export async function runPiRpcTurn({
     signal?.addEventListener('abort', onAbort, { once: true })
 
     steerChannel?.registerHandler?.(async (steerPayload) => {
+      if (settled) return 'ignored'
       const { images, unsupported } = buildPiImagePayloads(steerPayload?.imagePaths ?? [])
       const msgText = [
         steerPayload?.prompt || '',
@@ -1987,8 +2161,10 @@ export async function runPiRpcTurn({
       if (!msgText && images.length === 0) return 'native'
       if (settleTimer) { clearTimeout(settleTimer); settleTimer = null }
       if (agentRunning && !sawEnd) {
+        const id = `steer-${cmdSeq++}`
+        inflightSteerCmds.set(id, { message: msgText, images })
         sendCmd({
-          id: `steer-${cmdSeq++}`,
+          id,
           type: 'steer',
           message: msgText,
           ...(images.length > 0 ? { images } : {}),
@@ -2025,13 +2201,28 @@ export async function runPiRpcTurn({
         if (!obj || typeof obj !== 'object') continue
 
         if (obj.type === 'response') {
-          if (obj.success === false) {
-            const errMsg = obj.error || `Pi RPC ${obj.command} failed`
-            // If `steer` rejected because agent just ended, queue it as a follow-up prompt on the same warm process
-            if (obj.command === 'steer') {
-              pendingPostEndSteers.push(obj)
+          if (obj.command === 'steer') {
+            const saved = obj.id !== undefined ? inflightSteerCmds.get(obj.id) : undefined
+            if (obj.id !== undefined) inflightSteerCmds.delete(obj.id)
+            if (obj.success === false && saved) {
+              // `steer` rejected because agent just ended or wasn't streaming yet:
+              // immediately resend as a follow-up `prompt` on the same warm Pi RPC process!
+              if (settleTimer) { clearTimeout(settleTimer); settleTimer = null }
+              agentRunning = true
+              sawEnd = false
+              sendCmd({
+                id: `prompt-${cmdSeq++}`,
+                type: 'prompt',
+                message: saved.message,
+                ...(saved.images.length > 0 ? { images: saved.images } : {}),
+              })
               continue
             }
+            if (!agentRunning && sawEnd) armSettleTimer()
+            continue
+          }
+          if (obj.success === false) {
+            const errMsg = obj.error || `Pi RPC ${obj.command} failed`
             if (obj.command === 'prompt') {
               sawError = true
               onEvent({ type: 'error', message: String(errMsg) })
@@ -2052,11 +2243,7 @@ export async function runPiRpcTurn({
         if (obj.type === 'agent_end') {
           agentRunning = false
           sawEnd = true
-          // Brief grace window so a steer racing right against `agent_end` isn't cut off
-          settleTimer = setTimeout(() => {
-            if (!agentRunning && sawEnd) finishOk()
-          }, 80)
-          settleTimer.unref?.()
+          armSettleTimer()
           continue
         }
 
@@ -2315,11 +2502,14 @@ export function runCodexAppServerTurn(options) {
     let nextId = 1
     let activeThreadId = externalSessionId || null
     let activeTurnId = null
+    let inTurnCall = false
+    let loopFinished = false
     let resolveTurnDone = null
     let rejectTurnDone = null
     let dshHubReady = false
     let resolveDshHubReady = null
-    let pendingFallbackSteer = null
+    const pendingFallbackSteers = []
+    const cancelledTurnIds = new Set()
     let cancellingForSteer = false
     let steerInterruptTimer = null
     const pending = new Map()
@@ -2328,12 +2518,39 @@ export function runCodexAppServerTurn(options) {
     let prevThreadTotal = null
     let turnAccumulated = null
 
+    const interruptActiveTurnForSteer = () => {
+      if (!inTurnCall || !activeThreadId || !activeTurnId || cancellingForSteer) return
+      cancellingForSteer = true
+      cancelledTurnIds.add(activeTurnId)
+      try {
+        sendRaw({
+          jsonrpc: '2.0',
+          id: nextId++,
+          method: 'turn/interrupt',
+          params: { threadId: activeThreadId, turnId: activeTurnId },
+        })
+      } catch { /* ignore */ }
+      if (steerInterruptTimer) clearTimeout(steerInterruptTimer)
+      const targetResolve = resolveTurnDone
+      steerInterruptTimer = setTimeout(() => {
+        if (resolveTurnDone && resolveTurnDone === targetResolve) {
+          const r = resolveTurnDone
+          resolveTurnDone = null
+          rejectTurnDone = null
+          activeTurnId = null
+          r({ status: 'interrupted' })
+        }
+      }, 2500)
+      steerInterruptTimer.unref?.()
+    }
+
     steerChannel?.registerHandler?.(async (steerPayload) => {
+      if (settled || loopFinished) return 'ignored'
       const steerInput = [{ type: 'text', text: steerPayload.prompt || '', text_elements: [] }]
       for (const imgPath of steerPayload.imagePaths ?? []) {
         steerInput.push({ type: 'localImage', path: imgPath })
       }
-      if (activeThreadId && activeTurnId && !cancellingForSteer) {
+      if (inTurnCall && activeThreadId && activeTurnId && !cancellingForSteer) {
         try {
           await sendRequest('turn/steer', {
             threadId: activeThreadId,
@@ -2345,33 +2562,19 @@ export function runCodexAppServerTurn(options) {
           // Fall through to warm interrupt + immediate turn/start on the same thread
         }
       }
-      pendingFallbackSteer = steerPayload
-      cancellingForSteer = true
-      if (activeThreadId && activeTurnId) {
-        try {
-          sendRaw({
-            jsonrpc: '2.0',
-            id: nextId++,
-            method: 'turn/interrupt',
-            params: { threadId: activeThreadId, turnId: activeTurnId },
-          })
-        } catch { /* ignore */ }
-      }
-      if (steerInterruptTimer) clearTimeout(steerInterruptTimer)
-      steerInterruptTimer = setTimeout(() => {
-        if (resolveTurnDone) {
-          const r = resolveTurnDone
-          resolveTurnDone = null
-          rejectTurnDone = null
-          r({ status: 'interrupted' })
-        }
-      }, 2500)
-      steerInterruptTimer.unref?.()
+      pendingFallbackSteers.push(steerPayload)
+      // If Codex is still booting or `turn/start` hasn't returned its turnId yet,
+      // keep the steer queued; once `activeTurnId` is assigned we interrupt immediately.
+      interruptActiveTurnForSteer()
       return 'reprompt'
     })
 
     const cleanup = () => {
       signal?.removeEventListener('abort', onAbort)
+      if (steerInterruptTimer) {
+        clearTimeout(steerInterruptTimer)
+        steerInterruptTimer = null
+      }
     }
 
     const sendRaw = (obj) => {
@@ -2772,6 +2975,20 @@ export function runCodexAppServerTurn(options) {
         } : null
         const total = readBreakdown(params.tokenUsage.total)
         const last = readBreakdown(params.tokenUsage.last)
+        const modelCtxWin = positiveInt(
+          params.tokenUsage.modelContextWindow
+          ?? params.tokenUsage.model_context_window
+          ?? params.tokenUsage.contextWindow
+          ?? params.tokenUsage.context_window,
+        )
+        const lastPromptUsed = last ? Math.max(0, Math.round(last.inputTokens + last.cacheWriteTokens)) : 0
+        if (modelCtxWin || lastPromptUsed > 0) {
+          onEvent({
+            type: 'context',
+            ...(modelCtxWin ? { contextWindow: modelCtxWin } : {}),
+            ...(lastPromptUsed > 0 ? { usedTokens: lastPromptUsed } : {}),
+          })
+        }
         let step = null
         if (total) {
           if (prevThreadTotal !== null) {
@@ -2815,6 +3032,7 @@ export function runCodexAppServerTurn(options) {
 
       if (method === 'turn/completed' && params.turn) {
         const turnObj = params.turn
+        if (turnObj.id && cancelledTurnIds.has(turnObj.id) && turnObj.id !== activeTurnId) return
         if (activeTurnId && turnObj.id && turnObj.id !== activeTurnId) return
         if (steerInterruptTimer) { clearTimeout(steerInterruptTimer); steerInterruptTimer = null }
         activeTurnId = null
@@ -2927,10 +3145,36 @@ export function runCodexAppServerTurn(options) {
           })
         }
 
+        const drainFallbackSteers = () => {
+          const batch = pendingFallbackSteers.splice(0)
+          return {
+            prompt: batch.map(p => p?.prompt).filter(Boolean).join('\n\n'),
+            imagePaths: batch.flatMap(p => Array.isArray(p?.imagePaths) ? p.imagePaths : []),
+          }
+        }
+
         let currentPrompt = prompt
         let currentImagePaths = imagePaths
         for (let pass = 0; pass < 20; pass += 1) {
+          if (signal?.aborted) {
+            throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+          }
+          // Fold any steer that arrived during Codex startup (`initialize`/`thread/start`/`dsh_hub` wait)
+          if (pass === 0 && pendingFallbackSteers.length > 0) {
+            const early = drainFallbackSteers()
+            const committed = steerChannel?.commitRepromptStep?.()
+            const extraPrompt = committed?.prompt || early.prompt
+            const extraImages = committed?.imagePaths?.length ? committed.imagePaths : early.imagePaths
+            if (extraPrompt) {
+              currentPrompt = currentPrompt ? `${currentPrompt}\n\n${extraPrompt}` : extraPrompt
+            }
+            if (extraImages.length > 0) {
+              currentImagePaths = [...currentImagePaths, ...extraImages]
+            }
+          }
+
           turnAccumulated = null
+          cancellingForSteer = false
           const turnDonePromise = new Promise((res, rej) => {
             resolveTurnDone = res
             rejectTurnDone = rej
@@ -2941,17 +3185,42 @@ export function runCodexAppServerTurn(options) {
             input.push({ type: 'localImage', path: imgPath })
           }
 
-          const turnStartRes = await sendRequest('turn/start', {
-            threadId: activeThreadId,
-            input,
-            ...(reasoningEffort ? { effort: reasoningEffort } : {}),
-          })
-          activeTurnId = turnStartRes?.turn?.id ?? null
-
-          await turnDonePromise
-          if (pendingFallbackSteer && !signal?.aborted) {
-            const next = pendingFallbackSteer
-            pendingFallbackSteer = null
+          inTurnCall = true
+          try {
+            let turnStartRes = null
+            for (let attempt = 0; attempt < 3; attempt += 1) {
+              try {
+                turnStartRes = await sendRequest('turn/start', {
+                  threadId: activeThreadId,
+                  input,
+                  ...(reasoningEffort ? { effort: reasoningEffort } : {}),
+                })
+                break
+              } catch (startErr) {
+                const msg = String(startErr?.message || startErr || '')
+                if (!/already.*running|in progress|being interrupted|busy/i.test(msg) || attempt === 2 || signal?.aborted) {
+                  throw startErr
+                }
+                await new Promise(r => setTimeout(r, 300 * (attempt + 1)))
+              }
+            }
+            activeTurnId = turnStartRes?.turn?.id ?? null
+            if (pendingFallbackSteers.length > 0 && activeTurnId && !cancellingForSteer) {
+              interruptActiveTurnForSteer()
+            }
+            await turnDonePromise
+          } finally {
+            inTurnCall = false
+            activeTurnId = null
+            resolveTurnDone = null
+            rejectTurnDone = null
+            if (steerInterruptTimer) {
+              clearTimeout(steerInterruptTimer)
+              steerInterruptTimer = null
+            }
+          }
+          if (pendingFallbackSteers.length > 0 && !signal?.aborted) {
+            const next = drainFallbackSteers()
             cancellingForSteer = false
             steerChannel?.commitRepromptStep?.()
             currentPrompt = next.prompt || ''
@@ -2960,6 +3229,7 @@ export function runCodexAppServerTurn(options) {
           }
           break
         }
+        loopFinished = true
         finishOk()
       } catch (err) {
         finishErr(err instanceof Error ? err : new Error(String(err)))
@@ -3836,12 +4106,14 @@ export function createStreamJsonEventHandler(onEvent, { onSession } = {}) {
   let sawStreamedText = false
   let sawError = false
   const toolNames = new Map()
+  const seenAssistantUsageIds = new Set()
 
   return {
     get sawError() { return sawError },
     resetAttempt() {
       sawStreamedText = false
       sawError = false
+      seenAssistantUsageIds.clear()
     },
     handle(obj) {
       if (!obj || typeof obj !== 'object') return
@@ -3862,6 +4134,30 @@ export function createStreamJsonEventHandler(onEvent, { onSession } = {}) {
         return
       }
       if (obj.type === 'assistant' && Array.isArray(obj.message?.content)) {
+        const msgUsage = obj.message?.usage
+        const msgId = typeof obj.message?.id === 'string' && obj.message.id ? obj.message.id : null
+        if (msgUsage && typeof msgUsage === 'object' && (!msgId || !seenAssistantUsageIds.has(msgId))) {
+          if (msgId) seenAssistantUsageIds.add(msgId)
+          const inp = Number(msgUsage.input_tokens ?? 0)
+          const out = Number(msgUsage.output_tokens ?? 0)
+          const cacheRead = Number(msgUsage.cache_read_input_tokens ?? 0)
+          const cacheWrite = Number(msgUsage.cache_creation_input_tokens ?? 0)
+          const promptUsed = Math.max(0, Math.round(inp + cacheRead + cacheWrite))
+          if (promptUsed > 0) {
+            onEvent({ type: 'context', usedTokens: promptUsed })
+          }
+          if (inp > 0 || out > 0 || cacheRead > 0 || cacheWrite > 0) {
+            onEvent({
+              type: 'usage',
+              inputTokens: inp,
+              outputTokens: out,
+              cacheReadTokens: cacheRead,
+              cacheWriteTokens: cacheWrite,
+              inputTokensIncludesCache: false,
+              cumulative: false,
+            })
+          }
+        }
         for (const blk of obj.message.content) {
           if (!blk || typeof blk !== 'object') continue
           if (blk.type === 'thinking' && typeof blk.thinking === 'string' && !sawStreamedText) {
@@ -3920,6 +4216,16 @@ export function createStreamJsonEventHandler(onEvent, { onSession } = {}) {
           sawError = true
           onEvent({ type: 'error', message: String(obj.result) })
         }
+        let resultCtxWindow = positiveInt(obj.context_window ?? obj.contextWindow)
+        if (!resultCtxWindow && obj.modelUsage && typeof obj.modelUsage === 'object') {
+          for (const entry of Object.values(obj.modelUsage)) {
+            const cw = positiveInt(entry?.contextWindow ?? entry?.context_window)
+            if (cw && (!resultCtxWindow || cw > resultCtxWindow)) resultCtxWindow = cw
+          }
+        }
+        if (resultCtxWindow) {
+          onEvent({ type: 'context', contextWindow: resultCtxWindow })
+        }
         const rawCredits = obj.total_credits ?? obj.credits_used ?? obj.usage?.credits
         const creditsUsed = typeof rawCredits === 'number' && Number.isFinite(rawCredits) && rawCredits > 0 ? rawCredits : 0
         if ((obj.usage && typeof obj.usage === 'object') || creditsUsed > 0) {
@@ -3944,7 +4250,7 @@ export function createStreamJsonEventHandler(onEvent, { onSession } = {}) {
  * Shared Claude/Qoder-compatible `-p --output-format stream-json` turn driver
  * with live thinking/text streaming, tool calls, `--resume`, and `dsh-hub` MCP.
  */
-async function runStreamJsonCliTurn({
+export async function runStreamJsonCliTurn({
   runtime,
   resolved,
   prompt,
@@ -3961,11 +4267,17 @@ async function runStreamJsonCliTurn({
   const pendingSteerPrompts = []
   let abortedForSteer = false
   let attemptController = null
+  let loopFinished = false
   let latestSessionId = externalSessionId || null
   let currentPrompt = prompt
 
   steerChannel?.registerHandler?.(async (steerPayload) => {
-    if (steerPayload?.prompt) pendingSteerPrompts.push(steerPayload.prompt)
+    if (loopFinished) return 'ignored'
+    const steerText = steerPayload?.prompt
+      || (Array.isArray(steerPayload?.imagePaths) && steerPayload.imagePaths.length > 0
+        ? steerPayload.imagePaths.map(p => `[Attached image: ${p}]`).join('\n')
+        : '')
+    if (steerText) pendingSteerPrompts.push(steerText)
     if (!abortedForSteer && attemptController) {
       abortedForSteer = true
       try { attemptController.abort(new DOMException('Interrupted for steer', 'AbortError')) } catch { /* ignore */ }
@@ -3976,6 +4288,14 @@ async function runStreamJsonCliTurn({
   for (let pass = 0; pass < 20; pass += 1) {
     if (signal?.aborted) {
       throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+    }
+    if (pass === 0 && pendingSteerPrompts.length > 0) {
+      const earlySteer = pendingSteerPrompts.splice(0).join('\n\n')
+      const committed = steerChannel?.commitRepromptStep?.()
+      const steerText = committed?.prompt || earlySteer
+      if (steerText) {
+        currentPrompt = currentPrompt ? `${currentPrompt}\n\n${steerText}` : steerText
+      }
     }
     const args = [...resolved.prefixArgs, '-p', '--output-format', 'stream-json']
     if (runtime === 'claude') {
@@ -4001,8 +4321,9 @@ async function runStreamJsonCliTurn({
     }
     args.push('--', currentPrompt)
 
-    attemptController = new AbortController()
-    const onOuterAbort = () => attemptController.abort(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    const passController = new AbortController()
+    attemptController = passController
+    const onOuterAbort = () => passController.abort(signal.reason ?? new DOMException('Aborted', 'AbortError'))
     signal?.addEventListener('abort', onOuterAbort, { once: true })
 
     const streamHandler = createStreamJsonEventHandler(onEvent, {
@@ -4016,7 +4337,7 @@ async function runStreamJsonCliTurn({
         args,
         cwd,
         env: process.env,
-        signal: attemptController.signal,
+        signal: passController.signal,
         onJson: (obj) => streamHandler.handle(obj),
       })
       exitCode = res.exitCode
@@ -4025,13 +4346,17 @@ async function runStreamJsonCliTurn({
       if (!abortedForSteer || signal?.aborted) throw err
     } finally {
       signal?.removeEventListener('abort', onOuterAbort)
+      if (attemptController === passController) attemptController = null
     }
 
-    if (abortedForSteer && !signal?.aborted && pendingSteerPrompts.length > 0) {
+    if (!signal?.aborted && pendingSteerPrompts.length > 0) {
       const nextPrompt = pendingSteerPrompts.splice(0).join('\n\n')
       abortedForSteer = false
       steerChannel?.commitRepromptStep?.()
-      currentPrompt = nextPrompt
+      // If Pass 0 was cancelled before emitting a session_id, preserve the initial prompt context!
+      currentPrompt = !latestSessionId && currentPrompt
+        ? `${currentPrompt}\n\n${nextPrompt}`
+        : nextPrompt
       continue
     }
 
@@ -4044,6 +4369,7 @@ async function runStreamJsonCliTurn({
     }
     break
   }
+  loopFinished = true
 }
 
 /**
@@ -4539,6 +4865,7 @@ export async function runZcodeAppServerTurn({
   autoApproveAll = true,
   hubMcp = null,
   steerChannel = null,
+  steerStopTimeoutMs = 2500,
   onApprovalRequest,
   onUserQuestion,
   signal,
@@ -4566,26 +4893,14 @@ export async function runZcodeAppServerTurn({
     let activeSessionId = externalSessionId || null
     let streamedText = false
     const pendingSteerPrompts = []
-    let cancellingForSteer = false
-    let turnActive = false
-    let steerStopTimer = null
+    const pendingServerRequests = new Map()
+    let activePass = null
+    let loopFinished = false
+    let suppressUpdatesForCancel = false
+    let pendingLateCompletionsToIgnore = 0
     const pending = new Map()
     // toolCallId -> { name, started, finished, input, inputRaw }
     const toolStates = new Map()
-
-    steerChannel?.registerHandler?.(async (steerPayload) => {
-      if (steerPayload?.prompt) pendingSteerPrompts.push(steerPayload.prompt)
-      if (turnActive && activeSessionId && !cancellingForSteer) {
-        cancellingForSteer = true
-        try { sendRaw({ id: nextId++, method: 'session/stop', params: { sessionId: activeSessionId } }) } catch { /* ignore */ }
-        if (steerStopTimer) clearTimeout(steerStopTimer)
-        steerStopTimer = setTimeout(() => {
-          resolveTurnDone?.()
-        }, 2500)
-        steerStopTimer.unref?.()
-      }
-      return 'reprompt'
-    })
 
     const sendRaw = (obj) => {
       if (child.stdin && !child.stdin.destroyed && child.exitCode === null) {
@@ -4601,10 +4916,63 @@ export async function runZcodeAppServerTurn({
       })
     }
 
+    const cancelPendingServerRequests = () => {
+      for (const cancelFn of [...pendingServerRequests.values()]) {
+        try { cancelFn() } catch { /* ignore */ }
+      }
+      pendingServerRequests.clear()
+    }
+
+    const triggerStopActivePass = () => {
+      const targetPass = activePass
+      if (!targetPass || !activeSessionId || targetPass.cancelling) return
+      targetPass.cancelling = true
+      suppressUpdatesForCancel = true
+      try {
+        targetPass.abortController.abort(new DOMException('Interrupted for steer', 'AbortError'))
+      } catch { /* ignore */ }
+      cancelPendingServerRequests()
+      try { sendRaw({ id: nextId++, method: 'session/stop', params: { sessionId: activeSessionId } }) } catch { /* ignore */ }
+      const timer = setTimeout(() => {
+        if (activePass === targetPass && targetPass.cancelling && !targetPass.resolved) {
+          targetPass.timedOut = true
+          pendingLateCompletionsToIgnore += 1
+          targetPass.resolveDone()
+        }
+      }, steerStopTimeoutMs)
+      timer.unref?.()
+      targetPass.stopTimer = timer
+    }
+
+    steerChannel?.registerHandler?.(async (steerPayload) => {
+      if (settled || loopFinished) return 'ignored'
+      const steerText = steerPayload?.prompt
+        || (Array.isArray(steerPayload?.imagePaths) && steerPayload.imagePaths.length > 0
+          ? steerPayload.imagePaths.map(p => `[Attached image: ${p}]`).join('\n')
+          : '')
+      if (steerText) pendingSteerPrompts.push(steerText)
+      if (activePass && activeSessionId) {
+        triggerStopActivePass()
+      }
+      return 'reprompt'
+    })
+
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort)
+      if (activePass?.stopTimer) {
+        clearTimeout(activePass.stopTimer)
+        activePass.stopTimer = null
+      }
+      if (activePass) {
+        try { activePass.abortController.abort(signal?.reason ?? new DOMException('Aborted', 'AbortError')) } catch { /* ignore */ }
+      }
+      cancelPendingServerRequests()
+    }
+
     const finishOk = () => {
       if (settled) return
       settled = true
-      signal?.removeEventListener('abort', onAbort)
+      cleanup()
       killProcessTree(child)
       resolvePromise()
     }
@@ -4612,7 +4980,7 @@ export async function runZcodeAppServerTurn({
     const finishErr = (err) => {
       if (settled) return
       settled = true
-      signal?.removeEventListener('abort', onAbort)
+      cleanup()
       for (const { rej } of pending.values()) rej(err)
       pending.clear()
       killProcessTree(child)
@@ -4626,9 +4994,6 @@ export async function runZcodeAppServerTurn({
       finishErr(signal.reason ?? new DOMException('Aborted', 'AbortError'))
     }
     signal?.addEventListener('abort', onAbort, { once: true })
-
-    let resolveTurnDone = null
-    let rejectTurnDone = null
 
     child.stdin?.on('error', () => { /* ignore */ })
     child.stderr?.setEncoding('utf8')
@@ -4670,6 +5035,16 @@ export async function runZcodeAppServerTurn({
             if (autoApproveAll || isTrustedHostMcp || typeof onApprovalRequest !== 'function') {
               sendRaw({ id: msg.id, result: { decision: 'allow', reason: 'Approved by DSH' } })
             } else {
+              let replied = false
+              const replyOnce = (payload) => {
+                if (replied) return
+                replied = true
+                pendingServerRequests.delete(msg.id)
+                sendRaw(payload)
+              }
+              const replyDenied = () => replyOnce({ id: msg.id, result: { decision: 'deny', reason: 'Approval cancelled' } })
+              const passSignal = activePass?.abortController.signal
+              pendingServerRequests.set(msg.id, replyDenied)
               ;(async () => {
                 try {
                   const inputStr = p.input !== undefined ? safeJson(p.input).slice(0, 400) : ''
@@ -4681,9 +5056,11 @@ export async function runZcodeAppServerTurn({
                     callId,
                     reason,
                     allowRemember: true,
+                    signal: passSignal,
                   })
+                  if (replied) return
                   const allowed = verdict === 'allow' || verdict === 'allow-always'
-                  sendRaw({
+                  replyOnce({
                     id: msg.id,
                     result: {
                       decision: allowed ? 'allow' : 'deny',
@@ -4691,7 +5068,7 @@ export async function runZcodeAppServerTurn({
                     },
                   })
                 } catch {
-                  sendRaw({ id: msg.id, result: { decision: 'deny', reason: 'Approval cancelled' } })
+                  replyDenied()
                 }
               })()
             }
@@ -4700,6 +5077,16 @@ export async function runZcodeAppServerTurn({
             if (typeof onUserQuestion !== 'function') {
               sendRaw({ id: msg.id, result: { action: 'decline', reason: 'Interactive input unavailable' } })
             } else {
+              let replied = false
+              const replyOnce = (payload) => {
+                if (replied) return
+                replied = true
+                pendingServerRequests.delete(msg.id)
+                sendRaw(payload)
+              }
+              const replyCancelled = () => replyOnce({ id: msg.id, result: { action: 'cancel', reason: 'Cancelled by steer' } })
+              const passSignal = activePass?.abortController.signal
+              pendingServerRequests.set(msg.id, replyCancelled)
               ;(async () => {
                 try {
                   const rawQs = Array.isArray(p.questions) && p.questions.length > 0
@@ -4709,11 +5096,12 @@ export async function runZcodeAppServerTurn({
                         header: String(p.toolName || '需要你的选择'),
                         question: String(p.prompt || '请选择或输入回复'),
                       }]
-                  const ans = await onUserQuestion({ questions: rawQs })
+                  const ans = await onUserQuestion({ signal: passSignal, questions: rawQs })
+                  if (replied) return
                   if (!ans || ans.cancelled) {
-                    sendRaw({ id: msg.id, result: { action: 'cancel', reason: 'Cancelled by user' } })
+                    replyOnce({ id: msg.id, result: { action: 'cancel', reason: 'Cancelled by user' } })
                   } else {
-                    sendRaw({
+                    replyOnce({
                       id: msg.id,
                       result: {
                         action: 'accept',
@@ -4722,7 +5110,7 @@ export async function runZcodeAppServerTurn({
                     })
                   }
                 } catch {
-                  sendRaw({ id: msg.id, result: { action: 'decline' } })
+                  replyOnce({ id: msg.id, result: { action: 'decline' } })
                 }
               })()
             }
@@ -4746,6 +5134,7 @@ export async function runZcodeAppServerTurn({
           const ev = msg.params
           const payload = ev.payload ?? {}
           if (ev.type === 'model.streaming') {
+            if (suppressUpdatesForCancel) continue
             const kind = payload.kind
             if (kind === 'reasoning_delta' || kind === 'thinking_delta') {
               const delta = typeof payload.delta === 'string' ? payload.delta : ''
@@ -4774,6 +5163,7 @@ export async function runZcodeAppServerTurn({
               }
             }
           } else if (ev.type === 'tool.updated') {
+            if (suppressUpdatesForCancel) continue
             const kind = String(payload.kind || '').toLowerCase()
             // ZCode emits a `kind: "batch"` summary event with `toolCallIds: [...]` and no single `toolCallId`.
             if (kind === 'batch') continue
@@ -4835,32 +5225,48 @@ export async function runZcodeAppServerTurn({
                 isError,
               })
             }
-          } else if (ev.type === 'turn.completed') {
-            if (steerStopTimer) { clearTimeout(steerStopTimer); steerStopTimer = null }
-            if (!streamedText && typeof payload.response === 'string' && payload.response) {
-              onEvent({ type: 'text-delta', text: payload.response })
+          } else if (ev.type === 'turn.completed' || ev.type === 'turn.stopped' || ev.type === 'turn.cancelled' || ev.type === 'turn.aborted' || ev.type === 'turn.interrupted') {
+            // If an earlier pass timed out on `session/stop`, ignore its delayed terminal event
+            // so it CANNOT prematurely resolve the next steered pass!
+            if (pendingLateCompletionsToIgnore > 0 && (!activePass || !activePass.cancelling)) {
+              pendingLateCompletionsToIgnore -= 1
+              continue
             }
-            const u = payload.usage
-            if (u && typeof u === 'object') {
-              onEvent({
-                type: 'usage',
-                inputTokens: Number(u.inputTokens ?? u.input_tokens ?? 0),
-                outputTokens: Number(u.outputTokens ?? u.output_tokens ?? 0),
-                cacheReadTokens: Number(u.cacheReadTokens ?? u.cache_read_tokens ?? 0),
-                cacheWriteTokens: Number(u.cacheWriteTokens ?? u.cache_write_tokens ?? 0),
-                reasoningTokens: Number(u.reasoningTokens ?? u.reasoning_tokens ?? 0),
-                inputTokensIncludesCache: inferInputIncludesCache(u, false),
-                cumulative: true,
-              })
+            const cur = activePass
+            if (cur?.stopTimer) { clearTimeout(cur.stopTimer); cur.stopTimer = null }
+            if (ev.type === 'turn.completed' && !suppressUpdatesForCancel) {
+              if (!streamedText && typeof payload.response === 'string' && payload.response) {
+                onEvent({ type: 'text-delta', text: payload.response })
+              }
+              const u = payload.usage
+              const ctxWin = positiveInt(payload.contextWindow ?? payload.context_window ?? u?.contextWindow ?? u?.context_window)
+              if (ctxWin) onEvent({ type: 'context', contextWindow: ctxWin })
+              if (u && typeof u === 'object') {
+                onEvent({
+                  type: 'usage',
+                  inputTokens: Number(u.inputTokens ?? u.input_tokens ?? 0),
+                  outputTokens: Number(u.outputTokens ?? u.output_tokens ?? 0),
+                  cacheReadTokens: Number(u.cacheReadTokens ?? u.cache_read_tokens ?? 0),
+                  cacheWriteTokens: Number(u.cacheWriteTokens ?? u.cache_write_tokens ?? 0),
+                  reasoningTokens: Number(u.reasoningTokens ?? u.reasoning_tokens ?? 0),
+                  inputTokensIncludesCache: inferInputIncludesCache(u, false),
+                  cumulative: true,
+                })
+              }
             }
-            resolveTurnDone?.()
+            cur?.resolveDone?.()
           } else if (ev.type === 'turn.failed') {
-            if (steerStopTimer) { clearTimeout(steerStopTimer); steerStopTimer = null }
-            if (!cancellingForSteer) {
+            if (pendingLateCompletionsToIgnore > 0 && (!activePass || !activePass.cancelling)) {
+              pendingLateCompletionsToIgnore -= 1
+              continue
+            }
+            const cur = activePass
+            if (cur?.stopTimer) { clearTimeout(cur.stopTimer); cur.stopTimer = null }
+            if (!cur?.cancelling) {
               const errMsg = payload.error?.message || payload.message || 'ZCode turn failed'
               onEvent({ type: 'error', message: String(errMsg) })
             }
-            resolveTurnDone?.()
+            cur?.resolveDone?.()
           }
         }
       }
@@ -4933,16 +5339,22 @@ export async function runZcodeAppServerTurn({
           onEvent({ type: 'session', externalSessionId: activeSessionId })
         }
 
-        // Refine reasoningLevel from snapshot's available model metadata when user didn't pick an explicit effort
-        if (modelSel && !reasoningEffort && Array.isArray(snapshot?.settings?.model?.available)) {
-          const found = snapshot.settings.model.available.find(
-            m => m?.ref?.providerId === modelSel.providerId && m?.ref?.modelId === modelSel.modelId,
-          )
-          const defLevel = found?.reasoning?.defaultLevel || found?.reasoning?.levels?.[0]?.value
-          if (defLevel) {
-            modelSel = { providerId: modelSel.providerId, modelId: modelSel.modelId, options: { reasoningLevel: defLevel } }
-          } else if (!found?.reasoning?.levels?.length) {
-            modelSel = { providerId: modelSel.providerId, modelId: modelSel.modelId }
+        // Refine reasoningLevel and emit live contextWindow from snapshot's available model metadata
+        if (Array.isArray(snapshot?.settings?.model?.available)) {
+          const found = modelSel
+            ? snapshot.settings.model.available.find(
+                m => m?.ref?.providerId === modelSel.providerId && m?.ref?.modelId === modelSel.modelId,
+              )
+            : snapshot.settings.model.available[0]
+          const snapCtxWin = positiveInt(found?.contextWindow ?? found?.context_window ?? found?.limits?.contextWindow)
+          if (snapCtxWin) onEvent({ type: 'context', contextWindow: snapCtxWin })
+          if (modelSel && !reasoningEffort && found) {
+            const defLevel = found?.reasoning?.defaultLevel || found?.reasoning?.levels?.[0]?.value
+            if (defLevel) {
+              modelSel = { providerId: modelSel.providerId, modelId: modelSel.modelId, options: { reasoningLevel: defLevel } }
+            } else if (!found?.reasoning?.levels?.length) {
+              modelSel = { providerId: modelSel.providerId, modelId: modelSel.modelId }
+            }
           }
         }
 
@@ -4954,25 +5366,62 @@ export async function runZcodeAppServerTurn({
 
         let currentPrompt = prompt
         for (let pass = 0; pass < 20; pass += 1) {
-          const turnDone = new Promise((res, rej) => {
-            resolveTurnDone = res
-            rejectTurnDone = rej
-          })
-          turnActive = true
+          if (signal?.aborted) {
+            throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+          }
+          if (pass === 0 && pendingSteerPrompts.length > 0) {
+            const earlySteer = pendingSteerPrompts.splice(0).join('\n\n')
+            const committed = steerChannel?.commitRepromptStep?.()
+            const steerText = committed?.prompt || earlySteer
+            if (steerText) {
+              currentPrompt = currentPrompt ? `${currentPrompt}\n\n${steerText}` : steerText
+            }
+          }
+
+          suppressUpdatesForCancel = false
+          let resolvePass = null
+          const turnDone = new Promise((res) => { resolvePass = res })
+          const passState = {
+            pass,
+            abortController: new AbortController(),
+            cancelling: false,
+            timedOut: false,
+            resolved: false,
+            stopTimer: null,
+            resolveDone: () => {
+              if (passState.resolved) return
+              passState.resolved = true
+              resolvePass?.()
+            },
+          }
+          activePass = passState
           try {
-            await sendRequest('session/send', {
-              sessionId: activeSessionId,
-              content: currentPrompt,
-              ...(modelSel ? { modelSelection: modelSel } : {}),
-            })
-            await turnDone
+            for (let attempt = 0; attempt < 3; attempt += 1) {
+              try {
+                await sendRequest('session/send', {
+                  sessionId: activeSessionId,
+                  content: currentPrompt,
+                  ...(modelSel ? { modelSelection: modelSel } : {}),
+                })
+                break
+              } catch (sendErr) {
+                const errMsg = String(sendErr?.message || sendErr || '')
+                if (!/busy|stopping|already.*running|in progress/i.test(errMsg) || attempt === 2 || passState.cancelling || signal?.aborted) {
+                  throw sendErr
+                }
+                await new Promise(r => setTimeout(r, 300 * (attempt + 1)))
+              }
+            }
+            if (!passState.resolved) await turnDone
+          } catch (passErr) {
+            if (!passState.cancelling) throw passErr
           } finally {
-            turnActive = false
-            if (steerStopTimer) { clearTimeout(steerStopTimer); steerStopTimer = null }
+            if (passState.stopTimer) { clearTimeout(passState.stopTimer); passState.stopTimer = null }
+            if (activePass === passState) activePass = null
           }
           if (pendingSteerPrompts.length > 0 && !signal?.aborted) {
             const nextPrompt = pendingSteerPrompts.splice(0).join('\n\n')
-            cancellingForSteer = false
+            suppressUpdatesForCancel = false
             streamedText = false
             toolStates.clear()
             steerChannel?.commitRepromptStep?.()
@@ -4981,6 +5430,7 @@ export async function runZcodeAppServerTurn({
           }
           break
         }
+        loopFinished = true
         finishOk()
       } catch (err) {
         finishErr(err instanceof Error ? err : new Error(String(err)))

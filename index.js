@@ -431,6 +431,9 @@ export class CliVirtualLlmAdapter extends LlmAdapter {
         contextWindow = Math.trunc(cachedCtx)
       }
     }
+    if (!contextWindow && this.runtime === 'agy' && typeof model === 'string' && /claude/i.test(model) && !/gemini/i.test(model)) {
+      contextWindow = 200_000
+    }
     if (!contextWindow) {
       contextWindow = this.meta.defaultContextWindow ?? 200_000
     }

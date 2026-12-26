@@ -726,7 +726,7 @@ export class HubMcpServer {
             result: {
               protocolVersion: clientProto,
               capabilities: { tools: { listChanged: false } },
-              serverInfo: { name: 'dsh-hub', version: '0.5.1' },
+              serverInfo: { name: 'dsh-hub', version: '0.5.2' },
               instructions:
                 'dsh-hub connects you to DeepSeek Harness host capabilities: '
                 + 'use ask_user_question for interactive UI questions; '

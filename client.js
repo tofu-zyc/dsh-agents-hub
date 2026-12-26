@@ -2772,6 +2772,7 @@ window.__ModuleLoader__.load({
     function SessionCostPill({ useProjection, quotaStore, usageStore, useMediaQuery }) {
       const isSheet = useNarrowSheet(useMediaQuery)
       const data = useProjection(USAGE_PROJECTION_KEY)
+      const contextPressure = useProjection('contextPressure')
       const [open, setOpen] = React.useState(false)
       const [panelStyle, setPanelStyle] = React.useState({})
       const pillRef = React.useRef(null)
@@ -2842,6 +2843,11 @@ window.__ModuleLoader__.load({
         ? `${formatCredits(totals.creditsUsed)}${hasPriced ? ` · ${formatUsd(totals.estimatedUsd)}` : ''}`
         : (hasPriced ? formatUsd(totals.estimatedUsd) : `${formatTokens(totals.totalTokens)} tok`)
 
+      const ctxUsed = contextPressure?.projectedTokens ?? contextPressure?.pressureTokens
+      const ctxWindow = contextPressure?.contextWindow
+      const hasContext = typeof ctxUsed === 'number' && typeof ctxWindow === 'number' && ctxWindow > 0
+      const ctxPct = hasContext ? Math.min(100, Math.round((ctxUsed / ctxWindow) * 100)) : null
+
       const popover = renderResponsivePopover({
         open,
         isSheet,
@@ -2865,6 +2871,10 @@ window.__ModuleLoader__.load({
           ),
 
           h('div', { className: 'ca-cost-rows' },
+            hasContext ? h('div', { className: 'ca-bal-row' },
+              h('span', { className: 'ca-bal-label' }, '当前上下文'),
+              h('span', { className: 'ca-bal-val' }, `~${formatTokens(ctxUsed)} / ${formatTokens(ctxWindow)}（${ctxPct}%）`),
+            ) : null,
             hasCredits ? h('div', { className: 'ca-bal-row' },
               h('span', { className: 'ca-bal-label' }, '实扣积分'),
               h('span', { className: 'ca-bal-val' }, formatCredits(totals.creditsUsed)),

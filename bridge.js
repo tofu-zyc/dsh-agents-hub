@@ -609,10 +609,94 @@ export async function executeCliTurnOnAgent({
   let currentStep = 1
   let stepOpen = false
   let live = null
-  let latestUsage = null
+  let passUsageTotal = null
+  let passUsageCommitted = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+  let latestContextUsedTokens = null
   let turnCreditsUsed = 0
   let turnErrorMessage = null
   let emittedToolResults = false
+
+  const normalizeUsageEvent = (ev) => {
+    if (!ev || typeof ev !== 'object') return null
+    const rawInput = Math.max(0, Math.round(Number(ev.inputTokens ?? 0)))
+    const outputTokens = Math.max(0, Math.round(Number(ev.outputTokens ?? 0)))
+    const cacheReadTokens = Math.max(0, Math.round(Number(ev.cacheReadTokens ?? 0)))
+    const cacheWriteTokens = Math.max(0, Math.round(Number(ev.cacheWriteTokens ?? 0)))
+    if (rawInput === 0 && outputTokens === 0 && cacheReadTokens === 0 && cacheWriteTokens === 0) return null
+    const inputTokens = ev.inputTokensIncludesCache === false
+      ? rawInput
+      : (ev.inputTokensIncludesCache === true
+          ? Math.max(0, rawInput - cacheReadTokens)
+          : (rawInput >= cacheReadTokens ? rawInput - cacheReadTokens : rawInput))
+    return { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens }
+  }
+
+  const takeUncommittedUsage = () => {
+    if (!passUsageTotal) return null
+    const delta = {
+      inputTokens: Math.max(0, passUsageTotal.inputTokens - passUsageCommitted.inputTokens),
+      outputTokens: Math.max(0, passUsageTotal.outputTokens - passUsageCommitted.outputTokens),
+      cacheReadTokens: Math.max(0, passUsageTotal.cacheReadTokens - passUsageCommitted.cacheReadTokens),
+      cacheWriteTokens: Math.max(0, passUsageTotal.cacheWriteTokens - passUsageCommitted.cacheWriteTokens),
+    }
+    if (delta.inputTokens === 0 && delta.outputTokens === 0 && delta.cacheReadTokens === 0 && delta.cacheWriteTokens === 0) {
+      return null
+    }
+    passUsageCommitted = {
+      inputTokens: passUsageCommitted.inputTokens + delta.inputTokens,
+      outputTokens: passUsageCommitted.outputTokens + delta.outputTokens,
+      cacheReadTokens: passUsageCommitted.cacheReadTokens + delta.cacheReadTokens,
+      cacheWriteTokens: passUsageCommitted.cacheWriteTokens + delta.cacheWriteTokens,
+    }
+    return { ...delta, inputTokensIncludesCache: false }
+  }
+
+  const resetPassUsage = () => {
+    passUsageTotal = null
+    passUsageCommitted = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+  }
+
+  let lastRecordedContext = null
+  try {
+    if (typeof agent.session?.requestContext === 'function') {
+      lastRecordedContext = agent.session.requestContext() ?? null
+    }
+  } catch {
+    // Detached/test Session instances without SessionData attached
+  }
+  if (!lastRecordedContext && typeof agent.session?.snapshotEvents === 'function') {
+    const evs = agent.session.snapshotEvents()
+    for (let i = evs.length - 1; i >= 0; i -= 1) {
+      if (evs[i]?.type === 'request/context' && evs[i].data) {
+        lastRecordedContext = evs[i].data
+        break
+      }
+    }
+  }
+
+  const recordRequestContext = (contextWindow) => {
+    const cw = typeof contextWindow === 'number' && Number.isFinite(contextWindow) && contextWindow > 0
+      ? Math.trunc(contextWindow)
+      : undefined
+    const nextCtx = {
+      provider,
+      model: selectedModel,
+      ...(cw !== undefined ? { contextWindow: cw } : {}),
+    }
+    if (
+      lastRecordedContext?.provider === nextCtx.provider
+      && lastRecordedContext?.model === nextCtx.model
+      && lastRecordedContext?.contextWindow === nextCtx.contextWindow
+    ) {
+      return
+    }
+    try {
+      agent.session.append('request/context', nextCtx)
+      lastRecordedContext = nextCtx
+    } catch (err) {
+      ctx.logger?.warn?.(`cli-agents: failed to record request/context: ${String(err)}`)
+    }
+  }
 
   // Snapshot pre-turn remaining credits (e.g., MiniMax live credit balance) so
   // we can measure exact real-time credit consumption right after the turn ends.
@@ -712,6 +796,8 @@ export async function executeCliTurnOnAgent({
 
   const flushToolCallsMessage = () => {
     if (!live || live.ended || live.pendingToolCalls.length === 0) return
+    const stepUsage = takeUncommittedUsage()
+    if (stepUsage) live.pushUsage(stepUsage)
     const calls = live.commit(agent.session, 'tool-calls')
     for (const tc of calls) {
       agent.session.append('tool/call', {
@@ -736,9 +822,30 @@ export async function executeCliTurnOnAgent({
     agent.session.append('user/message', userMsg, { surfaceOp: 'append' })
   }
 
+  // Record route metadata (`request/context`) so DSH's native ContextMeter
+  // (`contextPressure` projection) knows this CLI agent's contextWindow.
+  let initialContextWindow = meta.defaultContextWindow ?? 200_000
+  if (runtime === 'agy' && /claude/i.test(selectedModel) && !/gemini/i.test(selectedModel)) {
+    initialContextWindow = 200_000
+  }
+  try {
+    const llmSvc = ctx.get('llm')
+    if (llmSvc && typeof llmSvc.resolveModelInfo === 'function') {
+      const info = await llmSvc.resolveModelInfo(provider, selectedModel)
+      const resolvedCw = info?.context?.contextWindow
+      if (typeof resolvedCw === 'number' && Number.isFinite(resolvedCw) && resolvedCw > 0) {
+        initialContextWindow = Math.trunc(resolvedCw)
+      }
+    }
+  } catch { /* fallback to runtime default */ }
+  recordRequestContext(initialContextWindow)
+
   const dshPermissions = readDshSessionPermissions(ctx, agent)
 
-  const onApprovalRequest = async ({ toolName, callId, reason, allowRemember }) => {
+  const onApprovalRequest = async ({ toolName, callId, reason, allowRemember, signal: reqSignal }) => {
+    const effectiveSignal = reqSignal
+      ? (signal ? AbortSignal.any([signal, reqSignal]) : reqSignal)
+      : signal
     // Flush any pending tool call so DSH's approval banner attaches to the visible tool card
     if (live && !live.ended && live.pendingToolCalls.length > 0) {
       flushToolCallsMessage()
@@ -748,7 +855,7 @@ export async function executeCliTurnOnAgent({
       try {
         const res = await uq.ask({
           agent,
-          signal,
+          signal: effectiveSignal,
           questions: [{
             id: 'approval',
             header: `${meta.name} 权限请求`,
@@ -776,7 +883,7 @@ export async function executeCliTurnOnAgent({
         if (picked === '拒绝') return 'reject'
         return 'cancel'
       } catch (err) {
-        if (signal?.aborted) return 'cancel'
+        if (effectiveSignal?.aborted) return 'cancel'
         ctx.logger?.warn?.(`cli-agents: userQuestions approval fallback: ${String(err)}`)
       }
     }
@@ -789,7 +896,7 @@ export async function executeCliTurnOnAgent({
           toolName: String(toolName || `${runtime}_tool`),
           ...(callId ? { callId: brandString(String(callId)) } : {}),
           ...(reason ? { reason: String(reason) } : {}),
-          signal,
+          signal: effectiveSignal,
         })
         if (outcome === 'allowed-once') return 'allow'
         if (outcome === 'cancelled') return 'cancel'
@@ -802,6 +909,7 @@ export async function executeCliTurnOnAgent({
         }
         return 'reject'
       } catch (err) {
+        if (effectiveSignal?.aborted) return 'cancel'
         ctx.logger?.warn?.(`cli-agents: approval.request failed: ${String(err)}`)
         return 'reject'
       }
@@ -813,7 +921,10 @@ export async function executeCliTurnOnAgent({
     return 'reject'
   }
 
-  const onUserQuestion = async ({ questions: rawQuestions }) => {
+  const onUserQuestion = async ({ questions: rawQuestions, signal: reqSignal }) => {
+    const effectiveSignal = reqSignal
+      ? (signal ? AbortSignal.any([signal, reqSignal]) : reqSignal)
+      : signal
     if (live && !live.ended && live.pendingToolCalls.length > 0) {
       flushToolCallsMessage()
     }
@@ -824,7 +935,7 @@ export async function executeCliTurnOnAgent({
     const questions = normalizeCliQuestions(rawQuestions)
     if (questions.length === 0) return { cancelled: true, answersById: {} }
     try {
-      const result = await uq.ask({ agent, signal, questions })
+      const result = await uq.ask({ agent, signal: effectiveSignal, questions })
       const answersById = {}
       for (const item of result?.answers ?? []) {
         const vals = []
@@ -930,20 +1041,38 @@ export async function executeCliTurnOnAgent({
         }
       }
       if (live && !live.ended) {
-        if (live.started) live.commitInterrupted(agent.session)
-        else live.abandon()
+        if (live.started) {
+          const interruptedUsage = takeUncommittedUsage()
+          if (interruptedUsage) live.pushUsage(interruptedUsage)
+          live.commitInterrupted(agent.session)
+        } else {
+          live.abandon()
+        }
       }
     } else if (live && !live.ended && live.started) {
-      if (live.pendingToolCalls.length > 0) flushToolCallsMessage()
-      else live.commit(agent.session, 'stop')
+      if (live.pendingToolCalls.length > 0) {
+        flushToolCallsMessage()
+      } else {
+        const stepUsage = takeUncommittedUsage()
+        if (stepUsage) live.pushUsage(stepUsage)
+        live.commit(agent.session, 'stop')
+      }
     }
 
     closeStep()
+    // Claim next-step BEFORE `step/start` so DSH's `inboxProjectionDefinition`
+    // clears `claim.pending` when `step/start` is appended (matching `ReactLoopAgent`),
+    // while still emitting `agent/inbox/spliced` before `user/message` for SteeringMessageNode.
+    const claimed = agent.inbox.claim('next-step', turn)
     currentStep += 1
     emittedToolResults = false
+    live = null
+    if (interruptActiveTools) {
+      // Next reprompt pass starts a fresh cumulative usage counter on the CLI side.
+      resetPassUsage()
+    }
     openStep()
 
-    const claimed = agent.inbox.claim('next-step', turn)
     for (const msg of claimed) {
       if (isSteerableMessage(msg)) {
         agent.session.append('user/message', msg, { surfaceOp: 'append' })
@@ -955,6 +1084,7 @@ export async function executeCliTurnOnAgent({
   // Real-time mid-turn steering channel bridging DSH `agent/inbox/inserted`
   // (`agent.steer()` / live `subagents.sendMessage()`) straight into the running CLI driver.
   const dispatchedSteerIds = new Set()
+  const nativeDispatchedSteerIds = new Set()
   let steerHandler = null
   const queuedBeforeSteerReady = []
   let pendingNativeSteerCommit = false
@@ -983,6 +1113,9 @@ export async function executeCliTurnOnAgent({
     }
     Promise.resolve(steerHandler(payload)).then((mode) => {
       if (mode === 'native') {
+        for (const m of payload.messages ?? []) {
+          if (m?.id) nativeDispatchedSteerIds.add(String(m.id))
+        }
         if (!hasUnfinishedToolCalls() && (!live || live.ended || live.pendingToolCalls.length === 0)) {
           admitPendingSteerStep({ interruptActiveTools: false })
         } else {
@@ -1156,6 +1289,16 @@ export async function executeCliTurnOnAgent({
           return
         }
 
+        if (ev.type === 'context') {
+          if (typeof ev.contextWindow === 'number' && Number.isFinite(ev.contextWindow) && ev.contextWindow > 0) {
+            recordRequestContext(ev.contextWindow)
+          }
+          if (typeof ev.usedTokens === 'number' && Number.isFinite(ev.usedTokens) && ev.usedTokens > 0) {
+            latestContextUsedTokens = Math.round(ev.usedTokens)
+          }
+          return
+        }
+
         if (ev.type === 'usage') {
           if (typeof ev.creditsUsed === 'number' && Number.isFinite(ev.creditsUsed) && ev.creditsUsed > 0) {
             if (ev.creditsMode === 'total') {
@@ -1164,22 +1307,26 @@ export async function executeCliTurnOnAgent({
               turnCreditsUsed = Number((turnCreditsUsed + ev.creditsUsed).toFixed(4))
             }
           }
-          if ((ev.inputTokens || 0) > 0 || (ev.outputTokens || 0) > 0 || (ev.cacheReadTokens || 0) > 0 || (ev.cacheWriteTokens || 0) > 0) {
-            if (ev.cumulative === false && latestUsage) {
-              latestUsage = {
-                type: 'usage',
-                inputTokens: (latestUsage.inputTokens || 0) + (ev.inputTokens || 0),
-                outputTokens: (latestUsage.outputTokens || 0) + (ev.outputTokens || 0),
-                cacheReadTokens: (latestUsage.cacheReadTokens || 0) + (ev.cacheReadTokens || 0),
-                cacheWriteTokens: (latestUsage.cacheWriteTokens || 0) + (ev.cacheWriteTokens || 0),
-                reasoningTokens: (latestUsage.reasoningTokens || 0) + (ev.reasoningTokens || 0),
-                inputTokensIncludesCache: ev.inputTokensIncludesCache ?? latestUsage.inputTokensIncludesCache,
-                cumulative: true,
+          const norm = normalizeUsageEvent(ev)
+          if (norm) {
+            if (ev.cumulative === false && passUsageTotal) {
+              passUsageTotal = {
+                inputTokens: passUsageTotal.inputTokens + norm.inputTokens,
+                outputTokens: passUsageTotal.outputTokens + norm.outputTokens,
+                cacheReadTokens: passUsageTotal.cacheReadTokens + norm.cacheReadTokens,
+                cacheWriteTokens: passUsageTotal.cacheWriteTokens + norm.cacheWriteTokens,
               }
             } else if (ev.cumulative === false) {
-              latestUsage = { ...ev }
+              passUsageTotal = { ...norm }
+            } else if (passUsageTotal) {
+              passUsageTotal = {
+                inputTokens: Math.max(passUsageTotal.inputTokens, norm.inputTokens),
+                outputTokens: Math.max(passUsageTotal.outputTokens, norm.outputTokens),
+                cacheReadTokens: Math.max(passUsageTotal.cacheReadTokens, norm.cacheReadTokens),
+                cacheWriteTokens: Math.max(passUsageTotal.cacheWriteTokens, norm.cacheWriteTokens),
+              }
             } else {
-              latestUsage = ev
+              passUsageTotal = { ...norm }
             }
           }
           return
@@ -1190,6 +1337,13 @@ export async function executeCliTurnOnAgent({
         }
       },
     })
+
+    // Stop forwarding late inbox inserts to a finished CLI driver immediately.
+    steerHandler = null
+    if (offInboxInsert) {
+      try { offInboxInsert() } catch { /* ignore */ }
+      offInboxInsert = null
+    }
 
     // Flush any pending tool calls that never emitted a tool-end
     if (live && !live.ended && live.pendingToolCalls.length > 0) {
@@ -1202,10 +1356,12 @@ export async function executeCliTurnOnAgent({
       }
     }
 
-    // Flush any dispatched mid-turn steer whose commit was deferred until tool/turn end
+    // Flush any dispatched NATIVE mid-turn steer whose commit was deferred until tool/turn end.
+    // Never swallow unprocessed `reprompt` steers that raced with turn completion — leave them
+    // in `agent.inbox.nextStep` so `handleCliPreStep` wakes a fresh turn to answer them!
     if (
       pendingNativeSteerCommit
-      || (Array.isArray(agent?.inbox?.nextStep) && agent.inbox.nextStep.some(m => dispatchedSteerIds.has(String(m?.id))))
+      || (Array.isArray(agent?.inbox?.nextStep) && agent.inbox.nextStep.some(m => nativeDispatchedSteerIds.has(String(m?.id))))
     ) {
       pendingNativeSteerCommit = false
       admitPendingSteerStep({ interruptActiveTools: false })
@@ -1215,14 +1371,26 @@ export async function executeCliTurnOnAgent({
       throw new LlmError(turnErrorMessage, 'UNKNOWN')
     }
 
+    const finalUsageForLive = () => {
+      const delta = takeUncommittedUsage()
+      if (delta) return delta
+      if (passUsageTotal === null && typeof latestContextUsedTokens === 'number' && latestContextUsedTokens > 0) {
+        return { inputTokens: latestContextUsedTokens, outputTokens: 0, inputTokensIncludesCache: false }
+      }
+      return null
+    }
+
     if (live && !live.ended) {
-      if (latestUsage) live.pushUsage(latestUsage)
+      const finalUsage = finalUsageForLive()
+      if (finalUsage) live.pushUsage(finalUsage)
       live.commit(agent.session, 'stop')
     } else if (turnErrorMessage) {
       throw new LlmError(turnErrorMessage, 'UNKNOWN')
     } else if (!emittedToolResults && (!live || !live.started)) {
       // Ensure at least a brief acknowledgement if CLI exited 0 silently
       const fallback = ensureLive()
+      const finalUsage = finalUsageForLive()
+      if (finalUsage) fallback.pushUsage(finalUsage)
       fallback.pushTextDelta(`(${meta.name} 已完成执行，未返回额外文本输出)`)
       fallback.commit(agent.session, 'stop')
     }

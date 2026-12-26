@@ -202,11 +202,14 @@ export function killProcessTree(child) {
   if (!child || child.pid === undefined || child.exitCode !== null || child.killed) return
   try {
     if (IS_WIN) {
-      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+      const res = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
         stdio: 'ignore',
         windowsHide: true,
         timeout: 5000,
       })
+      if (res.error || res.status !== 0) {
+        try { child.kill('SIGKILL') } catch { /* already exited */ }
+      }
     } else {
       try {
         process.kill(-child.pid, 'SIGTERM')
