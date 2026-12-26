@@ -327,9 +327,21 @@ export class CliAgentsService extends TypertRemoteService {
     return this.browserManager.resolveHuman(resolution || 'continued')
   }
 
-  async browserClearProfile() {
+  async browserClearProfile(confirm = false) {
     if (!this.browserManager) throw new Error('AI 浏览器引擎未初始化。')
-    return this.browserManager.clearProfile()
+    const confirmed = confirm === true || (confirm && typeof confirm === 'object' && confirm.confirm === true)
+    return this.browserManager.clearProfile(confirmed)
+  }
+
+  async browserClearSiteData(site, confirm = false) {
+    if (!this.browserManager) throw new Error('AI 浏览器引擎未初始化。')
+    let target = site
+    let confirmed = confirm
+    if (site && typeof site === 'object') {
+      target = site.site ?? site.origin
+      confirmed = site.confirm === true
+    }
+    return this.browserManager.clearSiteData({ site: target, confirm: confirmed === true })
   }
 }
 
@@ -340,7 +352,7 @@ Object.defineProperty(CliAgentsService.prototype, '@deepseek-ai/dsh-typert-proto
       'quotas', 'status', 'usage', 'resetUsage', 'mcpTools', 'permissions',
       'setPermission', 'setMinimaxAdvisor', 'setRuntimeConfig', 'rescanRuntimes', 'cliPackages', 'manageCli',
       'browserStatus', 'browserPoll', 'browserAction', 'browserInput',
-      'browserConfig', 'browserResolveHuman', 'browserClearProfile',
+      'browserConfig', 'browserResolveHuman', 'browserClearProfile', 'browserClearSiteData',
     ].map(method =>
       Object.freeze({ method, invocation: Object.freeze({ kind: 'direct' }) }))),
   }),
@@ -536,11 +548,21 @@ export async function apply(ctx, config) {
     } catch { /* ignore */ }
     return origins
   }
+  let disposed = false
   const browserManager = new AiBrowserManager({
     getBlockedOrigins: getBlockedBrowserOrigins,
     logger: ctx.logger,
   })
   ctx.effect(() => () => { void browserManager.dispose() })
+  if (browserManager.config.startOnDshStart) {
+    const bootTimer = setTimeout(() => {
+      if (disposed) return
+      void browserManager.startFromBoot().catch((error) => {
+        ctx.logger?.warn?.(`ai-browser: start-on-DSH-start failed: ${String(error?.message || error)}`)
+      })
+    }, 100)
+    bootTimer.unref?.()
+  }
 
   let orchestrator = null
   let toolsInjectedCtx = null
@@ -559,7 +581,6 @@ export async function apply(ctx, config) {
 
   syncRuntimeAdapters()
   // GUI launches may not inherit npm's global bin directory on PATH.
-  let disposed = false
   ctx.effect(() => () => { disposed = true })
   rpcService.npmPrefix = globalPrefix()
   void rpcService.npmPrefix.then(prefix => {
@@ -713,20 +734,28 @@ export async function apply(ctx, config) {
         parameters: {
           includeText: { type: 'boolean', description: 'Include trimmed visible body text excerpt (default true).' },
           maxElements: { type: 'number', description: 'Max interactive elements to return (default 120).' },
+          detail: { type: 'string', enum: ['compact', 'detailed'], description: 'compact (default) for token-efficient refs; detailed adds element states, headings and tables.' },
+          maxTextLength: { type: 'number', description: 'Max body text characters (default 1600).' },
         },
         output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
         timeoutMs: 30_000,
         async execute(args, exec) {
-          return browserManager.snapshot({ includeText: args.includeText !== false, maxElements: args.maxElements, sessionId: browserSession(exec) })
+          return browserManager.snapshot({
+            includeText: args.includeText !== false,
+            maxElements: args.maxElements,
+            detail: args.detail,
+            maxTextLength: args.maxTextLength,
+            sessionId: browserSession(exec),
+          })
         },
       })),
       toolCtx.tools.register(defineTool({
         name: 'browser_click',
-        description: 'Click an element by snapshot ref (e.g. "e1") or viewport coordinates (x, y) in the AI Browser. Shows a smooth curved virtual cursor animation in the sidebar and returns updated page snapshot.',
+        description: 'Click a snapshot ref (e.g. "e1") with Playwright actionability checks, or explicit viewport coordinates (x, y) only for canvas/map/graphics. Re-resolves the target, refuses obscured/disabled/stale/ambiguous elements, never falls back to old coordinates, and returns a fresh snapshot.',
         parameters: {
           ref: { type: 'string', description: 'Element ref from browser_snapshot (e.g. "e1").' },
-          x: { type: 'number', description: 'Fallback viewport X coordinate.' },
-          y: { type: 'number', description: 'Fallback viewport Y coordinate.' },
+          x: { type: 'number', description: 'Explicit viewport X coordinate for coordinate clicks only (cannot be combined with ref).' },
+          y: { type: 'number', description: 'Explicit viewport Y coordinate for coordinate clicks only.' },
           button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button (default left).' },
           clickCount: { type: 'number', description: '1 for single click (default), 2 for double click.' },
         },
@@ -738,7 +767,7 @@ export async function apply(ctx, config) {
       })),
       toolCtx.tools.register(defineTool({
         name: 'browser_type',
-        description: 'Type text (supports Chinese/Unicode) into an input element ref or currently focused field in the AI Browser.',
+        description: 'Fill or append text into a snapshot ref or the currently focused editable control. Supports Chinese/Unicode/emoji, textarea, contenteditable and controlled forms; verifies the actual page value. Passwords/tokens are never returned or shown in animations; daily mode requires human takeover for sensitive fields.',
         parameters: {
           ref: { type: 'string', description: 'Optional element ref to click and focus first.' },
           text: { type: 'string', required: true, description: 'Text to type.' },
@@ -829,9 +858,9 @@ export async function apply(ctx, config) {
       })),
       toolCtx.tools.register(defineTool({
         name: 'browser_tabs',
-        description: 'List, create, switch, or close tabs in the built-in AI Browser.',
+        description: 'List, create, switch, close, pin, or unpin tabs owned by the caller in the built-in AI Browser. Pinned tabs are persisted and exempt from automatic tab eviction.',
         parameters: {
-          action: { type: 'string', enum: ['list', 'new', 'switch', 'close'], description: 'Tab operation (default list).' },
+          action: { type: 'string', enum: ['list', 'new', 'switch', 'close', 'pin', 'unpin'], description: 'Tab operation (default list).' },
           url: { type: 'string', description: 'Optional URL when action="new".' },
           tabId: { type: 'string', description: 'Target tabId for switch or close.' },
         },
@@ -843,7 +872,7 @@ export async function apply(ctx, config) {
       })),
       toolCtx.tools.register(defineTool({
         name: 'browser_inspect',
-        description: 'Inspect recent console logs, uncaught errors, failed network requests, and optionally evaluate JS on the active AI Browser page.',
+        description: 'Inspect sanitized recent console/network diagnostics and optionally evaluate page JS in developer mode only. Daily mode returns page metadata and refuses JS execution entirely (enforced by the Host browser layer).',
         parameters: {
           evalJs: { type: 'string', description: 'Optional JavaScript expression to evaluate in page context.' },
           includeConsole: { type: 'boolean', description: 'Include recent console logs (default true).' },
@@ -860,23 +889,207 @@ export async function apply(ctx, config) {
         description: 'Pause and ask the user to take over inside the DSH right-sidebar AI Browser (e.g. login, QR scan, CAPTCHA, or sensitive confirmation). Resumes when the user clicks "继续".',
         parameters: {
           reason: { type: 'string', required: true, description: 'Clear instruction telling the user what to complete.' },
-          timeoutSec: { type: 'number', description: 'Max wait time in seconds (default 300).' },
+          timeoutSec: { type: 'number', description: 'Max wait time in seconds; 0 or omitted means wait until the user continues/cancels or the tool call is aborted.' },
+          sensitive: { type: 'boolean', description: 'Treat this takeover as sensitive: omit the post-takeover page snapshot from the tool result. Inferred for login/verification/payment reasons.' },
         },
         output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
-        timeoutMs: 900_000,
         async execute(args, exec) {
           return browserManager.waitForHuman({
             reason: args.reason,
             timeoutSec: args.timeoutSec,
+            sensitive: args.sensitive,
             sessionId: browserSession(exec),
             signal: exec.signal,
           })
         },
       })),
+      toolCtx.tools.register(defineTool({
+        name: 'browser_wait',
+        description: 'Wait for a real page condition with timeout/cancellation: element visible/hidden/attached/detached/enabled/editable/interactive, visible text, URL change/match, document load, download completion, or a fixed duration. Polls state without requiring network idle, so SPAs, WebSockets and long polling are supported.',
+        parameters: {
+          condition: { type: 'string', enum: ['element', 'interactive', 'visible', 'hidden', 'detached', 'enabled', 'editable', 'text', 'url', 'load', 'download', 'time'], description: 'Condition to wait for (default element).' },
+          state: { type: 'string', enum: ['visible', 'hidden', 'attached', 'detached', 'enabled', 'editable'], description: 'Element state when condition="element" (default visible).' },
+          ref: { type: 'string', description: 'Element ref for element/interactive waits.' },
+          text: { type: 'string', description: 'Visible text to wait for when condition="text".' },
+          url: { type: 'string', description: 'URL substring or * wildcard pattern for condition="url"; omit to wait for any URL change.' },
+          timeoutSec: { type: 'number', description: 'Maximum wait seconds (default 15, max 900). For condition="time" this is also the duration unless durationMs is set.' },
+          durationMs: { type: 'number', description: 'Fixed wait duration in milliseconds for condition="time" (max 900000).' },
+          downloadId: { type: 'string', description: 'Optional download id for condition="download".' },
+        },
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        timeoutMs: 930_000,
+        async execute(args, exec) {
+          return browserManager.wait({
+            ...args,
+            sessionId: browserSession(exec),
+            workspaceDir: makeAgentCtx(exec).cwd,
+            signal: exec.signal,
+          })
+        },
+      })),
+      toolCtx.tools.register(defineTool({
+        name: 'browser_hover',
+        description: 'Hover over a snapshot ref (or explicit viewport coordinates) and return the refreshed page snapshot, useful for menus, tooltips and hover-revealed controls.',
+        parameters: {
+          ref: { type: 'string', description: 'Element ref from browser_snapshot.' },
+          x: { type: 'number', description: 'Explicit viewport X coordinate.' },
+          y: { type: 'number', description: 'Explicit viewport Y coordinate.' },
+        },
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        timeoutMs: 30_000,
+        async execute(args, exec) {
+          return browserManager.hover({ ...args, sessionId: browserSession(exec) })
+        },
+      })),
+      toolCtx.tools.register(defineTool({
+        name: 'browser_select',
+        description: 'Select one or more options in a native/custom combobox or listbox by value, label or zero-based index, verify the selected options and return a new snapshot.',
+        parameters: {
+          ref: { type: 'string', required: true, description: 'Combobox/listbox ref from browser_snapshot.' },
+          value: { type: 'string', description: 'Option value to select.' },
+          values: { type: 'array', items: { type: 'string' }, description: 'Multiple option values for multi-select.' },
+          label: { type: 'string', description: 'Visible option label to select.' },
+          index: { type: 'number', description: 'Zero-based option index.' },
+        },
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        timeoutMs: 30_000,
+        async execute(args, exec) {
+          return browserManager.select({ ...args, sessionId: browserSession(exec) })
+        },
+      })),
+      toolCtx.tools.register(defineTool({
+        name: 'browser_check',
+        description: 'Check or uncheck a checkbox/switch, or select a radio button. Omit checked to toggle a checkbox. Verifies the actual checked state through the page and returns a fresh snapshot.',
+        parameters: {
+          ref: { type: 'string', required: true, description: 'Checkbox/radio/switch ref.' },
+          checked: { type: 'boolean', description: 'Desired state; omit to toggle a checkbox or select a radio.' },
+        },
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        timeoutMs: 30_000,
+        async execute(args, exec) {
+          return browserManager.check({ ...args, sessionId: browserSession(exec) })
+        },
+      })),
+      toolCtx.tools.register(defineTool({
+        name: 'browser_drag',
+        description: 'Drag an element to another element using Playwright pointer events (HTML5 drag-and-drop supported). Both refs are re-resolved and verified before dragging.',
+        parameters: {
+          fromRef: { type: 'string', required: true, description: 'Drag source ref.' },
+          toRef: { type: 'string', required: true, description: 'Drop target ref.' },
+        },
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        timeoutMs: 40_000,
+        async execute(args, exec) {
+          return browserManager.drag({ ...args, sessionId: browserSession(exec) })
+        },
+      })),
+      toolCtx.tools.register(defineTool({
+        name: 'browser_navigate',
+        description: 'Navigate the current caller-owned tab: go back, go forward, reload, or open a validated HTTP(S) URL in the existing tab. Returns a refreshed snapshot and reports whether navigation occurred.',
+        parameters: {
+          action: { type: 'string', enum: ['goto', 'back', 'forward', 'reload'], description: 'Navigation action (default reload).' },
+          url: { type: 'string', description: 'Target URL when action="goto".' },
+        },
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        timeoutMs: 60_000,
+        async execute(args, exec) {
+          return browserManager.navigate({ ...args, sessionId: browserSession(exec) })
+        },
+      })),
+      toolCtx.tools.register(defineTool({
+        name: 'browser_dialog',
+        description: 'Inspect or handle a native alert/confirm/prompt dialog opened by the page. Actions: status (default), accept (with optional promptText), dismiss. A pending dialog blocks page JavaScript until handled.',
+        parameters: {
+          action: { type: 'string', enum: ['status', 'accept', 'dismiss'], description: 'Dialog action (default status).' },
+          promptText: { type: 'string', description: 'Text to enter when accepting a prompt dialog.' },
+        },
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        timeoutMs: 30_000,
+        async execute(args, exec) {
+          return browserManager.dialog({ ...args, sessionId: browserSession(exec) })
+        },
+      })),
+      toolCtx.tools.register(defineTool({
+        name: 'browser_upload',
+        description: 'Upload one or more server-local files through a file input ref or upload button (file chooser). Paths must resolve inside the current session workspace, configured allowed roots, or the browser download directory; traversal/symlink escapes are rejected. Verifies selected filenames.',
+        parameters: {
+          ref: { type: 'string', required: true, description: 'File input or upload button ref.' },
+          paths: { type: 'array', items: { type: 'string' }, required: true, description: 'Local file paths (absolute or relative to the session workspace).' },
+        },
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        timeoutMs: 60_000,
+        async execute(args, exec) {
+          const agentCtx = makeAgentCtx(exec)
+          return browserManager.upload({
+            ref: args.ref,
+            paths: args.paths,
+            sessionId: browserSession(exec),
+            workspaceDir: agentCtx.cwd,
+            signal: exec.signal,
+          })
+        },
+      })),
+      toolCtx.tools.register(defineTool({
+        name: 'browser_download',
+        description: 'Manage browser downloads. list shows progress/status/saved paths; wait waits for a download id or the next webpage download; cancel cancels an in-progress id; save copies a completed download to an allowed workspace/directory without overwriting by default. Files are never executed automatically.',
+        parameters: {
+          action: { type: 'string', enum: ['list', 'wait', 'cancel', 'save'], description: 'Download action (default list).' },
+          downloadId: { type: 'string', description: 'Download id for wait/cancel/save.' },
+          timeoutSec: { type: 'number', description: 'Wait timeout seconds (default 30, max 900).' },
+          directory: { type: 'string', description: 'Allowed destination directory for action="save"; relative paths resolve from the session workspace.' },
+          filename: { type: 'string', description: 'Optional safe filename for action="save".' },
+          overwrite: { type: 'boolean', description: 'Allow overwriting an existing destination for action="save" (default false; daily mode asks for approval).' },
+        },
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        timeoutMs: 930_000,
+        async execute(args, exec) {
+          const agentCtx = makeAgentCtx(exec)
+          return browserManager.download({
+            ...args,
+            sessionId: browserSession(exec),
+            workspaceDir: agentCtx.cwd,
+            signal: exec.signal,
+          })
+        },
+      })),
+      toolCtx.tools.register(defineTool({
+        name: 'browser_task',
+        description: 'Protect the browser from idle recycling during long-running page work. acquire creates a renewable task lease (ttlSec 30..86400), renew extends it, release frees it, list shows caller leases. Leases expire automatically and never replace explicit stop by the user.',
+        parameters: {
+          action: { type: 'string', enum: ['acquire', 'renew', 'release', 'list'], description: 'Task lease action (default list).' },
+          leaseId: { type: 'string', description: 'Lease id for renew/release.' },
+          label: { type: 'string', description: 'Short task label for acquire.' },
+          ttlSec: { type: 'number', description: 'Lease lifetime seconds for acquire/renew (default 1800, max 86400).' },
+        },
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        timeoutMs: 20_000,
+        async execute(args, exec) {
+          return browserManager.task({ ...args, sessionId: browserSession(exec) })
+        },
+      })),
     ]
+
+    const disposeBrowserApproval = toolCtx.on('tools/pre-execute', async (exec, next) => {
+      if (!exec || !String(exec.name || '').startsWith('browser_')) return next()
+      const reason = browserManager.approvalReason(
+        exec.name,
+        exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {},
+        exec.agent?.id || '',
+      )
+      if (!reason) return next()
+      return {
+        kind: 'ask',
+        reason: `AI 浏览器敏感操作：${reason}`,
+        displayReason: {
+          en: `AI Browser sensitive action: ${reason}`,
+          zh: `AI 浏览器敏感操作：${reason}`,
+        },
+      }
+    })
 
     toolCtx.effect(() => () => {
       if (toolsInjectedCtx === toolCtx) toolsInjectedCtx = null
+      try { disposeBrowserApproval?.() } catch { /* ignore */ }
       disposeList()
       disposeDelegate()
       disposeWait()

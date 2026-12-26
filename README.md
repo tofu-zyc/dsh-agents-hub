@@ -56,7 +56,7 @@
 - **原生权限策略**：输入框左下角权限菜单按当前 Agent 动态切换原生模式（Codex 沙箱×审批矩阵、ACP modes、CLI `--permission-mode` 等），支持单会话覆盖与全局默认。
 - **实时「插话」（Mid-Turn Steering）**：支持在 Agent 执行途中直接发送消息插话（以及通过 `hub_message` 向运行中的子智能体实时插话）；Codex 与 Pi 走原生热插话通道（`turn/steer` / `pi --mode rpc`），ACP / ZCode / Claude / Qoder 走同会话热中断续发。
 - **DSH 原生活动子代理编排**：内置 `dsh-hub` 本地 HTTP MCP 服务，提供 `hub_list_agents`、`hub_delegate`（同步 / 异步并行 / Git Worktree 隔离）、`hub_wait`、`hub_message`、`hub_team_tasks`，委派出的子任务直接以 DSH 活动子会话展示。
-- **内置 AI 浏览器（Chromium CDP + 60 FPS 虚拟鼠标动效）**：零额外下载，直接复用本机 Chrome / Edge / Chromium（后台 `--headless=new` 运行，兼容无桌面 Linux / Docker 与远程手机端，不抢占桌面鼠标）；内置三档代理策略（自动跟随环境变量、Windows 系统代理或 Linux GNOME / KDE 手动代理 / 手动指定 / 强制直连，并自动绕过 `localhost`、`127.0.0.1` 与 Tailscale `100.64.0.0/10`）；通过 `dsh__*` 工具桥自动共享给 DSH 原生与全部 11 个 CLI Agent（`browser_open` / `browser_snapshot` / `browser_click` / `browser_type` / `browser_press` / `browser_scroll` / `browser_screenshot` / `browser_tabs` / `browser_inspect` / `browser_wait_for_human`）。右侧栏 **「AI 浏览器」** 实时投屏并叠加 60 FPS 弧线光标、目标聚焦框、点击波纹、滚动提示与扫描光束，遇到登录/验证码可直接点触接管并「已完成，继续」。
+- **内置 AI 浏览器 0.5.0（Playwright Core 精确操作 + Chromium CDP 投屏）**：仍复用本机已有 Chrome / Edge / Chromium，不要求 `playwright install` 或额外浏览器；新增永不回收常驻、随 DSH 启动、异常退避自动恢复、持久化标签页恢复、任务级保活、稳定元素引用、自动等待、iframe / Shadow DOM / 受控表单 / 上传下载 / 原生对话框 / 拖拽 / 悬停 / 下拉选择，以及清理指定站点或全部浏览器数据。CDP 继续承担进程连接、60 FPS 实时投屏、虚拟鼠标动效、截图与诊断；Playwright 负责定位、自动等待、精准交互与结果验证。右侧栏保留实时投屏、弧线光标、聚焦框、点击波纹、扫描光束、手机端操作和人工接管，并新增运行状态、固定标签页、取消接管与停止任务。
 - **DSH 插件工具与 MCP 双向共享**：所有接入的外部 CLI Agent 可直接调用 DSH 内置/第三方插件工具与 MCP Manager 工具（直接暴露为 `dsh__*` 并支持 `dsh_list_tools` / `dsh_call_tool`，经 DSH `ToolExecutionPipeline` 执行）。
 - **移动端与窄屏适配**：窄屏（`<= 640px`）下 Agent/模型/权限/额度/计费弹层自动切换为底部抽屉，Hero 区升级为统一上下文卡片，活动会话底栏为单行横向胶囊条。
 - **实时额度、实扣积分与 API 等效费用**：会话底栏展示当前会话 Token、缓存命中率、API 等效美元与实扣积分；设置页汇总今日与累计明细。
@@ -67,9 +67,134 @@
 ## 并发使用说明（0.3.2）
 
 - 同名子任务按父会话区分。用 `hub_wait` 等待指定任务时，`mode: "any"` 会立即返回已有的完成结果。运行中需要补充指令时请用 `hub_message`。
-- 每个会话的浏览器工具只操作自己的标签页。侧栏供用户查看和切换所有标签页。各会话仍共用浏览器的 Cookie 和网站登录状态。等待人工接管时，其他任务需等接管结束后重试。
-- 更改浏览器路径、代理或登录态持久化设置会关闭当前浏览器，下次使用时按新配置启动。关闭持久化会保留原先保存的登录数据。
+- 每个会话的浏览器工具只操作自己的标签页（含该会话打开的弹出页/iframe 目标）；侧栏供用户查看和切换所有标签页。等待人工接管时，Host 先停止接收新的 AI 操作并等待已在执行的操作结束，用户接管结束后重新获取页面状态、使旧 ref 全部失效；敏感接管不把页面快照返回给模型。
+- 当前版本仍是单个持久化 Profile：多个会话/Agent 共享同一个 Profile 中的 Cookie 与网站登录状态，但标签页所有权、元素引用与下载归属按会话隔离。多身份/多 Profile 管理仅预留配置结构，尚未实现。
+- 更改浏览器路径、代理或持久化开关会正常关闭当前浏览器，下次使用时按新配置启动。关闭持久化会改用临时 Profile（退出即删除），但不会删除原持久化目录；重新开启后继续使用原登录数据。清除数据必须经过二次确认，属于不可恢复操作。
 - 工作树摘要以创建时的提交为基准，包含子任务已提交和未提交的改动。未跟踪的文件单独列在 `changedFiles` 中。
+
+## 内置 AI 浏览器（0.5.0）
+
+### 架构与部署
+
+```
+AiBrowserManager
+├── BrowserLifecycle      进程状态机、Profile 独占锁、指数退避、优雅退出与进程树清理
+├── BrowserProfile        Chromium --user-data-dir、持久/临时 Profile、站点数据清除
+├── Playwright 操作层     connectOverCDP 到同一 Chromium；定位、等待、点击、输入、表单、iframe、上传下载、对话框
+├── CDP 底层控制层        进程连接、screencast 投屏、虚拟鼠标事件、截图、Console/Network、下载进度
+├── 页面感知与快照层      DOM/ARIA、标签关联、状态、对话框、提示、表格、iframe、开放 Shadow DOM
+├── 人工接管层            暂停 AI、取出队列/在途操作、取消/继续/停止、结束刷新与旧 ref 失效
+└── 持久化与隐私         原子标签页状态、URL/错误/日志脱敏、敏感字段识别、任务租约
+```
+
+- **Node.js `>=22`**；依赖 `playwright-core`（运行时连接现有 Chromium，不下载浏览器）。无需 Docker、Xvfb、VNC、虚拟机、独立远程桌面或云浏览器服务。
+- 自动探测 Windows / macOS / Linux 的 Chrome、Edge、Chromium；可在设置中填写完整可执行文件路径。Linux 服务器可安装 `chromium` / `chromium-browser` 或 Google Chrome；检测不到中文字体时 UI 会提示安装 `fonts-noto-cjk`（Alpine：`font-noto-cjk`）。
+- 继续使用 `--headless=new --remote-debugging-port=0`。调试 WebSocket 由 Chromium 随机绑定本机回环端口，不经 DSH 公网/局域网服务暴露，也没有新增未经认证的远程控制接口。
+- 保留危险协议拦截（`file:`、`javascript:`、`data:`、`blob:`、`chrome:` 等）、URL 内嵌凭据拒绝与 DSH 自身管理页面保护；localhost / 127.0.0.1 仍可用于前端开发（DSH 自身端口除外）。
+- 代理保留自动（环境变量 → Windows 系统代理 / Linux GNOME、KDE 手动代理）、手动指定、强制直连，并绕过 localhost、127.0.0.1、`[::1]`、`*.local`、`100.64.0.0/10` 与 `NO_PROXY` 项。
+- 标题等处的兼容旧称 “Chromium CDP” 仍成立；新增精确操作使用 Playwright，投屏/动画/截图/诊断继续直连 CDP，以避免截图覆盖层、60 FPS 事件流与 Playwright 选择器互相重复创建标签页。
+
+### 生命周期与标签页恢复
+
+- `idleTimeoutMinutes = 0` 表示**永不回收**：不创建空闲回收定时器，关闭 DSH 网页或侧栏、无客户端连接、长时间无操作时 Chromium 仍在服务器运行；这不是通过模拟鼠标或假操作保活。
+- 有限空闲回收保留：默认 15 分钟，可选 5 / 15 / 30 分钟、1 / 4 / 12 / 24 小时、永不回收或 1–525600 分钟自定义值。人工接管、在途 AI 操作、未过期任务租约、正在进行的下载与活跃侧栏观看期间不回收。
+- 状态机：`stopped`、`starting`、`running`（空闲为 0 时显示“常驻运行”）、`stopping`、`recovering`、`error`，等待人工接管时状态图像为“等待人工接管”。只读状态 RPC 不返回任何 Cookie、密码、输入值、令牌或代理凭据。
+- **主动关闭**立即清除自动重启计划，退出事件不会拉起浏览器；**异常退出 / CDP 断开 / 进程仍在但 CDP 不可用**标记为异常，按 `max(1s, 基础延迟 × 2^(尝试-1))`（上限 30 秒）恢复，默认最多 5 次；达到上限停在 `error`。连续稳定运行 60 秒后重置尝试计数，避免无限重启或瞬时成功重置退避。
+- 并发启动单飞（同一实例只产生一次启动），Profile 目录旁使用原子独占锁；锁中记录管理进程与 Chromium PID，其他进程不会争用同一 Profile。遗留失效锁可在 PID 均不存在时自动回收。
+- **优雅退出**顺序：先持久化标签页状态 → 请求 Chromium `Browser.close` → 等待进程自然退出（`gracefulShutdownMs`，默认 8 秒）→ 不退出则尝试断开 Playwright / SIGTERM → 再等待 → 最后才按进程树强制终止（Windows `taskkill /T /F`；Unix 进程组 SIGKILL）。持久化 Profile 永远不会因停止、空闲回收、切换持久化或升级代码而被删除；仅临时 Profile 在停止后清理。
+- 插件卸载、热重载、DSH 退出时移除全部事件监听、关闭 CDP/Playwright、清理定时器、轮询等待者与租约、停止进程树；`dispose()` 可重复调用。
+
+**标签页持久化**保存在 `$DSH_HOME/ai-browser-tabs.json`（与配置文件同目录，可由构造参数覆盖）：
+
+- 保存内容：逻辑标签页 ID、去除敏感查询/片段的 URL、顺序、当前活动标签页、所属会话/Agent、是否固定。使用“临时文件写入 + fsync + 原子 rename”；读到缺失、损坏或旧数组格式时安全降级/迁移，单个标签页恢复失败只记录失败计数，不影响其他标签页。
+- 恢复只执行普通 GET 导航，不重放 POST、付款、表单提交或其他副作用请求；已明确关闭的标签页不会恢复；临时 Profile 不保存/不恢复标签页状态；恢复后保留原所有者隔离，登录页/弹窗不分配错会话；最大标签页数与固定页淘汰规则保留。
+- 仅恢复**网页地址与标签页环境**，不承诺恢复页面 JavaScript 变量、内存状态、`sessionStorage`、未提交表单草稿、WebSocket 连接或动画状态；Session Cookie 的存活由网站与 Chromium 自身策略决定。恢复一个设置 Cookie 的 URL 可能再次执行该网页自身的脚本，这是网页行为，不是插件重放提交操作。
+
+### 登录状态、隐私与人工接管
+
+- 持久化使用 `--user-data-dir=$DSH_HOME/ai-browser-profile`（可用构造参数覆盖）。Chromium 负责 Cookie、LocalStorage、IndexedDB、Service Worker、缓存、偏好等落盘；正常 `Browser.close` 后等待进程自然退出再清理。升级不会迁移/删除既有 Profile。
+- 临时 Profile 使用仅本次启动唯一的临时目录，停止后删除（Windows 会重试等待文件释放）。设置中可查看当前是否持久化、实际数据目录、是否临时、运行状态；可输入站点清除该域名及其子域 Cookies 与 http/https 源存储，或经二次确认清空整个持久化 Profile 与标签页状态文件（不会删除配置或下载文件）。
+- 站点清除使用 Chromium `Storage.getCookies / Network.deleteCookies / Storage.clearDataForOrigin`，不读取或返回 Cookie 值；不影响其他域名的数据。插件**不会**通过“Cookie 存在”推断网站已登录，也不伪造登录状态或绕过网站认证；登录是否有效由网站返回决定。
+- 密码、验证码、支付卡、令牌等字段通过 `type=password`、`autocomplete`、名称/标签/ARIA 等启发式识别。普通输入动画只显示“输入文本”，敏感输入只显示“输入敏感内容（已隐藏）”；**不会**把输入内容写入动画标签、日志、工具返回值、快照或错误消息。快照保留字段的安全标签（如“密码”），但值始终隐藏；控制台、网络失败 URL、错误与保存的标签页 URL 做模式脱敏。
+- 不新增明文密码存储，不读取 Chromium 密码数据库，不把登录凭据作为参数回传。HTML 正文/截图仍可能包含任意用户可见敏感内容——脱敏正则不是内容 DLP；登录、验证码与支付输入请使用人工接管。
+- 人工接管：`browser_wait_for_human` 默认 `timeoutSec=0` 不限时（仍响应工具调用取消信号与 DSH 取消），也支持有限超时；等待前阻止新 AI 操作并等待在途操作排空，接管中所有 AI 操作被 Host 拒绝（`HUMAN_CONTROL_ACTIVE`）。UI 支持“已完成，继续”“取消接管”“停止任务”。结束后重新读取页面、旧 ref 全部失效；登录/验证码/支付等原因推断为敏感，结果不返回页面快照。
+
+### 权限模式
+
+| 模式 | 边界与行为 |
+| --- | --- |
+| **开发模式**（默认，兼容旧配置） | 允许 `browser_inspect({evalJs})` 在页面上下文执行 JavaScript，返回脱敏后的 Console/Network 失败信息；适合本地前端调试。密码字段值仍隐藏，普通输入动画仍不显示文本。 |
+| **日常使用模式** | Host 浏览器层直接拒绝 `browser_inspect` 的 JavaScript 执行并只返回页面元数据，不依赖提示词约束；禁止 AI 向密码/验证码/支付/令牌类字段输入，要求人工接管；上传、覆盖另存/自定义目录、接受原生对话框、点击名称命中支付/删除/发送/提交等风险目标的调用通过 `tools/pre-execute` 交给 DSH 审批服务（无审批通道时拒绝，不静默放行）。 |
+
+日常模式不是完整的反数据外传沙箱：普通网页交互仍可能把用户在对话中提供的非敏感文本发送给网站，截图仍可能显示网页上的可见内容。两种模式的限制都在 Host 执行层落实，但模型仍可看到它自己已经发出的工具参数；不要向模型提供真实密码。
+
+### 精确操作与错误模型
+
+- `browser_snapshot` 用 Playwright 遍历各 Frame（含 iframe）与开放 Shadow DOM，结合 ARIA/原生语义、`label for` / 包裹标签、`aria-label(ledby)`、占位符、角色、按钮/链接/输入/下拉/复选/单选/对话框/提示/表格、checked/disabled/readOnly/required/expanded/selected/pressed/focused/invalid 等状态，支持 `detail: compact|detailed`、`maxElements`、`maxTextLength`，返回 `truncated` 与被截断提示。
+- 每个 ref 绑定：标签页 ID、页面版本、快照代次、Frame 索引与 URL、角色、Accessible Name、标签/类型、稳定属性（id/name/data-testid 等）与唯一快照标记；**编号在每个标签页单调递增，不因新快照重新从 e1 开始复用旧编号**。导航、人工接管结束、新快照都会使旧 ref 进入 stale 集合并清除映射。
+- 操作前重新解析：先验证同页同快照与目标节点身份指纹，再尝试稳定属性/唯一角色名回退；动态移动由标记跟随真实元素，重新渲染只有在稳定身份一致时才能恢复，删除或身份变化返回 `ELEMENT_STALE`，同名多候选且无法唯一定位返回 `ELEMENT_AMBIGUOUS`，绝不退回到历史坐标盲点。成功返回的最新快照使用新编号。
+- `browser_click` 用 Playwright Locator 自动等待可见、启用、稳定、可接收事件并在需要时滚动入视口；`trial: true` 仅检查可操作性，不触发点击，不默认 `force: true`。元素引用失败不会退回坐标；坐标点击仅用于 Canvas/地图/图形等显式 `(x,y)` 场景。点击、勾选、拖拽等有副作用操作不做无条件自动重试；执行后结果不明确返回 `ACTION_OUTCOME_UNKNOWN` 并要求先核对页面。
+- `browser_type` 支持 input/textarea/contenteditable、React/Vue 受控表单的常见实现、中文/Unicode/Emoji、多行、清空/追加、Enter 提交；使用 Playwright `fill` / 键盘插入，必要时回退到原生 setter + `InputEvent` 兼容路径；**必须验证页面实际保持的值**，不是发送事件就返回成功。失败返回 `INPUT_VERIFICATION_FAILED`；敏感字段只返回 `verified=true`，不返回值或长度。
+- `browser_wait` 支持元素可见/隐藏/附加/脱离/启用/可编辑/真正可交互、可见文本、URL 变化或 `*` 通配模式、文档加载完成、下载完成与固定时间；循环轮询状态而不是等待整页 network idle，兼容 WebSocket、轮询与 SPA；支持超时、取消，不依赖固定 sleep。
+- 统一错误码：`ELEMENT_NOT_FOUND`、`ELEMENT_STALE`、`ELEMENT_OBSCURED`、`ELEMENT_DISABLED`、`ELEMENT_NOT_VISIBLE`、`ELEMENT_AMBIGUOUS`、`ELEMENT_NOT_EDITABLE`、`FRAME_DETACHED`、`PAGE_CLOSED`、`NAVIGATION_TIMEOUT`、`INPUT_VERIFICATION_FAILED`、`HUMAN_CONTROL_ACTIVE`、`BROWSER_DISCONNECTED`、`BROWSER_LAUNCH_FAILED`、`BROWSER_PROFILE_LOCKED`、`PERMISSION_DENIED`、`PATH_NOT_ALLOWED`、`DOWNLOAD_TIMEOUT`、`ACTION_OUTCOME_UNKNOWN`、`TIMEOUT`、`CANCELLED` 等；失败尽量附带最新快照与 `suggestedAction`。
+
+### 浏览器工具（全部接入原生 Agent、`dsh__*` 与 Hub MCP）
+
+| 工具 | 说明 |
+| --- | --- |
+| `browser_open` / `browser_navigate` | 打开/新建标签并导航；前进、后退、刷新、当前标签 goto |
+| `browser_snapshot` | 精简/详细快照、稳定 ref、对话框、提示、表格、iframe、Shadow DOM |
+| `browser_click` / `browser_hover` | 精准点击/右键/双击或显式坐标；悬停并返回刷新快照 |
+| `browser_type` / `browser_press` / `browser_scroll` | 表单输入与验证、按键/快捷键、滚动 |
+| `browser_select` / `browser_check` / `browser_drag` | 下拉选项、复选/单选/开关、HTML5 拖拽 |
+| `browser_wait` | 元素/文本/URL/加载/下载/固定时间等待，支持取消 |
+| `browser_upload` / `browser_download` | 服务器本地文件上传、下载进度/完成状态/取消/另存 |
+| `browser_dialog` | 原生 alert/confirm/prompt 的状态、接受、拒绝 |
+| `browser_task` | 任务级租约 `acquire/renew/release/list`，30–86400 秒，自动过期，释放后可回收 |
+| `browser_tabs` | 会话所有权内的 list/new/switch/close/pin/unpin |
+| `browser_screenshot` | JPEG 截图与 Set-of-Mark 标注；编号与最新快照一致 |
+| `browser_inspect` / `browser_wait_for_human` | 诊断（受权限模式限制）/人工接管 |
+
+**上传/下载安全**：上传只接受当前会话工作区、设置中 `allowedFileRoots`、下载目录内的普通文件；真实路径（解析符号链接后）必须在允许根目录内。下载经 CDP `Browser.setDownloadBehavior(allowAndName)` 在 `downloadDir` 原子落盘并按 `(1)` 追加方式避免静默覆盖；`save` 只能在允许目录内复制，默认不覆盖，显式 `overwrite=true` 在日志/审批模式中受管控；绝不自动执行下载文件。下载并完成后返回实际服务器路径，返回文本中的路径可被现有 deliverables 路径收集器识别并呈递。
+
+### 配置项（`$DSH_HOME/cli-agents-browser.json`）
+
+所有配置由设置页写入并校验；旧配置缺少的新字段使用兼容默认值，未知/非法值安全回退。`idleTimeoutMinutes=0` 不会被 `|| 15` 之类默认化覆盖。
+
+| 配置键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `customExecutable` | `""` | 留空自动检测；否则为本机 Chrome/Edge/Chromium 可执行文件或 PATH 命令 |
+| `persistProfile` | `true` | 持久化 Profile；关闭为临时 Profile，不删原持久化目录 |
+| `startOnDshStart` | `false` | DSH 启动后自动启动浏览器（旧行为默认按需启动） |
+| `autoRestartOnCrash` | `true` | 异常退出/CDP 断连时指数退避自动恢复（最多 5 次） |
+| `restoreTabs` | `true` | 重启后恢复持久化标签页环境（仅 GET 地址，不恢复 JS 内存） |
+| `idleTimeoutMinutes` | `15` | 0 = 永不回收；否则 1–525600 分钟；受任务、人工接管与下载保护 |
+| `proxyMode` | `"auto"` | `auto` / `manual` / `direct` |
+| `proxyServer` | `""` | 手动代理地址（状态 RPC 中脱敏显示凭据） |
+| `animationsEnabled` | `true` | 侧栏虚拟鼠标/高亮/波纹/扫描等动效；无人观看时不等待动画，不影响真实操作 |
+| `autoOpenSidebar` | `true` | AI 打开网页或请求接管时自动展开侧栏 |
+| `permissionMode` | `"developer"` | `developer` 开发模式 / `daily` 日常使用模式 |
+| `downloadDir` | `$DSH_HOME/ai-browser-downloads` | 下载落盘目录 |
+| `allowedFileRoots` | `[]` | 额外允许上传读取/下载另存的工作区绝对目录（最多 32 项） |
+
+### 性能与已知限制
+
+- 无观看者时停止 screencast/fallback 截图；空闲状态不通过持续轮询或模拟输入保活；事件、Console、Network、请求 URL 映射、下载记录与快照标记均有上限或按快照清理；生命周期、重连与接管流程会释放定时器、监听器、WebSocket、Playwright 会话与等待者。
+- **单一持久化 Profile**：多个 Agent/会话可能共享网站登录状态；尚未提供隔离的多身份 Profile 管理器。多个 DSH 进程指向相同 Profile 时由独占锁拒绝第二个实例。
+- **元素恢复不是魔法**：没有 id/name/testid 等稳定身份、且角色名不是唯一的元素，在整棵 DOM 重新创建后可能只能返回 `ELEMENT_STALE` 并要求重新快照；这比误点风险更安全。坐标点击仍按用户指定位置点击，不做元素语义验证。
+- **不恢复页面 JS 内存**：`window` 状态、未保存表单、`sessionStorage`、未完成的上传/WebSocket、被网站主动失效的登录 Cookie 均不能保证恢复；Session Cookie 在完整重启后的存活取决于 Chromium 行为，本版本不承诺。
+- **无验证码/风控绕过、指纹伪装或密码数据库读取**；不承诺通过任何反自动化挑战。日常模式不阻挡网页显示的任意敏感像素进入截图，也不是通用内容防泄露系统。
+- 页面原生对话框会阻塞页面 JavaScript；若网站持续弹窗，需要先 `browser_dialog` 处理。单标签页最大 8 个，自动淘汰只选同会话最旧的未固定标签页。
+- Linux 无桌面/Docker 使用 headless 与必要容器参数（root/容器时 `--no-sandbox` 等，沿用旧行为）；Windows 强制终止使用 `taskkill /T /F`，如系统策略禁止 taskkill 或浏览器被外部挂起，最坏情况可能需要重启 DSH 才能回收资源，日志会记录失败。
+
+### 升级后开启长期常驻
+
+1. 更新并启用 `dsh-agents-hub >=0.5.0`（无需 `playwright install`，保留现有 `$DSH_HOME/ai-browser-profile`）。
+2. 打开 **设置 → Agent 管理 → 内置 AI 浏览器**，保持“持久化登录态”开启，确认数据目录为原目录。
+3. 将“空闲自动回收策略”设为 **永不回收（常驻）**；状态徽标显示“常驻运行”后，关闭网页/侧栏或断开远程客户端不会停止服务器上的 Chromium。
+4. 按需开启“随 DSH 启动浏览器”“异常退出后自动重启”“重启后恢复上次打开的标签页”。
+5. 推荐将权限模式设为“日常使用模式”，敏感登录在侧栏点触接管后继续；长任务使用 `browser_task acquire` 并在结束/取消后 `release`，下载/等待本身也受保护。
+6. 用户主动点击停止/休息按钮后不会自动重启；下一次浏览器工具调用或手动“启动预热”会重新启动。只有 DSH 重启后的自动启动依赖“随 DSH 启动浏览器”。
 
 ## 安装方式
 
@@ -152,11 +277,14 @@ dsh plugin --profile <your-profile> add "link:$((Resolve-Path .\dsh-agents-hub).
 ## 开发与测试
 
 ```bash
+# 安装依赖（会安装 playwright-core，但不会下载浏览器）
+npm install
+
 # 运行全部单元测试
 npm test
 ```
 
-要求 Node.js >= 22（内置 AI 浏览器使用 Node 原生 `WebSocket` 与 `fetch`）与 DeepSeek Harness `>=0.2.0-rc.2 <0.5.0-0`。
+要求 Node.js >= 22（内置 AI 浏览器使用 Node 原生 `WebSocket` 与 `fetch`）与 DeepSeek Harness `>=0.2.0-rc.2 <0.5.0-0`。真实 Chromium 测试使用本地 HTTP 测试页与临时隔离 Profile，不读取用户日常浏览器数据；未检测到本机 Chrome/Edge/Chromium 时相关用例会显式跳过。`npm test` 全量测试不依赖真实登录凭据，也不会自动发布或提交 Git。
 
 ---
 

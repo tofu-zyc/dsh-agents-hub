@@ -3003,12 +3003,33 @@ window.__ModuleLoader__.load({
       const [browserPathDraft, setBrowserPathDraft] = React.useState('')
       const [proxyServerDraft, setProxyServerDraft] = React.useState('')
       const [confirmClearProfile, setConfirmClearProfile] = React.useState(false)
+      const [customIdleMode, setCustomIdleMode] = React.useState(false)
+      const [idleCustomMinutes, setIdleCustomMinutes] = React.useState('')
+      const [downloadDirDraft, setDownloadDirDraft] = React.useState('')
+      const [allowedRootsDraft, setAllowedRootsDraft] = React.useState('')
+      const [clearSiteDraft, setClearSiteDraft] = React.useState('')
+      const [confirmClearSite, setConfirmClearSite] = React.useState(false)
 
       React.useEffect(() => {
         if (typeof browserState?.config?.proxyServer === 'string') {
           setProxyServerDraft(prev => prev || browserState.config.proxyServer)
         }
       }, [browserState?.config?.proxyServer])
+
+      React.useEffect(() => {
+        if (!browserState?.config) return
+        const value = Number(browserState.config.idleTimeoutMinutes ?? 15)
+        if (![5, 15, 30, 60, 240, 720, 1440, 0].includes(value)) {
+          setCustomIdleMode(true)
+          setIdleCustomMinutes(String(value))
+        }
+        if (typeof browserState.config.downloadDir === 'string') {
+          setDownloadDirDraft(browserState.config.downloadDir)
+        }
+        if (Array.isArray(browserState.config.allowedFileRoots)) {
+          setAllowedRootsDraft(browserState.config.allowedFileRoots.join('\n'))
+        }
+      }, [browserState?.config?.idleTimeoutMinutes, browserState?.config?.downloadDir, browserState?.config?.allowedFileRoots?.join('\n')])
 
       React.useEffect(() => {
         void runtimeStatusStore.load()
@@ -3019,6 +3040,20 @@ window.__ModuleLoader__.load({
         void permissionStore.load()
         if (aiBrowserStore) void aiBrowserStore.loadStatus()
       }, [runtimeStatusStore, quotaStore, balanceStore, usageStore, mcpToolsStore, permissionStore, aiBrowserStore])
+
+      const browserIdlePresets = [5, 15, 30, 60, 240, 720, 1440, 0]
+      const browserIdleValue = Number(browserState?.config?.idleTimeoutMinutes ?? 15)
+      const browserUptimeLabel = (() => {
+        const ms = Number(browserState?.uptimeMs || 0)
+        if (!browserState?.running || ms <= 0) return '—'
+        const totalMin = Math.floor(ms / 60000)
+        const hours = Math.floor(totalMin / 60)
+        const minutes = totalMin % 60
+        return hours > 0 ? `${hours} 小时 ${minutes} 分` : `${Math.max(1, minutes)} 分钟`
+      })()
+      const browserIdlePolicyLabel = browserIdleValue === 0
+        ? '永不回收（常驻）'
+        : (browserIdleValue >= 60 ? `${Math.round(browserIdleValue / 60 * 10) / 10} 小时` : `${browserIdleValue} 分钟`)
 
       const enabledRuntimeIds = React.useMemo(() => {
         if (runtimeStatus.runtimes.length > 0) {
@@ -3572,21 +3607,31 @@ window.__ModuleLoader__.load({
                 '当前 DSH MCP 管理器中暂无已启用的外部 MCP 服务器；在「插件 → 连接器」中导入或添加后将自动共享给全部 CLI Agent。'),
         ),
 
-        // 6. Built-in AI Browser (Chromium CDP) Settings Card
+        // 6. Built-in AI Browser (Playwright + CDP) Settings Card
         aiBrowserStore && browserState ? h('div', { className: 'ca-set-card', 'data-ai-browser-settings': '' },
           h('div', { className: 'ca-set-card-head' },
             h('div', { className: 'ca-set-card-id' },
               h(BrowserSparkleIcon, { size: 16 }),
-              h('span', { className: 'ca-set-card-name' }, '内置 AI 浏览器（Chromium CDP）'),
+              h('span', { className: 'ca-set-card-name' }, '内置 AI 浏览器（Playwright + CDP）'),
             ),
             h('div', { className: 'ca-qcard-badges' },
               h('span', {
-                className: `ca-rt-badge ${browserState.running ? 'ca-rt-badge-ok' : (browserState.installed ? 'ca-rt-badge-muted' : 'ca-rt-badge-warn')}`,
-              }, browserState.running ? '运行中' : (browserState.installed ? '已就绪 · 按需启动' : '未检测到浏览器')),
+                className: `ca-rt-badge ${browserState.running ? 'ca-rt-badge-ok' : (browserState.state === 'error' || !browserState.installed ? 'ca-rt-badge-warn' : 'ca-rt-badge-muted')}`,
+              }, browserState.stateLabel || (browserState.running ? '运行中' : (browserState.installed ? '已就绪 · 按需启动' : '未检测到浏览器'))),
             ),
           ),
           h('div', { className: 'ca-qcard-note' },
-            '直接复用本机 Chrome / Edge / Chromium，无额外下载、不抢占桌面鼠标，支持无桌面 Linux/Docker 及手机端实时接管；所有 10 个 CLI Agent 与 DSH 原生均可调用 browser_* 工具。'),
+            '复用本机已安装的 Chrome / Edge / Chromium（无需 playwright install）。Playwright 负责自动等待、定位、表单、iframe、上传下载与结果验证；CDP 继续负责进程连接、60 FPS 投屏、虚拟鼠标、截图与网络/控制台诊断。DSH 原生与全部 CLI Agent 均可通过原生注册、dsh__* 桥与 Hub MCP 调用 browser_* 工具。'),
+          h('div', { className: 'ca-ab-status-grid', 'data-ai-browser-status': '' },
+            h('span', null, `运行状态：${browserState.stateLabel || (browserState.running ? '运行中' : '未启动')}`),
+            h('span', null, `运行时间：${browserUptimeLabel}`),
+            h('span', null, `标签页：${browserState.running ? (browserState.tabs?.length || 0) : 0} · 固定 ${(browserState.tabs || []).filter(tab => tab.pinned).length}`),
+            h('span', null, `Profile：${browserState.temporaryProfile ? '临时（关闭即清除）' : '持久化'} · ${browserState.persistentProfile !== false ? 'Cookies / Storage 保留' : '不保留'}`),
+            h('span', null, `空闲回收：${browserIdlePolicyLabel}${browserState.idleProtected ? ' · 当前受保护' : ''}`),
+            h('span', null, `当前任务：${browserState.activeOperations || 0} 个执行中 · ${browserState.taskLeaseCount || 0} 个任务占用${browserState.downloadingCount ? ` · ${browserState.downloadingCount} 个下载中` : ''}`),
+            browserState.lastError ? h('span', { className: 'ca-ab-status-error' }, `最近提示：${browserState.lastError}`) : null,
+            browserState.restoreResult ? h('span', null, `上次恢复：成功 ${browserState.restoreResult.restored || 0} 个标签页${browserState.restoreResult.failedCount ? `，失败 ${browserState.restoreResult.failedCount} 个` : ''}`) : null,
+          ),
           browserState.cjkFonts && browserState.cjkFonts.ok === false && browserState.cjkFonts.hint
             ? h('div', { className: 'ca-err-bar' }, browserState.cjkFonts.hint)
             : null,
@@ -3630,7 +3675,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'ca-ab-set-row' },
               h('div', { className: 'ca-agent-usage-copy' },
                 h('span', { className: 'ca-agent-usage-name' }, '持久化登录态（Profile）'),
-                h('span', { className: 'ca-agent-usage-meta' }, (browserState.profileDir || '默认保存 Cookie 与登录状态') + ' · 切换会关闭当前浏览器，保留已保存的登录数据'),
+                h('span', { className: 'ca-agent-usage-meta' }, `当前数据目录：${browserState.dataDir || browserState.profileDir || '默认目录'}。关闭后改用临时 Profile（退出时删除）；不会删除原有持久化目录，重新开启后继续使用原数据。`),
               ),
               h('button', {
                 type: 'button',
@@ -3638,6 +3683,48 @@ window.__ModuleLoader__.load({
                 'aria-checked': Boolean(browserState.config?.persistProfile !== false),
                 className: `ca-switch ${browserState.config?.persistProfile !== false ? 'ca-switch-on' : ''}`,
                 onClick: () => void aiBrowserStore.updateConfig({ persistProfile: !(browserState.config?.persistProfile !== false) }),
+              }, h('span', { className: 'ca-switch-thumb' })),
+            ),
+
+            h('div', { className: 'ca-ab-set-row' },
+              h('div', { className: 'ca-agent-usage-copy' },
+                h('span', { className: 'ca-agent-usage-name' }, '随 DSH 启动浏览器'),
+                h('span', { className: 'ca-agent-usage-meta' }, 'DSH 启动后自动启动空闲的 Chromium；关闭时仍保持旧的按需启动行为。'),
+              ),
+              h('button', {
+                type: 'button',
+                role: 'switch',
+                'aria-checked': Boolean(browserState.config?.startOnDshStart === true),
+                className: `ca-switch ${browserState.config?.startOnDshStart === true ? 'ca-switch-on' : ''}`,
+                onClick: () => void aiBrowserStore.updateConfig({ startOnDshStart: !(browserState.config?.startOnDshStart === true) }),
+              }, h('span', { className: 'ca-switch-thumb' })),
+            ),
+
+            h('div', { className: 'ca-ab-set-row' },
+              h('div', { className: 'ca-agent-usage-copy' },
+                h('span', { className: 'ca-agent-usage-name' }, '异常退出后自动重启'),
+                h('span', { className: 'ca-agent-usage-meta' }, 'Chromium 崩溃或 CDP 断开时按指数退避自动恢复，最多 5 次；用户主动停止不会触发。关闭后下一次工具调用仍可手动启动。'),
+              ),
+              h('button', {
+                type: 'button',
+                role: 'switch',
+                'aria-checked': Boolean(browserState.config?.autoRestartOnCrash !== false),
+                className: `ca-switch ${browserState.config?.autoRestartOnCrash !== false ? 'ca-switch-on' : ''}`,
+                onClick: () => void aiBrowserStore.updateConfig({ autoRestartOnCrash: !(browserState.config?.autoRestartOnCrash !== false) }),
+              }, h('span', { className: 'ca-switch-thumb' })),
+            ),
+
+            h('div', { className: 'ca-ab-set-row' },
+              h('div', { className: 'ca-agent-usage-copy' },
+                h('span', { className: 'ca-agent-usage-name' }, '重启后恢复上次打开的标签页'),
+                h('span', { className: 'ca-agent-usage-meta' }, '仅恢复持久化 Profile 中标签页的地址、顺序、所有者与固定状态；不重放提交/支付等操作，也不恢复已丢失的页面 JavaScript 内存状态或临时 Profile。'),
+              ),
+              h('button', {
+                type: 'button',
+                role: 'switch',
+                'aria-checked': Boolean(browserState.config?.restoreTabs !== false),
+                className: `ca-switch ${browserState.config?.restoreTabs !== false ? 'ca-switch-on' : ''}`,
+                onClick: () => void aiBrowserStore.updateConfig({ restoreTabs: !(browserState.config?.restoreTabs !== false) }),
               }, h('span', { className: 'ca-switch-thumb' })),
             ),
 
@@ -3726,51 +3813,196 @@ window.__ModuleLoader__.load({
             ) : null,
 
             h('div', { className: 'ca-ab-set-row' },
-              h('span', { className: 'ca-agent-usage-name' }, '空闲自动回收'),
+              h('div', { className: 'ca-agent-usage-copy' },
+                h('span', { className: 'ca-agent-usage-name' }, '空闲自动回收策略'),
+                h('span', { className: 'ca-agent-usage-meta' }, '“永不回收”会直接保持 Chromium 运行，即使没有客户端连接、侧栏关闭或数小时无操作；任务占用与人工接管期间也不会回收。'),
+              ),
               h('select', {
                 className: 'ca-advisor-select ca-ab-idle-select',
-                value: String(browserState.config?.idleTimeoutMinutes || 15),
-                onChange: (e) => void aiBrowserStore.updateConfig({ idleTimeoutMinutes: Number(e.target.value) || 15 }),
+                value: customIdleMode ? 'custom' : String(browserIdleValue),
+                onChange: (e) => {
+                  const raw = e.target.value
+                  if (raw === 'custom') {
+                    setCustomIdleMode(true)
+                    setIdleCustomMinutes(String(browserIdleValue))
+                    return
+                  }
+                  setCustomIdleMode(false)
+                  void aiBrowserStore.updateConfig({ idleTimeoutMinutes: Number(raw) })
+                },
               },
                 h('option', { value: '5' }, '5 分钟'),
                 h('option', { value: '15' }, '15 分钟'),
                 h('option', { value: '30' }, '30 分钟'),
-                h('option', { value: '60' }, '60 分钟'),
+                h('option', { value: '60' }, '1 小时'),
+                h('option', { value: '240' }, '4 小时'),
+                h('option', { value: '720' }, '12 小时'),
+                h('option', { value: '1440' }, '24 小时'),
+                h('option', { value: '0' }, '永不回收（常驻）'),
+                h('option', { value: 'custom' }, '自定义时间…'),
               ),
+            ),
+
+            customIdleMode ? h('div', { className: 'ca-rt-editor ca-ab-set-editor' },
+              h('input', {
+                type: 'number',
+                min: 1,
+                max: 525600,
+                className: 'ca-rt-input',
+                value: idleCustomMinutes,
+                placeholder: '自定义空闲分钟数（1–525600）',
+                onChange: (e) => setIdleCustomMinutes(e.target.value),
+              }),
+              h('button', {
+                type: 'button',
+                className: 'ca-rt-save-btn',
+                onClick: () => {
+                  const minutes = Number(idleCustomMinutes)
+                  if (!Number.isFinite(minutes) || minutes < 1 || minutes > 525600) {
+                    setPackageError('自定义空闲回收时间需为 1–525600 分钟。')
+                    return
+                  }
+                  setPackageError('')
+                  void aiBrowserStore.updateConfig({ idleTimeoutMinutes: Math.round(minutes) })
+                },
+              }, '保存'),
+            ) : null,
+
+            h('div', { className: 'ca-ab-set-row' },
+              h('div', { className: 'ca-agent-usage-copy' },
+                h('span', { className: 'ca-agent-usage-name' }, '浏览器权限模式'),
+                h('span', { className: 'ca-agent-usage-meta' }, browserState.config?.permissionMode === 'daily'
+                  ? '日常模式：Host 执行层禁止页面 JS 执行与诊断日志读取，禁止 AI 向密码/验证码/支付等敏感字段输入；上传、覆盖保存及风险点击走 DSH 审批。'
+                  : '开发模式（兼容旧配置）：允许 browser_inspect 执行页面 JS 并读取脱敏后的 Console/Network，便于前端调试；仍不返回密码字段值。'),
+              ),
+              h('select', {
+                className: 'ca-advisor-select ca-ab-idle-select',
+                value: browserState.config?.permissionMode === 'daily' ? 'daily' : 'developer',
+                onChange: (e) => void aiBrowserStore.updateConfig({ permissionMode: e.target.value }),
+              },
+                h('option', { value: 'developer' }, '开发模式'),
+                h('option', { value: 'daily' }, '日常使用模式'),
+              ),
+            ),
+
+            h('div', { className: 'ca-ab-set-row' },
+              h('div', { className: 'ca-agent-usage-copy' },
+                h('span', { className: 'ca-agent-usage-name' }, '下载目录'),
+                h('span', { className: 'ca-agent-usage-meta' }, '页面下载自动保存到此目录；同名文件自动追加 “(1)” 等序号，不静默覆盖。下载文件不会自动执行。'),
+              ),
+            ),
+            h('div', { className: 'ca-rt-editor ca-ab-set-editor' },
+              h('input', {
+                type: 'text',
+                className: 'ca-rt-input',
+                value: downloadDirDraft,
+                placeholder: '服务器上可写的下载目录绝对路径',
+                onChange: (e) => setDownloadDirDraft(e.target.value),
+              }),
+              h('button', {
+                type: 'button',
+                className: 'ca-rt-save-btn',
+                onClick: () => void aiBrowserStore.updateConfig({ downloadDir: downloadDirDraft.trim() }),
+              }, '保存目录'),
+            ),
+
+            h('div', { className: 'ca-ab-set-row' },
+              h('div', { className: 'ca-agent-usage-copy' },
+                h('span', { className: 'ca-agent-usage-name' }, '额外允许访问的工作区'),
+                h('span', { className: 'ca-agent-usage-meta' }, '每行一个服务器绝对目录。上传只读取当前会话工作区、这里配置的目录与下载目录；路径穿越和符号链接逃逸会被拒绝。'),
+              ),
+            ),
+            h('div', { className: 'ca-rt-editor ca-ab-set-editor' },
+              h('textarea', {
+                className: 'ca-rt-input ca-ab-set-textarea',
+                rows: 2,
+                value: allowedRootsDraft,
+                placeholder: '例如：\n/srv/project-a\nD:\\files\\shared',
+                onChange: (e) => setAllowedRootsDraft(e.target.value),
+              }),
+              h('button', {
+                type: 'button',
+                className: 'ca-rt-save-btn',
+                onClick: () => void aiBrowserStore.updateConfig({
+                  allowedFileRoots: allowedRootsDraft.split(/[\r\n,]+/).map(v => v.trim()).filter(Boolean),
+                }),
+              }, '保存工作区'),
+            ),
+
+            h('div', { className: 'ca-ab-data-box', 'data-ai-browser-data-management': '' },
+              h('div', { className: 'ca-agent-usage-name' }, '浏览器数据管理'),
+              h('div', { className: 'ca-agent-usage-meta' },
+                `持久化：${browserState.persistentProfile !== false ? '已开启' : '已关闭'} · 当前为${browserState.temporaryProfile ? '临时 Profile（退出即删除）' : '持久化 Profile'} · 数据目录：${browserState.dataDir || (browserState.persistentProfile !== false ? browserState.profileDir : '临时目录（启动后显示）')}`),
+              h('div', { className: 'ca-agent-usage-meta' }, '清除网站数据不会读取或展示 Cookie/令牌内容，只按域名删除该站及其子域的 Cookies 与当前源存储；网站是否仍处于登录状态由网站自身判断。'),
+              h('div', { className: 'ca-rt-editor ca-ab-set-editor' },
+                h('input', {
+                  type: 'text',
+                  className: 'ca-rt-input',
+                  value: clearSiteDraft,
+                  placeholder: '输入要清除数据的网站，例如 https://example.com',
+                  onChange: (e) => { setClearSiteDraft(e.target.value); setConfirmClearSite(false) },
+                }),
+                confirmClearSite
+                  ? h(React.Fragment, null,
+                      h('button', {
+                        type: 'button',
+                        className: 'ca-set-danger-btn',
+                        disabled: !clearSiteDraft.trim(),
+                        onClick: () => {
+                          const site = clearSiteDraft.trim()
+                          setConfirmClearSite(false)
+                          void aiBrowserStore.clearSiteData(site, true)
+                        },
+                      }, '确认清除该网站'),
+                      h('button', { type: 'button', className: 'ca-refresh-btn', onClick: () => setConfirmClearSite(false) }, '取消'),
+                    )
+                  : h('button', {
+                      type: 'button',
+                      className: 'ca-rt-path-btn',
+                      disabled: !clearSiteDraft.trim(),
+                      onClick: () => setConfirmClearSite(true),
+                    }, '清除指定网站数据…'),
+              ),
+              confirmClearSite ? h('div', { className: 'ca-ab-danger-note' }, `将不可恢复地清除 ${clearSiteDraft.trim()} 的 Cookies、LocalStorage、IndexedDB、缓存与 Service Worker。请再次确认。`) : null,
             ),
 
             h('div', { className: 'ca-ab-set-actions' },
               browserState.running
-                ? h('button', {
-                    type: 'button',
-                    className: 'ca-rt-path-btn',
-                    onClick: () => void aiBrowserStore.action('stop'),
-                  }, '停止后台浏览器')
+                ? h(React.Fragment, null,
+                    h('button', {
+                      type: 'button',
+                      className: 'ca-rt-path-btn',
+                      onClick: () => void aiBrowserStore.action('restart'),
+                    }, '手动重启'),
+                    h('button', {
+                      type: 'button',
+                      className: 'ca-rt-path-btn',
+                      onClick: () => void aiBrowserStore.action('stop'),
+                    }, '停止后台浏览器'),
+                  )
                 : h('button', {
                     type: 'button',
                     className: 'ca-rt-path-btn',
                     disabled: !browserState.installed,
                     onClick: () => void aiBrowserStore.action('start'),
                   }, '启动预热'),
-              confirmClearProfile
-                ? h(React.Fragment, null,
-                    h('button', {
-                      type: 'button',
-                      className: 'ca-set-danger-btn',
-                      onClick: () => { setConfirmClearProfile(false); void aiBrowserStore.clearProfile() },
-                    }, '确认清空'),
-                    h('button', {
-                      type: 'button',
-                      className: 'ca-refresh-btn',
-                      onClick: () => setConfirmClearProfile(false),
-                    }, '取消'),
-                  )
-                : h('button', {
-                    type: 'button',
-                    className: 'ca-rt-path-btn',
-                    onClick: () => setConfirmClearProfile(true),
-                  }, '清空登录数据'),
+              h('button', {
+                type: 'button',
+                className: 'ca-set-danger-btn',
+                onClick: () => setConfirmClearProfile(true),
+              }, '清空全部浏览器数据…'),
             ),
+            confirmClearProfile ? h('div', { className: 'ca-ab-danger-note' },
+              '将停止浏览器并不可恢复地删除整个持久化 Profile 目录与标签页状态文件（不会删除配置或已下载文件）。此操作需要再次确认。',
+              h('div', { style: { display: 'flex', gap: '6px', marginTop: '6px' } },
+                h('button', {
+                  type: 'button',
+                  className: 'ca-set-danger-btn',
+                  onClick: () => { setConfirmClearProfile(false); void aiBrowserStore.clearProfile(true) },
+                }, '确认清空全部数据（不可恢复）'),
+                h('button', { type: 'button', className: 'ca-refresh-btn', onClick: () => setConfirmClearProfile(false) }, '取消'),
+              ),
+            ) : null,
           ),
         ) : null,
       )
@@ -3817,7 +4049,9 @@ window.__ModuleLoader__.load({
     const AI_BROWSER_TOOLS = [
       'browser_open', 'browser_snapshot', 'browser_click', 'browser_type',
       'browser_press', 'browser_scroll', 'browser_screenshot', 'browser_tabs',
-      'browser_inspect', 'browser_wait_for_human',
+      'browser_inspect', 'browser_wait_for_human', 'browser_wait', 'browser_hover',
+      'browser_select', 'browser_check', 'browser_drag', 'browser_navigate',
+      'browser_dialog', 'browser_upload', 'browser_download', 'browser_task',
     ]
 
     function BrowserSparkleIcon({ size = 15, className = '' }) {
@@ -3855,7 +4089,34 @@ window.__ModuleLoader__.load({
           animationsEnabled: true,
           autoOpenSidebar: true,
           idleTimeoutMinutes: 15,
+          startOnDshStart: false,
+          autoRestartOnCrash: true,
+          restoreTabs: true,
+          permissionMode: 'developer',
+          downloadDir: '',
+          allowedFileRoots: [],
         },
+        state: 'stopped',
+        stateLabel: '已停止',
+        resident: false,
+        restoring: false,
+        startedAt: null,
+        uptimeMs: 0,
+        persistentProfile: true,
+        temporaryProfile: false,
+        profilePersisted: true,
+        dataDir: '',
+        downloadDir: '',
+        permissionMode: 'developer',
+        idleTimeoutMinutes: 15,
+        nextIdleAt: null,
+        idleProtected: false,
+        activeOperations: 0,
+        taskLeaseCount: 0,
+        downloadingCount: 0,
+        leases: [],
+        restoreResult: null,
+        pendingDialog: null,
         viewport: { width: 1280, height: 800 },
         tabs: [],
         activeTabId: null,
@@ -4040,16 +4301,37 @@ window.__ModuleLoader__.load({
         } catch { /* ignore */ }
       }
 
-      const clearProfile = async () => {
+      const clearProfile = async (confirm = false) => {
         try {
-          const resp = await callRpc('cliAgents/browserClearProfile', {})
+          const resp = await callRpc('cliAgents/browserClearProfile', { confirm: confirm === true })
           if (resp?.ok && resp.value?.status) {
             mergeStatus(resp.value.status, null)
+          } else {
+            const msg = resp?.error?.message || '清空浏览器数据失败'
+            state = { ...state, lastError: msg }
+            emit()
           }
         } catch (err) {
           state = { ...state, lastError: err instanceof Error ? err.message : String(err) }
           emit()
         }
+      }
+
+      const clearSiteData = async (site, confirm = false) => {
+        try {
+          const resp = await callRpc('cliAgents/browserClearSiteData', { site, confirm: confirm === true })
+          if (resp?.ok && resp.value?.status) {
+            mergeStatus(resp.value.status)
+            return resp.value
+          }
+          const msg = resp?.error?.message || '清除网站数据失败'
+          state = { ...state, lastError: msg }
+          emit()
+        } catch (err) {
+          state = { ...state, lastError: err instanceof Error ? err.message : String(err) }
+          emit()
+        }
+        return null
       }
 
       return {
@@ -4064,6 +4346,7 @@ window.__ModuleLoader__.load({
         updateConfig,
         resolveHuman,
         clearProfile,
+        clearSiteData,
       }
     }
 
@@ -4559,6 +4842,16 @@ window.__ModuleLoader__.load({
             title: tab.url,
           },
             h('span', { className: 'ca-ab-tab-title' }, tab.loading ? '加载中…' : (tab.title || '新标签页')),
+            h('span', {
+              className: `ca-ab-tab-pin ${tab.pinned ? 'ca-ab-tab-pin-on' : ''}`,
+              role: 'button',
+              'aria-label': tab.pinned ? '取消固定标签页' : '固定标签页',
+              title: tab.pinned ? '取消固定（仍可持久化恢复顺序）' : '固定（自动标签页淘汰时保留）',
+              onClick: (e) => {
+                e.stopPropagation()
+                void aiBrowserStore.action(tab.pinned ? 'unpintab' : 'pintab', '', tab.id)
+              },
+            }, tab.pinned ? '★' : '☆'),
             state.tabs.length > 1 ? h('span', {
               className: 'ca-ab-tab-x',
               role: 'button',
@@ -4631,17 +4924,49 @@ window.__ModuleLoader__.load({
           }, '■') : null,
         ),
 
+        // Persistent browser status strip (kept compact for mobile)
+        h('div', { className: 'ca-ab-status-strip', 'data-ai-browser-panel-status': '' },
+          h('strong', null, state.stateLabel || (state.running ? '运行中' : '未启动')),
+          h('span', null, `标签 ${state.tabs?.length || 0}`),
+          h('span', null, state.temporaryProfile ? '临时 Profile' : '持久 Profile'),
+          h('span', null, Number(state.config?.idleTimeoutMinutes) === 0
+            ? '永不回收'
+            : `空闲 ${state.config?.idleTimeoutMinutes ?? 15} 分钟回收`),
+          state.idleProtected ? h('span', null, '任务保护中') : null,
+          state.taskLeaseCount ? h('span', null, `占用 ${state.taskLeaseCount}`) : null,
+          state.downloadingCount ? h('span', null, `下载 ${state.downloadingCount}`) : null,
+          state.pendingDialog ? h('span', { className: 'ca-ab-status-error' }, '原生对话框待处理') : null,
+          state.humanWait ? h('span', { className: 'ca-ab-status-warn' }, 'AI 已暂停') : null,
+          state.uptimeMs > 0 ? h('span', null, (() => {
+            const minutes = Math.floor(state.uptimeMs / 60000)
+            const hours = Math.floor(minutes / 60)
+            return hours > 0 ? `${hours}h ${minutes % 60}m` : `${Math.max(1, minutes)}m`
+          })()) : null,
+        ),
+
         // Human takeover banner
         state.humanWait ? h('div', { className: 'ca-ab-human-banner' },
           h('div', { className: 'ca-ab-human-copy' },
             h('strong', null, 'AI 请求你接管操作'),
             h('span', null, state.humanWait.reason || '完成后请点击继续'),
           ),
-          h('button', {
-            type: 'button',
-            className: 'ca-ab-human-btn',
-            onClick: () => void aiBrowserStore.resolveHuman('continued'),
-          }, '已完成，继续'),
+          h('div', { className: 'ca-ab-human-actions' },
+            h('button', {
+              type: 'button',
+              className: 'ca-ab-human-btn',
+              onClick: () => void aiBrowserStore.resolveHuman('continued'),
+            }, '已完成，继续'),
+            h('button', {
+              type: 'button',
+              className: 'ca-ab-human-btn ca-ab-human-secondary',
+              onClick: () => void aiBrowserStore.resolveHuman('cancelled'),
+            }, '取消接管'),
+            h('button', {
+              type: 'button',
+              className: 'ca-ab-human-btn ca-ab-human-danger',
+              onClick: () => void aiBrowserStore.action('stop'),
+            }, '停止任务'),
+          ),
         ) : null,
 
         state.lastError ? h('div', { className: 'ca-err-bar ca-ab-err' }, state.lastError) : null,
@@ -4679,7 +5004,11 @@ window.__ModuleLoader__.load({
             : h('div', { className: 'ca-ab-empty' },
                 h(BrowserSparkleIcon, { size: 32 }),
                 h('div', { className: 'ca-ab-empty-title' },
-                  state.installed ? '内置 AI 浏览器已就绪' : '未检测到 Chrome / Chromium / Edge'),
+                  !state.installed
+                    ? '未检测到 Chrome / Chromium / Edge'
+                    : (['starting', 'recovering', 'stopping'].includes(state.state) || state.restoring
+                        ? (state.stateLabel || '正在恢复')
+                        : '内置 AI 浏览器已就绪')),
                 h('div', { className: 'ca-ab-empty-desc' },
                   state.installed
                     ? `复用本机 ${state.browserName || 'Chromium'} · 支持无桌面 Linux 与手机接管 · 虚拟鼠标 60 FPS 动画`
@@ -4909,6 +5238,16 @@ window.__ModuleLoader__.load({
       browser_tabs: 'AI 浏览器 · 标签页',
       browser_inspect: 'AI 浏览器 · 诊断调试',
       browser_wait_for_human: 'AI 浏览器 · 请求人工接管',
+      browser_wait: 'AI 浏览器 · 等待页面状态',
+      browser_hover: 'AI 浏览器 · 悬停',
+      browser_select: 'AI 浏览器 · 选择下拉选项',
+      browser_check: 'AI 浏览器 · 勾选 / 取消勾选',
+      browser_drag: 'AI 浏览器 · 拖拽',
+      browser_navigate: 'AI 浏览器 · 导航 / 前进后退',
+      browser_dialog: 'AI 浏览器 · 处理原生对话框',
+      browser_upload: 'AI 浏览器 · 上传文件',
+      browser_download: 'AI 浏览器 · 下载管理',
+      browser_task: 'AI 浏览器 · 长任务保护',
     }
 
     function HubCompactToolCard(props) {
@@ -4932,11 +5271,21 @@ window.__ModuleLoader__.load({
       else if (toolName === 'hub_message') subtitle = `${args.workerId || ''}${args.interrupt ? '（已中断）' : ''}`
       else if (toolName === 'hub_team_tasks') subtitle = `${args.action || 'list'}${args.subject ? ` · ${args.subject}` : ''}`
       else if (toolName === 'hub_list_agents' && resultObj?.agents) subtitle = `${resultObj.agents.length} 个 Agent`
-      else if (toolName === 'browser_open') subtitle = args.url || resultObj?.url || ''
+      else if (toolName === 'browser_open') subtitle = resultObj?.url || (args.url ? String(args.url).split(/[?#]/)[0] : '')
       else if (toolName === 'browser_click') subtitle = args.ref ? `ref ${args.ref}` : (args.x !== undefined ? `(${args.x}, ${args.y})` : '')
-      else if (toolName === 'browser_type') subtitle = args.text ? `「${String(args.text).slice(0, 24)}」` : ''
+      else if (toolName === 'browser_type') subtitle = args.ref ? `ref ${args.ref} · 输入内容已隐藏` : '输入内容已隐藏'
       else if (toolName === 'browser_wait_for_human') subtitle = args.reason || '等待用户接管'
       else if (toolName === 'browser_screenshot') subtitle = args.annotate ? '带元素框标注' : (resultObj?.width ? `${resultObj.width}×${resultObj.height}` : '')
+      else if (toolName === 'browser_wait') subtitle = `${args.condition || 'element'}${args.state ? ` · ${args.state}` : ''}${args.timeoutSec !== undefined ? ` · ${args.timeoutSec}s` : ''}`
+      else if (toolName === 'browser_hover') subtitle = args.ref ? `ref ${args.ref}` : '坐标悬停'
+      else if (toolName === 'browser_select') subtitle = args.ref ? `ref ${args.ref}` : ''
+      else if (toolName === 'browser_check') subtitle = args.ref ? `ref ${args.ref}${args.checked === undefined ? ' · 切换' : args.checked ? ' · 选中' : ' · 取消'}` : ''
+      else if (toolName === 'browser_drag') subtitle = args.fromRef && args.toRef ? `${args.fromRef} → ${args.toRef}` : ''
+      else if (toolName === 'browser_navigate') subtitle = args.action || 'reload'
+      else if (toolName === 'browser_dialog') subtitle = args.action || 'status'
+      else if (toolName === 'browser_upload') subtitle = `${Array.isArray(args.paths) ? args.paths.length : 0} 个文件`
+      else if (toolName === 'browser_download') subtitle = `${args.action || 'list'}${resultObj?.download?.state ? ` · ${resultObj.download.state}` : ''}`
+      else if (toolName === 'browser_task') subtitle = args.action || 'list'
       const isBrowserTool = AI_BROWSER_TOOLS.includes(toolName)
 
       const childLink = resultObj?.childSessionId
@@ -5666,6 +6015,9 @@ window.__ModuleLoader__.load({
 .ca-ab-tab:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .ca-ab-tab-on{background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary);font-weight:500;box-shadow:0 -1px 0 var(--dsw-alias-border-l1) inset}
 .ca-ab-tab-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ca-ab-tab-pin{font-size:11px;line-height:1;opacity:.45;padding:0 1px;flex:none}
+.ca-ab-tab-pin:hover{opacity:1}
+.ca-ab-tab-pin-on{opacity:1;color:#d97706}
 .ca-ab-tab-x{font-size:14px;line-height:1;opacity:.65;padding:0 2px}
 .ca-ab-tab-x:hover{opacity:1}
 .ca-ab-tab-add{width:26px;height:26px;border:none;border-radius:7px;background:transparent;color:var(--dsw-alias-label-secondary);font-size:16px;cursor:pointer;flex:none}
@@ -5680,13 +6032,20 @@ window.__ModuleLoader__.load({
 .ca-ab-url-form{flex:1;min-width:0;display:flex}
 .ca-ab-url-input{flex:1;min-width:0;height:28px;padding:0 10px;border:0.5px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l1));border-radius:999px;background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.07));color:var(--dsw-alias-label-primary);font:inherit;font-size:12.5px;outline:none}
 .ca-ab-url-input:focus{border-color:var(--dsw-alias-state-business-primary,#4d6bfe);background:var(--dsw-alias-bg-layer-1,#fff)}
+.ca-ab-status-strip{display:flex;flex-wrap:wrap;align-items:center;gap:3px 10px;padding:5px 9px;border-bottom:0.5px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.04));color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:1.35;flex:none}
+.ca-ab-status-strip strong{font-weight:600;color:var(--dsw-alias-label-secondary)}
+.ca-ab-status-error{color:var(--dsw-alias-state-error-primary,#dc2626) !important}
+.ca-ab-status-warn{color:var(--dsw-alias-state-warn-label,#b45309) !important}
 
 .ca-ab-human-banner{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;background:rgba(217,119,6,.12);border-bottom:0.5px solid rgba(217,119,6,.3);flex:none}
+.ca-ab-human-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:5px;flex:none}
 .ca-ab-human-copy{display:flex;flex-direction:column;gap:2px;min-width:0;font-size:12px}
 .ca-ab-human-copy strong{color:var(--dsw-alias-state-warn-label,#b45309);font-size:12.5px}
 .ca-ab-human-copy span{color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ca-ab-human-btn{height:28px;padding:0 12px;border:none;border-radius:999px;background:var(--dsw-alias-state-business-primary,#4d6bfe);color:#fff;font:inherit;font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;flex:none}
 .ca-ab-human-btn:hover{filter:brightness(1.06)}
+.ca-ab-human-secondary{background:transparent;color:var(--dsw-alias-label-secondary);border:0.5px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l1))}
+.ca-ab-human-danger{background:rgba(220,38,38,.9)}
 
 .ca-ab-err{margin:6px 8px 0;flex:none}
 .ca-ab-stage{position:relative;flex:1 1 auto;min-height:180px;min-width:0;background:var(--dsw-alias-bg-module-platform,#0f172a0d);overflow:hidden;outline:none;display:flex;align-items:center;justify-content:center}
@@ -5705,9 +6064,16 @@ window.__ModuleLoader__.load({
 .ca-ab-set-editor{padding-left:0 !important;margin-bottom:6px}
 .ca-ab-idle-select{flex:0 0 auto !important;width:110px !important}
 .ca-ab-set-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding-top:6px}
+.ca-ab-status-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:3px 14px;margin:8px 0 4px;padding:8px 10px;border-radius:9px;background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.06));font-size:11.5px;line-height:1.5;color:var(--dsw-alias-label-secondary)}
+.ca-ab-set-textarea{min-height:52px;padding:6px 10px;resize:vertical;line-height:1.45}
+.ca-ab-data-box{margin:12px 0 4px;padding:10px 12px;border:0.5px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.035));display:flex;flex-direction:column;gap:5px}
+.ca-ab-danger-note{margin-top:6px;padding:8px 10px;border:0.5px solid rgba(220,38,38,.32);border-radius:8px;background:rgba(220,38,38,.07);color:var(--dsw-alias-state-error-primary,#b91c1c);font-size:11.5px;line-height:1.5}
 @media (max-width: 640px){
   .ca-ab-url-input{font-size:16px;height:34px}
   .ca-ab-ico-btn{min-width:32px;height:32px}
+  .ca-ab-human-banner{flex-wrap:wrap}
+  .ca-ab-human-actions{width:100%;justify-content:flex-start}
+  .ca-ab-tab{max-width:150px}
   .ca-ab-set-row:has(.ca-ab-idle-select){flex-direction:column;align-items:stretch;gap:6px}
   .ca-ab-idle-select{width:100% !important;box-sizing:border-box}
 }

@@ -726,12 +726,12 @@ export class HubMcpServer {
             result: {
               protocolVersion: clientProto,
               capabilities: { tools: { listChanged: false } },
-              serverInfo: { name: 'dsh-hub', version: '0.4.2' },
+        serverInfo: { name: 'dsh-hub', version: '0.5.0' },
               instructions:
                 'dsh-hub connects you to DeepSeek Harness host capabilities: '
                 + 'use ask_user_question for interactive UI questions; '
                 + 'use hub_list_agents, hub_delegate (sync/async/worktree live DSH subagents), hub_wait, and hub_message (real-time mid-turn steering of running workers, "lead", or siblings; wait: false for non-blocking steer) to orchestrate other agents; '
-                + 'DSH built-in & third-party plugin tools plus MCP Manager tools are exposed directly as `dsh__*` and via dsh_list_tools / dsh_call_tool (including built-in AI Browser tools `dsh__browser_open`, `dsh__browser_snapshot`, `dsh__browser_click`, `dsh__browser_type`, `dsh__browser_screenshot`, `dsh__browser_wait_for_human`); '
+                + 'DSH built-in & third-party plugin tools plus MCP Manager tools are exposed directly as `dsh__*` and via dsh_list_tools / dsh_call_tool (including the built-in AI Browser tool set: navigation, snapshots, precise interaction, waits, dialogs, uploads/downloads and task protection); '
                 + 'use hub_team_tasks to coordinate on DSH\'s shared Agent Teams task board.',
             },
           }, { 'mcp-session-id': String(sessionHeader) })

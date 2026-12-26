@@ -428,7 +428,13 @@ test('AiBrowserManager drives real headless Chromium/Edge end-to-end with virtua
     }
     assert.equal((await manager.snapshot(firstSession)).tabId, first.tabId)
     assert.deepEqual(await manager.forwardHumanInput({ tabId: second.tabId, kind: 'text', text: 'stale' }), { ok: false })
-    await manager.type({ ...otherSession, ref: inputRef, text: 'second' })
+    // Refs are unique per tab and snapshot and are never reused. The second
+    // tab's fresh snapshot is the only valid source for its input ref.
+    const otherInputLine = second.snapshot.split('\n').find(line => line.includes('textbox'))
+    const otherInputRef = otherInputLine?.match(/^\[(e\d+)\]/)?.[1]
+    assert.ok(otherInputRef, `Missing other-tab input ref in:\n${second.snapshot}`)
+    const otherTyped = await manager.type({ ...otherSession, ref: otherInputRef, text: 'second' })
+    assert.equal(otherTyped.ok, true)
     const evalJs = 'document.querySelector("input").value'
     assert.equal((await manager.inspect({ ...firstSession, evalJs })).evalResult, '')
     assert.equal((await manager.inspect({ ...otherSession, evalJs })).evalResult, 'second')

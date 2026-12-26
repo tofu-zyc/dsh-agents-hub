@@ -1,6 +1,6 @@
 {
   "name": "dsh-agents-hub",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "author": "tofu-zyc <tofu.zyc@foxmail.com>",
   "license": "MIT",
   "homepage": "https://github.com/tofu-zyc/dsh-agents-hub#readme",
@@ -79,7 +79,7 @@
     "@deepseek-ai/schemastery": "^3.18.2"
   },
   "scripts": {
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test --test-concurrency=2 tests/*.test.mjs"
   },
   "files": [
     "index.js",
@@ -97,6 +97,12 @@
     "permissions.js",
     "hub-mcp.js",
     "browser-engine.js",
+    "browser-core.js",
+    "browser-manager.js",
+    "browser-privacy.js",
+    "browser-state.js",
+    "browser-policy.js",
+    "browser-snapshot.js",
     "pi-hub-extension.mjs",
     "client.js",
     "assets/icons/",
@@ -104,5 +110,8 @@
     "cordis.patch.yml",
     "LICENSE",
     "README.md"
-  ]
+  ],
+  "dependencies": {
+    "playwright-core": "^1.66.1"
+  }
 }

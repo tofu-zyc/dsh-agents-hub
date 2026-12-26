@@ -277,6 +277,17 @@ test('client.js registers UI slots and confirms CLI operations in settings', asy
     'tool.call.toolview',
     'tool.call.toolview',
     'tool.call.toolview',
+    // 10 added browser tools (wait/hover/select/check/drag/navigate/dialog/upload/download/task)
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
+    'tool.call.toolview',
   ])
   assert.equal(registered[0].opts.priority, -10)
   assert.equal(registered[1].opts.priority, -10)
