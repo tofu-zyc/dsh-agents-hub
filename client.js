@@ -27,6 +27,7 @@ window.__ModuleLoader__.load({
     const PRESET_PROJECTION_KEY = 'agentPreset'
     const TEAM_PROJECTION_KEY = 'agentTeam'
     const TEAM_ICON_SLOT_KEY = 'conversation.input.model.teamIcon'
+    const TEAM_PANE_SLOT_KEY = 'conversation.input.model.pane'
     const LAST_MODEL_STORAGE_KEY = 'dsh-cli-agents:last-model-by-agent:v1'
     const SETTINGS_SECTION_ID = 'cli-agents-quotas'
 
@@ -2144,7 +2145,7 @@ window.__ModuleLoader__.load({
     // Strictly scoped to the currently active Agent (no duplicate Agent tabs!)
     // ------------------------------------------------------------------------
 
-    function AgentScopedModelPicker({ sessionId, locked, available, directory, load, select, permissionStore, slots, useProjection, useMediaQuery, useMobile }) {
+    function AgentScopedModelPicker({ sessionId, locked, available, directory, load, select, permissionStore, slots, sessions, ctx, useProjection, useMediaQuery, useMobile }) {
       const isSheet = useNarrowSheet(useMediaQuery)
       const isTouchMobile = useTouchMobile(useMobile)
       const state = React.useSyncExternalStore(
@@ -2152,8 +2153,19 @@ window.__ModuleLoader__.load({
         React.useCallback(() => directory.getSnapshot(), [directory]),
       )
       const permState = permissionStore ? useStore(permissionStore) : null
-      const agentTeam = typeof useProjection === 'function' ? useProjection(TEAM_PROJECTION_KEY) : null
+      const agentTeam = typeof useProjection === 'function' ? useProjection(TEAM_PROJECTION_KEY) : undefined
+      const modelSelection = typeof useProjection === 'function' ? useProjection(MODEL_PROJECTION_KEY) : undefined
       const teamEnabled = agentTeam?.enabled === true
+      const sessionsSnap = React.useSyncExternalStore(
+        React.useCallback(
+          fn => (sessions?.list && typeof sessions.list.subscribe === 'function' ? sessions.list.subscribe(fn) : NOOP_SUBSCRIBE()),
+          [sessions],
+        ),
+        React.useCallback(
+          () => (sessions?.list && typeof sessions.list.getSnapshot === 'function' ? sessions.list.getSnapshot() : null),
+          [sessions],
+        ),
+      )
       const teamIconEntries = React.useSyncExternalStore(
         React.useCallback(
           fn => (slots && typeof slots.subscribe === 'function' ? slots.subscribe(TEAM_ICON_SLOT_KEY, fn) : NOOP_SUBSCRIBE()),
@@ -2168,12 +2180,29 @@ window.__ModuleLoader__.load({
         ? slots.entriesOfSlot(TEAM_ICON_SLOT_KEY)[0]
         : teamIconEntries[0]
       const TeamIconComp = typeof teamIconEntry?.component === 'function' ? teamIconEntry.component : null
+      const teamPaneEntries = React.useSyncExternalStore(
+        React.useCallback(
+          fn => (slots && typeof slots.subscribe === 'function' ? slots.subscribe(TEAM_PANE_SLOT_KEY, fn) : NOOP_SUBSCRIBE()),
+          [slots],
+        ),
+        React.useCallback(
+          () => (slots && typeof slots.entries === 'function' ? slots.entries(TEAM_PANE_SLOT_KEY) : EMPTY_SLOT_ENTRIES),
+          [slots],
+        ),
+      )
+      const teamPaneList = slots && typeof slots.entriesOfSlot === 'function'
+        ? slots.entriesOfSlot(TEAM_PANE_SLOT_KEY)
+        : teamPaneEntries
+      const agentTeamPaneEntry = Array.isArray(teamPaneList)
+        ? teamPaneList.find(e => e?.options?.key === 'agent-team')
+        : undefined
 
       const [open, setOpen] = React.useState(false)
       const [query, setQuery] = React.useState('')
       const [highlightIdx, setHighlightIdx] = React.useState(0)
       const [panelStyle, setPanelStyle] = React.useState({})
       const [toastText, setToastText] = React.useState(null)
+      const [teamPending, setTeamPending] = React.useState(false)
 
       const triggerRef = React.useRef(null)
       const panelRef = React.useRef(null)
@@ -2386,9 +2415,56 @@ window.__ModuleLoader__.load({
 
       const waiting = !currentChoice && state.status === 'loading'
       const showTeam = teamEnabled && !waiting
+      const isListedSubagent = Boolean(sessionId && sessionsSnap?.byId?.[sessionId]?.origin === 'subagent')
+      const hasTeamControl = Boolean(sessionId && !isListedSubagent && agentTeam !== undefined && agentTeam !== null)
       const triggerName = waiting
         ? '加载中…'
         : (currentChoice?.model?.name || state.current?.model || '选择模型')
+
+      const handleToggleTeam = async (nextEnabled) => {
+        if (locked || teamPending || !sessionId || !hasTeamControl) return
+        const paneFace = typeof agentTeamPaneEntry?.inject === 'function'
+          ? agentTeamPaneEntry.inject(sessionId)
+          : null
+        if (!nextEnabled && modelSelection != null && modelSelection.lastUsed != null && typeof paneFace?.requestDisableConfirmation === 'function') {
+          setOpen(false)
+          paneFace.requestDisableConfirmation()
+          return
+        }
+        setTeamPending(true)
+        try {
+          if (typeof paneFace?.selectTeamMode === 'function') {
+            const warning = await paneFace.selectTeamMode(nextEnabled)
+            if (warning) setToastText(String(warning))
+            return
+          }
+          const remoteTeams = typeof ctx?.get === 'function'
+            ? (ctx.get('remote:agentTeams') ?? ctx.get('remote.agentTeams'))
+            : undefined
+          let resp
+          if (remoteTeams && typeof remoteTeams.setEnabled === 'function') {
+            resp = await remoteTeams.setEnabled(sessionId, nextEnabled)
+          } else if (ctx?.connection?.rpc) {
+            resp = await ctx.connection.rpc.call('/api', 'agentTeams/setEnabled', {
+              args: { sessionId, enabled: nextEnabled },
+            })
+          }
+          if (resp && !resp.ok) {
+            throw new Error(resp.error?.message || resp.error?.code || '切换失败')
+          }
+          try {
+            const cfgForm = typeof ctx?.get === 'function' ? ctx.get('configForms')?.get?.('agent-team') : undefined
+            const saved = await cfgForm?.set?.('defaultEnabled', nextEnabled)
+            if (saved === false) {
+              setToastText('本次会话已切换，无法确认新会话的默认值是否已保存')
+            }
+          } catch { /* ignore default save error */ }
+        } catch (err) {
+          setToastText(`无法确认智能体团队协作设置已保存，请重试：${err instanceof Error ? err.message : String(err)}`)
+        } finally {
+          setTeamPending(false)
+        }
+      }
 
       // MiniMax Advisor (顾问模型) state & options when MiniMax Code is active
       const isMinimax = activeAgentKey === 'minimax'
@@ -2564,6 +2640,27 @@ window.__ModuleLoader__.load({
                 }, opt.label)
               }),
             ),
+          ) : null,
+
+          hasTeamControl ? h('div', { className: 'ca-effort-bar ca-team-bar', 'data-cli-team-bar': '' },
+            h('div', { className: 'ca-team-head' },
+              h('span', { className: 'ca-team-title-wrap' },
+                TeamIconComp
+                  ? h('span', { className: `ca-team-title-icon${teamEnabled ? ' ca-team-title-icon-on' : ''}`, 'aria-hidden': 'true' }, h(TeamIconComp, { size: 14 }))
+                  : null,
+                h('span', { className: 'ca-team-title' }, '智能体团队协作'),
+              ),
+              h('button', {
+                type: 'button',
+                role: 'switch',
+                'aria-checked': teamEnabled,
+                'aria-label': '开启智能体团队协作',
+                disabled: locked || teamPending || modelSelection === undefined,
+                className: `ca-switch ${teamEnabled ? 'ca-switch-on' : ''}`,
+                onClick: () => { void handleToggleTeam(!teamEnabled) },
+              }, h('span', { className: 'ca-switch-thumb' })),
+            ),
+            h('div', { className: 'ca-team-desc' }, '通过共享任务板协调多个智能体的分工与进度，复杂任务表现更佳，token 开销也相应更高。'),
           ) : null,
         ],
       })
@@ -5503,6 +5600,13 @@ window.__ModuleLoader__.load({
 .ca-effort-pill{height:24px;padding:0 8px;border:none;border-radius:calc(var(--dsw-radius-sm,8px) - 2px);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:11.5px;font-weight:400;cursor:pointer;transition:background .1s ease,color .1s ease,box-shadow .1s ease}
 .ca-effort-pill:hover{color:var(--dsw-alias-label-primary)}
 .ca-effort-pill-on{background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary);font-weight:500;box-shadow:0 1px 2px rgba(0,0,0,.06),0 0 0 0.5px var(--dsw-alias-border-l1)}
+.ca-team-bar{gap:4px}
+.ca-team-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.ca-team-title-wrap{display:inline-flex;align-items:center;gap:6px;min-width:0}
+.ca-team-title-icon{display:inline-flex;align-items:center;justify-content:center;flex:none;line-height:0;color:var(--dsw-alias-label-secondary)}
+.ca-team-title-icon-on{color:var(--dsw-alias-button-info-fill,#2563eb)}
+.ca-team-title{font-size:12.5px;font-weight:500;color:var(--dsw-alias-label-primary)}
+.ca-team-desc{font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary)}
 
 /* Current-Agent Single-Card Quota / Balance Pill & Popover */
 .ca-dock-anchor{display:inline-flex;min-width:0;max-width:100%;overflow:hidden;font-size:calc(var(--dsh-content-font-size-secondary,13px) - 1px);line-height:20px}
@@ -6222,6 +6326,8 @@ window.__ModuleLoader__.load({
                   select: (selection) => available ? directory.select(selection) : Promise.resolve(undefined),
                   permissionStore,
                   slots: scope.slots,
+                  sessions,
+                  ctx,
                 }
               },
             },

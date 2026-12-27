@@ -860,3 +860,194 @@ test('AgentScopedModelPicker renders conversation.input.model.teamIcon when agen
 
   for (const d of disposers) if (typeof d === 'function') d()
 })
+
+test('AgentScopedModelPicker exposes Agent Teams switch in popover with native confirmation and fallback', async () => {
+  const src = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  const ReactMock = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    Fragment: Symbol('Fragment'),
+    useState: (v) => [v === false ? true : v, () => {}],
+    useMemo: (fn) => fn(),
+    useCallback: (fn) => fn,
+    useEffect() {},
+    useLayoutEffect() {},
+    useRef: (v) => ({ current: v }),
+    useSyncExternalStore: (_sub, get) => get(),
+  }
+
+  let loadedDef = null
+  const sandbox = {
+    window: {
+      __ModuleLoader__: { load(def) { loadedDef = def } },
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+      localStorage: { getItem: () => null, setItem() {} },
+    },
+    navigator: { userAgent: '', maxTouchPoints: 0 },
+    document: {
+      visibilityState: 'hidden',
+      head: { appendChild() {} },
+      body: {},
+      createElement: (tag) => ({ tag, dataset: {}, textContent: '', remove() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: () => 2,
+    clearInterval() {},
+    requestAnimationFrame(fn) { fn() },
+    Date, Math, Array, Object, Set, String, Number, Boolean, Promise, Error,
+  }
+  vm.runInNewContext(src, sandbox, { filename: 'client.js' })
+  const plugin = loadedDef.factory((mod) => {
+    if (mod === 'react') return ReactMock
+    if (mod === 'react-dom') return { createPortal: (node) => node }
+    throw new Error(`unexpected require: ${mod}`)
+  })
+
+  const selectCalls = []
+  let confirmCalls = 0
+  let paneEntries = [{
+    options: { key: 'agent-team' },
+    inject: (sid) => ({
+      selectTeamMode: async (enabled) => { selectCalls.push([sid, enabled]); return null },
+      requestDisableConfirmation: () => { confirmCalls += 1 },
+    }),
+  }]
+  const remoteFallbackCalls = []
+  const registered = []
+  const disposers = []
+  let sessionListSnap = { byId: { s1: { origin: 'user' }, sub1: { origin: 'subagent' } } }
+
+  const slotsMock = {
+    inject(_name, fn) { return fn() },
+    register(opts, comp) { registered.push({ opts, comp }); return () => {} },
+    subscribe: () => () => {},
+    entries: (key) => (key === 'conversation.input.model.pane' ? paneEntries : []),
+    entriesOfSlot: (key) => (key === 'conversation.input.model.pane' ? paneEntries : []),
+  }
+
+  const mockCtx = {
+    get: (key) => {
+      if (key === 'remote:agentTeams') {
+        return {
+          setEnabled: async (sid, enabled) => {
+            remoteFallbackCalls.push([sid, enabled])
+            return { ok: true }
+          },
+        }
+      }
+      return undefined
+    },
+    slots: slotsMock,
+    sessions: {
+      list: { getSnapshot: () => sessionListSnap, subscribe: () => () => {} },
+      subagentAddress: () => undefined,
+    },
+    modelDirectories: {
+      directoryFor: () => ({
+        store: {
+          getSnapshot: () => ({
+            status: 'ready',
+            groups: [{ id: 'lab', name: 'Lab', models: [{ id: 'm1', name: 'M1' }] }],
+            current: { provider: 'lab', model: 'm1' },
+            pending: null,
+            error: null,
+          }),
+          subscribe: () => () => {},
+        },
+        load: async () => {},
+        select: async () => ({ ok: true }),
+      }),
+    },
+    connection: { rpc: { call: async () => ({ ok: true, value: {} }) } },
+    effect(fn) { disposers.push(fn()) },
+    on() { return () => {} },
+    inject(_deps, fn) { fn(mockCtx) },
+  }
+
+  plugin.apply(mockCtx)
+  const modelEntry = registered.find(r => r.opts.name === 'conversation.input.model')
+  const collectNodes = (node, out = []) => {
+    if (!node || typeof node !== 'object') return out
+    if (Array.isArray(node)) { for (const item of node) collectNodes(item, out); return out }
+    out.push(node)
+    if (Array.isArray(node.children)) collectNodes(node.children, out)
+    return out
+  }
+
+  // Note: useState above returns true for boolean false (`open = true`, `teamPending = true`),
+  // so provide a stateful hook sequence where only `open` is true and `teamPending` is false.
+  let hookIdx = 0
+  ReactMock.useState = (initial) => {
+    const idx = hookIdx++
+    return [idx === 0 ? true : initial, () => {}]
+  }
+
+  // 1. Blank root session: clicking switch enables via ui-agent-team pane inject
+  hookIdx = 0
+  const injRoot = modelEntry.opts.inject('s1')
+  const tree1 = modelEntry.comp({
+    ...injRoot,
+    locked: false,
+    useProjection: (key) => {
+      if (key === 'agentTeam') return { enabled: false }
+      if (key === 'modelSelection') return { current: { provider: 'lab', model: 'm1' }, lastUsed: null }
+      return null
+    },
+  })
+  const switch1 = collectNodes(tree1).find(n => n.type === 'button' && n.props?.role === 'switch')
+  assert.ok(switch1, 'Team switch should render inside open model picker popover')
+  assert.equal(switch1.props['aria-checked'], false)
+  assert.equal(switch1.props.disabled, false)
+  await switch1.props.onClick()
+  assert.deepEqual(selectCalls, [['s1', true]])
+  assert.equal(confirmCalls, 0)
+
+  // 2. Active session with turns (`lastUsed !== null`): turning OFF calls native requestDisableConfirmation
+  hookIdx = 0
+  const tree2 = modelEntry.comp({
+    ...injRoot,
+    locked: false,
+    useProjection: (key) => {
+      if (key === 'agentTeam') return { enabled: true }
+      if (key === 'modelSelection') return { current: { provider: 'lab', model: 'm1' }, lastUsed: { provider: 'lab', model: 'm1' } }
+      return null
+    },
+  })
+  const switch2 = collectNodes(tree2).find(n => n.type === 'button' && n.props?.role === 'switch')
+  assert.equal(switch2.props['aria-checked'], true)
+  await switch2.props.onClick()
+  assert.equal(confirmCalls, 1)
+  assert.equal(selectCalls.length, 1)
+
+  // 3. Fallback when pane entry is absent: calls remote:agentTeams.setEnabled directly
+  paneEntries = []
+  hookIdx = 0
+  const tree3 = modelEntry.comp({
+    ...injRoot,
+    locked: false,
+    useProjection: (key) => {
+      if (key === 'agentTeam') return { enabled: false }
+      if (key === 'modelSelection') return { current: { provider: 'lab', model: 'm1' }, lastUsed: null }
+      return null
+    },
+  })
+  const switch3 = collectNodes(tree3).find(n => n.type === 'button' && n.props?.role === 'switch')
+  await switch3.props.onClick()
+  assert.deepEqual(remoteFallbackCalls, [['s1', true]])
+
+  // 4. Listed subagent session: Team switch is hidden
+  hookIdx = 0
+  const injSub = modelEntry.opts.inject('sub1')
+  const treeSub = modelEntry.comp({
+    ...injSub,
+    locked: false,
+    useProjection: (key) => (key === 'agentTeam' ? { enabled: false } : { lastUsed: null }),
+  })
+  assert.equal(collectNodes(treeSub).find(n => n.type === 'button' && n.props?.role === 'switch'), undefined)
+
+  for (const d of disposers) if (typeof d === 'function') d()
+})
