@@ -88,6 +88,7 @@ AiBrowserManager
 ```
 
 - **Node.js `>=22`**；依赖 `playwright-core`（运行时连接现有 Chromium，不下载浏览器）。无需 Docker、Xvfb、VNC、虚拟机、独立远程桌面或云浏览器服务。
+- **Playwright 按需加载（0.5.5）**：只有实际启动内置 AI 浏览器时才加载 `playwright-core`；依赖加载失败会作为浏览器启动错误返回并在下次启动时重试，不再阻断 `dsh-agents-hub` 插件本身在 DSH 中激活。
 - 自动探测 Windows / macOS / Linux 的 Chrome、Edge、Chromium；可在设置中填写完整可执行文件路径。Linux 服务器可安装 `chromium` / `chromium-browser` 或 Google Chrome；检测不到中文字体时 UI 会提示安装 `fonts-noto-cjk`（Alpine：`font-noto-cjk`）。
 - 继续使用 `--headless=new --remote-debugging-port=0`。调试 WebSocket 由 Chromium 随机绑定本机回环端口，不经 DSH 公网/局域网服务暴露，也没有新增未经认证的远程控制接口。
 - 保留危险协议拦截（`file:`、`javascript:`、`data:`、`blob:`、`chrome:` 等）、URL 内嵌凭据拒绝与 DSH 自身管理页面保护；localhost / 127.0.0.1 仍可用于前端开发（DSH 自身端口除外）。

@@ -25,7 +25,6 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { chromium } from 'playwright-core'
 import {
   CdpConnection,
   DEFAULT_IDLE_TIMEOUT_MIN,
@@ -127,6 +126,33 @@ export class BrowserError extends Error {
 
 function browserError(code, message, options = {}) {
   return new BrowserError(code, message, options)
+}
+
+let playwrightChromiumPromise = null
+
+/**
+ * Load Playwright only when the AI browser is actually started. A transient
+ * module-load failure in the browser engine must not prevent the Hub plugin
+ * itself from activating.
+ */
+function loadPlaywrightChromium() {
+  if (!playwrightChromiumPromise) {
+    playwrightChromiumPromise = import('playwright-core').then((module) => {
+      const chromium = module.chromium ?? module.default?.chromium
+      if (!chromium?.connectOverCDP) {
+        throw browserError('BROWSER_LAUNCH_FAILED', 'Playwright Core 未导出 Chromium 接口，请重新安装插件依赖后重试。')
+      }
+      return chromium
+    }).catch((error) => {
+      // Do not cache a failed import: the next start attempt may succeed after
+      // DSH or pnpm has finished updating the plugin's dependencies.
+      playwrightChromiumPromise = null
+      if (error instanceof BrowserError) throw error
+      const detail = sanitizeError(error, 300)
+      throw browserError('BROWSER_LAUNCH_FAILED', `加载 Playwright Core 失败：${detail || String(error)}`, { retryable: true })
+    })
+  }
+  return playwrightChromiumPromise
 }
 
 function sleep(ms) {
@@ -1100,6 +1126,7 @@ export class AiBrowserManager {
           : '未检测到本地 Chrome / Edge / Chromium。请安装后重试，或在「设置 → Agent 管理」中指定可执行文件路径。'
         throw browserError('BROWSER_LAUNCH_FAILED', hint)
       }
+      const chromium = await loadPlaywrightChromium()
       let userDataDir
       if (this.config.persistProfile) {
         mkdirSync(this.profileDir, { recursive: true })
