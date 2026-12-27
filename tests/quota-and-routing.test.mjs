@@ -20,8 +20,13 @@ import {
 } from '../usage.js'
 
 const pluginDir = join(dirname(fileURLToPath(import.meta.url)), '..')
-const dshAlphaNm = join(pluginDir, '..', '.dsh-runtime', 'alpha', 'node_modules', '@deepseek-ai', 'dsh', 'node_modules')
-if (existsSync(dshAlphaNm)) {
+const runtimeChannels = process.env.DSH_TEST_RUNTIME
+  ? [process.env.DSH_TEST_RUNTIME, 'rc', 'alpha']
+  : ['rc', 'alpha']
+const dshRuntimeNm = runtimeChannels
+  .map(ch => join(pluginDir, '..', '.dsh-runtime', ch, 'node_modules', '@deepseek-ai', 'dsh', 'node_modules'))
+  .find(dir => existsSync(dir))
+if (dshRuntimeNm) {
   registerHooks({
     resolve(specifier, context, nextResolve) {
       try {
@@ -29,7 +34,7 @@ if (existsSync(dshAlphaNm)) {
       } catch (err) {
         if (specifier.startsWith('@deepseek-ai/')) {
           const [scope, pkg, ...rest] = specifier.split('/')
-          const pkgDir = join(dshAlphaNm, scope, pkg)
+          const pkgDir = join(dshRuntimeNm, scope, pkg)
           const pkgJsonPath = join(pkgDir, 'package.json')
           if (existsSync(pkgJsonPath)) {
             const pkgJson = JSON.parse(readFileSync(pkgJsonPath, 'utf8'))
@@ -682,4 +687,176 @@ test('client.js resolves remote:account and remote:agentPresets colon keys first
 
     for (const d of disposers) if (typeof d === 'function') d()
   }
+})
+
+test('AgentScopedModelPicker renders conversation.input.model.teamIcon when agentTeam is enabled', () => {
+  const src = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  const ReactMock = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    Fragment: Symbol('Fragment'),
+    useState: (v) => [v, () => {}],
+    useMemo: (fn) => fn(),
+    useCallback: (fn) => fn,
+    useEffect() {},
+    useLayoutEffect() {},
+    useRef: (v) => ({ current: v }),
+    useSyncExternalStore: (_sub, get) => get(),
+  }
+
+  let loadedDef = null
+  const sandbox = {
+    window: {
+      __ModuleLoader__: { load(def) { loadedDef = def } },
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+      localStorage: { getItem: () => null, setItem() {} },
+    },
+    navigator: { userAgent: '', maxTouchPoints: 0 },
+    document: {
+      visibilityState: 'hidden',
+      head: { appendChild() {} },
+      body: {},
+      createElement: (tag) => ({ tag, dataset: {}, textContent: '', remove() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: () => 2,
+    clearInterval() {},
+    requestAnimationFrame(fn) { fn() },
+    Date, Math, Array, Object, Set, String, Number, Boolean, Promise, Error,
+  }
+  vm.runInNewContext(src, sandbox, { filename: 'client.js' })
+  const plugin = loadedDef.factory((mod) => {
+    if (mod === 'react') return ReactMock
+    if (mod === 'react-dom') return { createPortal: (node) => node }
+    throw new Error(`unexpected require: ${mod}`)
+  })
+
+  const TeamIconStub = ({ size }) => ({ kind: 'team-icon-svg', size })
+  let teamIconEntries = [{ component: TeamIconStub }]
+  const registered = []
+  const disposers = []
+  let dirSnapshot = {
+    status: 'ready',
+    groups: [{
+      id: 'lab',
+      name: 'Lab',
+      models: [{
+        id: 'deepseek-v4.1-flash',
+        name: 'DeepSeek-V4.1-Flash',
+        reasoning: { efforts: [{ id: 'high', name: 'High' }], defaultEffort: 'high' },
+      }],
+    }],
+    current: { provider: 'lab', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' },
+    pending: null,
+    error: null,
+  }
+
+  const slotsMock = {
+    inject(_name, fn) { return fn() },
+    register(opts, comp) {
+      registered.push({ opts, comp })
+      return () => {}
+    },
+    subscribe: () => () => {},
+    entries: (key) => (key === 'conversation.input.model.teamIcon' ? teamIconEntries : []),
+    entriesOfSlot: (key) => (key === 'conversation.input.model.teamIcon' ? teamIconEntries : []),
+  }
+
+  const mockCtx = {
+    get: () => undefined,
+    slots: slotsMock,
+    sessions: {
+      list: { getSnapshot: () => ({ byId: {} }), subscribe: () => () => {} },
+      subagentAddress: () => undefined,
+    },
+    modelDirectories: {
+      directoryFor: () => ({
+        store: { getSnapshot: () => dirSnapshot, subscribe: () => () => {} },
+        load: async () => {},
+        select: async () => ({ ok: true }),
+      }),
+    },
+    connection: { rpc: { call: async () => ({ ok: true, value: {} }) } },
+    effect(fn) { disposers.push(fn()) },
+    on() { return () => {} },
+    inject(_deps, fn) { fn(mockCtx) },
+  }
+
+  plugin.apply(mockCtx)
+  const modelEntry = registered.find(r => r.opts.name === 'conversation.input.model')
+  assert.ok(modelEntry, 'conversation.input.model should be registered')
+  assert.equal(modelEntry.opts.children, undefined, 'shadowing entry must not redeclare children owned by ui-model-selection')
+
+  const injected = modelEntry.opts.inject('s1')
+  assert.equal(injected.slots, slotsMock)
+
+  const collectNodes = (node, out = []) => {
+    if (!node || typeof node !== 'object') return out
+    if (Array.isArray(node)) {
+      for (const item of node) collectNodes(item, out)
+      return out
+    }
+    out.push(node)
+    if (Array.isArray(node.children)) collectNodes(node.children, out)
+    return out
+  }
+
+  // 1. Team enabled + slot contributor present -> renders team icon (size 14), blue accent class, and "· Team" tooltip
+  const treeTeamOn = modelEntry.comp({
+    ...injected,
+    locked: false,
+    useProjection: (key) => (key === 'agentTeam' ? { enabled: true } : null),
+  })
+  const nodesOn = collectNodes(treeTeamOn)
+  const btnOn = nodesOn.find(n => n.type === 'button' && String(n.props.className || '').includes('ca-trigger'))
+  assert.ok(btnOn, 'trigger button should render')
+  assert.match(btnOn.props.className, /\bca-trigger-team\b/)
+  assert.match(btnOn.props.title, / · Team$/)
+  const iconWrap = nodesOn.find(n => n.props?.className === 'ca-trigger-team-icon')
+  assert.ok(iconWrap, 'ca-trigger-team-icon span should render when team is enabled and slot has contributor')
+  const renderedIcon = iconWrap.children.find(c => c && c.type === TeamIconStub)
+  assert.equal(renderedIcon?.props?.size, 14)
+
+  // 2. Team enabled + no contributor -> omits team icon span cleanly
+  teamIconEntries = []
+  const treeNoContrib = modelEntry.comp({
+    ...injected,
+    locked: false,
+    useProjection: (key) => (key === 'agentTeam' ? { enabled: true } : null),
+  })
+  const nodesNoContrib = collectNodes(treeNoContrib)
+  assert.equal(nodesNoContrib.find(n => n.props?.className === 'ca-trigger-team-icon'), undefined)
+  const btnNoContrib = nodesNoContrib.find(n => n.type === 'button' && String(n.props.className || '').includes('ca-trigger'))
+  assert.match(btnNoContrib.props.className, /\bca-trigger-team\b/)
+
+  // 3. Team disabled -> no team class, no icon, no "· Team" suffix
+  teamIconEntries = [{ component: TeamIconStub }]
+  const treeTeamOff = modelEntry.comp({
+    ...injected,
+    locked: false,
+    useProjection: (key) => (key === 'agentTeam' ? { enabled: false } : null),
+  })
+  const nodesOff = collectNodes(treeTeamOff)
+  const btnOff = nodesOff.find(n => n.type === 'button' && String(n.props.className || '').includes('ca-trigger'))
+  assert.doesNotMatch(btnOff.props.className, /\bca-trigger-team\b/)
+  assert.doesNotMatch(btnOff.props.title, / · Team$/)
+  assert.equal(nodesOff.find(n => n.props?.className === 'ca-trigger-team-icon'), undefined)
+
+  // 4. Waiting (catalog loading with no resolved model) -> defers Team display
+  dirSnapshot = { status: 'loading', groups: [], current: null, pending: null, error: null }
+  const treeLoading = modelEntry.comp({
+    ...injected,
+    locked: false,
+    useProjection: (key) => (key === 'agentTeam' ? { enabled: true } : null),
+  })
+  const nodesLoading = collectNodes(treeLoading)
+  const btnLoading = nodesLoading.find(n => n.type === 'button' && String(n.props.className || '').includes('ca-trigger'))
+  assert.doesNotMatch(btnLoading.props.className, /\bca-trigger-team\b/)
+  assert.equal(nodesLoading.find(n => n.props?.className === 'ca-trigger-team-icon'), undefined)
+
+  for (const d of disposers) if (typeof d === 'function') d()
 })

@@ -25,6 +25,8 @@ window.__ModuleLoader__.load({
     const USAGE_PROJECTION_KEY = 'cliAgentsUsage'
     const MODEL_PROJECTION_KEY = 'modelSelection'
     const PRESET_PROJECTION_KEY = 'agentPreset'
+    const TEAM_PROJECTION_KEY = 'agentTeam'
+    const TEAM_ICON_SLOT_KEY = 'conversation.input.model.teamIcon'
     const LAST_MODEL_STORAGE_KEY = 'dsh-cli-agents:last-model-by-agent:v1'
     const SETTINGS_SECTION_ID = 'cli-agents-quotas'
 
@@ -35,6 +37,7 @@ window.__ModuleLoader__.load({
     const VIEWPORT_MARGIN = 12
 
     const EMPTY_DIR_STATE = Object.freeze({ status: 'idle', groups: [], current: null, pending: null })
+    const EMPTY_SLOT_ENTRIES = Object.freeze([])
     const NOOP_SUBSCRIBE = () => () => {}
 
     const AGENTS = {
@@ -2141,7 +2144,7 @@ window.__ModuleLoader__.load({
     // Strictly scoped to the currently active Agent (no duplicate Agent tabs!)
     // ------------------------------------------------------------------------
 
-    function AgentScopedModelPicker({ sessionId, locked, available, directory, load, select, permissionStore, useMediaQuery, useMobile }) {
+    function AgentScopedModelPicker({ sessionId, locked, available, directory, load, select, permissionStore, slots, useProjection, useMediaQuery, useMobile }) {
       const isSheet = useNarrowSheet(useMediaQuery)
       const isTouchMobile = useTouchMobile(useMobile)
       const state = React.useSyncExternalStore(
@@ -2149,6 +2152,22 @@ window.__ModuleLoader__.load({
         React.useCallback(() => directory.getSnapshot(), [directory]),
       )
       const permState = permissionStore ? useStore(permissionStore) : null
+      const agentTeam = typeof useProjection === 'function' ? useProjection(TEAM_PROJECTION_KEY) : null
+      const teamEnabled = agentTeam?.enabled === true
+      const teamIconEntries = React.useSyncExternalStore(
+        React.useCallback(
+          fn => (slots && typeof slots.subscribe === 'function' ? slots.subscribe(TEAM_ICON_SLOT_KEY, fn) : NOOP_SUBSCRIBE()),
+          [slots],
+        ),
+        React.useCallback(
+          () => (slots && typeof slots.entries === 'function' ? slots.entries(TEAM_ICON_SLOT_KEY) : EMPTY_SLOT_ENTRIES),
+          [slots],
+        ),
+      )
+      const teamIconEntry = slots && typeof slots.entriesOfSlot === 'function'
+        ? slots.entriesOfSlot(TEAM_ICON_SLOT_KEY)[0]
+        : teamIconEntries[0]
+      const TeamIconComp = typeof teamIconEntry?.component === 'function' ? teamIconEntry.component : null
 
       const [open, setOpen] = React.useState(false)
       const [query, setQuery] = React.useState('')
@@ -2366,6 +2385,7 @@ window.__ModuleLoader__.load({
       }
 
       const waiting = !currentChoice && state.status === 'loading'
+      const showTeam = teamEnabled && !waiting
       const triggerName = waiting
         ? '加载中…'
         : (currentChoice?.model?.name || state.current?.model || '选择模型')
@@ -2553,11 +2573,11 @@ window.__ModuleLoader__.load({
           ref: triggerRef,
           type: 'button',
           disabled: locked,
-          className: `ca-trigger ${open ? 'ca-trigger-open' : ''}`,
+          className: `ca-trigger ${open ? 'ca-trigger-open' : ''}${showTeam ? ' ca-trigger-team' : ''}`,
           'aria-haspopup': 'dialog',
           'aria-expanded': open,
           'aria-busy': busy,
-          title: `${currentAgent.name} · ${triggerName}${effortDisplay ? ` · ${effortDisplay}` : ''}`,
+          title: `${currentAgent.name} · ${triggerName}${effortDisplay ? ` · ${effortDisplay}` : ''}${showTeam ? ' · Team' : ''}`,
           onClick: () => { if (open) setOpen(false); else openPicker() },
         },
           h('span', { className: 'ca-trigger-icon-wrap' },
@@ -2565,6 +2585,9 @@ window.__ModuleLoader__.load({
           ),
           h('span', { className: 'ca-trigger-model' }, triggerName),
           advisorBadgeText ? h('span', { className: 'ca-trigger-advisor', title: `MiniMax ${advisorBadgeText}` }, advisorBadgeText) : null,
+          showTeam && TeamIconComp
+            ? h('span', { className: 'ca-trigger-team-icon', 'aria-hidden': 'true' }, h(TeamIconComp, { size: 14 }))
+            : null,
           effortDisplay ? h('span', { className: 'ca-trigger-effort' }, effortDisplay) : null,
           busy ? h('span', { className: 'ca-busy-dot', 'aria-hidden': 'true' }) : h(ChevronIcon, { open }),
         ),
@@ -5442,6 +5465,9 @@ window.__ModuleLoader__.load({
 .ca-trigger-model{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-primary);font-weight:400}
 .ca-trigger-effort{flex:none;color:var(--dsw-alias-label-caption,var(--dsw-alias-label-tertiary));font-size:12px;font-weight:400}
 .ca-trigger-effort::before{content:'·';margin-right:4px;opacity:.7}
+.ca-trigger-team-icon{display:inline-flex;align-items:center;justify-content:center;flex:none;line-height:0}
+.ca-trigger-team:not(:disabled) .ca-trigger-team-icon,.ca-trigger-team:not(:disabled) .ca-trigger-effort,.ca-trigger-team:not(:disabled) .ca-chevron{color:var(--dsw-alias-button-info-fill,#2563eb)}
+.ca-trigger-team .ca-trigger-effort::before{content:none}
 
 .ca-picker-panel{position:fixed;z-index:1200;box-sizing:border-box;display:flex;flex-direction:column;border:none;border-radius:var(--dsw-radius-lg,14px);background:var(--dsw-menu-surface-fill,var(--dsw-alias-bg-layer-1,#fff));backdrop-filter:var(--dsw-menu-backdrop-filter,none);color:var(--dsw-alias-label-primary);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent,0 8px 28px rgba(0,0,0,.12),0 0 0 1px var(--dsw-alias-border-l1));overflow:hidden;font-family:inherit;font-size:13px}
 .ca-picker-head{display:flex;align-items:center;gap:6px;padding:9px 12px 6px;flex:none}
@@ -6195,6 +6221,7 @@ window.__ModuleLoader__.load({
                   load: () => { if (available) directory.load().catch(() => {}) },
                   select: (selection) => available ? directory.select(selection) : Promise.resolve(undefined),
                   permissionStore,
+                  slots: scope.slots,
                 }
               },
             },

@@ -18,8 +18,13 @@ import {
 } from '../drivers.js'
 
 const PLUGIN_DIR = join(dirname(fileURLToPath(import.meta.url)), '..')
-const DSH_ALPHA_NM = join(PLUGIN_DIR, '..', '.dsh-runtime', 'alpha', 'node_modules', '@deepseek-ai', 'dsh', 'node_modules')
-if (existsSync(DSH_ALPHA_NM)) {
+const RUNTIME_CHANNELS = process.env.DSH_TEST_RUNTIME
+  ? [process.env.DSH_TEST_RUNTIME, 'rc', 'alpha']
+  : ['rc', 'alpha']
+const DSH_RUNTIME_NM = RUNTIME_CHANNELS
+  .map(ch => join(PLUGIN_DIR, '..', '.dsh-runtime', ch, 'node_modules', '@deepseek-ai', 'dsh', 'node_modules'))
+  .find(dir => existsSync(dir))
+if (DSH_RUNTIME_NM) {
   registerHooks({
     resolve(specifier, context, nextResolve) {
       try {
@@ -27,7 +32,7 @@ if (existsSync(DSH_ALPHA_NM)) {
       } catch (err) {
         if (specifier.startsWith('@deepseek-ai/')) {
           const [scope, pkg, ...rest] = specifier.split('/')
-          const pkgDir = join(DSH_ALPHA_NM, scope, pkg)
+          const pkgDir = join(DSH_RUNTIME_NM, scope, pkg)
           const pkgJsonPath = join(pkgDir, 'package.json')
           if (existsSync(pkgJsonPath)) {
             const pkgJson = JSON.parse(readFileSync(pkgJsonPath, 'utf8'))
