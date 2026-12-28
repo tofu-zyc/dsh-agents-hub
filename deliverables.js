@@ -9,10 +9,11 @@
  *
  * @module dsh-plugin-cli-agents/deliverables
  */
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { extname, isAbsolute, relative, resolve } from 'node:path'
 
 const IS_WIN = process.platform === 'win32'
+const MARKDOWN_DESTINATION = /\]\(\s*(<[^>\r\n]+>|(?:\\[()]|[^()\r\n\\]|\\[^()\r\n]|\([^()\r\n]*\))+)\s*\)/g
 
 const IGNORED_SEGMENTS = new Set([
   '.git',
@@ -45,7 +46,7 @@ const HIGH_PRIORITY_EXTS = new Set([
   '.pdf', '.docx', '.xlsx', '.pptx', '.md', '.csv',
 ])
 
-const MUTATING_TOOL_RE = /\b(write|writing|edit|editing|create|creating|save|saving|patch|apply_patch|file_change|str_replace|replace_file|multi_replace|write_to_file|writefile|editfile)\b/i
+const MUTATING_TOOL_RE = /\b(write|writing|edit|editing|create|creating|save|saving|patch|apply_patch|(?:codex_)?file_change|str_replace|replace_file|multi_replace|write_to_file|write_file|edit_file|replace_file_content|multi_replace_file_content|writefile|editfile|multiedit|present)\b/i
 
 function normalizeKey(absPath) {
   return IS_WIN ? absPath.toLowerCase() : absPath
@@ -71,13 +72,18 @@ function isIgnoredPath(cwd, absPath) {
   return false
 }
 
-function cleanPathToken(raw) {
+function cleanPathToken(raw, fromText = false) {
   if (typeof raw !== 'string') return null
-  let p = raw.trim().replace(/^[`'"]+|[`'",.;:!?)]+$/g, '')
-  if (!p || p.length > 500) return null
-  if (/^https?:\/\//i.test(p) || /^file:\/\//i.test(p)) return null
-  // Reject bare sentences or flags
-  if (p.startsWith('-')) return null
+  let p = raw.trim()
+  if (!p || p.length > 1024) return null
+  if (fromText) {
+    p = p.replace(/^[<`'"]+|[>`'",.;!]+$/g, '').replace(/\\([()])/g, '$1')
+    p = p.replace(/^sandbox:\/mnt\/data\//i, '').replace(/^file:\/\/(?:localhost)?(?=\/)/i, '')
+    p = p.replace(/[?#].*$/, '').replace(/:\d+(?:[:-]\d+)?$/, '')
+    try { p = decodeURIComponent(p) } catch { /* literal % in a filename */ }
+    if (IS_WIN) p = p.replace(/^\/(?=[a-z]:[\\/])/i, '')
+  }
+  if (!p || /[\0\r\n]/.test(p) || /^[\\/]{2}/.test(p) || /^[a-z][\w+.-]+:/i.test(p)) return null
   return p
 }
 
@@ -94,7 +100,8 @@ export function extractCandidatePathsFromTool(name, argumentsJson, cwd) {
   const push = (val) => {
     const cleaned = cleanPathToken(val)
     if (!cleaned) return
-    out.push(isAbsolute(cleaned) ? resolve(cleaned) : resolve(cwd, cleaned))
+    const abs = resolve(cwd, cleaned)
+    if (isInsideDir(cwd, abs) && !isIgnoredPath(cwd, abs)) out.push(abs)
   }
 
   // 1. Kimi ACP style titles: "Writing D:\program\test\foo\index.html" / "Editing src/app.js"
@@ -119,20 +126,21 @@ export function extractCandidatePathsFromTool(name, argumentsJson, cwd) {
         if (typeof args[key] === 'string') push(args[key])
       }
     }
-    if (Array.isArray(args.changes)) {
+    if (isMutating && Array.isArray(args.changes)) {
       for (const ch of args.changes) {
         if (typeof ch === 'string') push(ch)
-        else if (ch && typeof ch === 'object' && typeof ch.path === 'string') push(ch.path)
+        else if (ch && typeof ch === 'object' && (ch.kind?.type ?? ch.kind) !== 'delete') push(ch.kind?.move_path ?? ch.kind?.movePath ?? ch.path)
       }
     }
-    if (Array.isArray(args.files)) {
+    if (isMutating && Array.isArray(args.files)) {
       for (const f of args.files) {
         if (typeof f === 'string') push(f)
         else if (f && typeof f === 'object' && typeof f.path === 'string') push(f.path)
       }
     }
-    if (typeof args.patch === 'string') {
-      for (const m of args.patch.matchAll(/^\*\*\*\s+(?:Add|Update)\s+File:\s+(.+)$/gm)) {
+    const patch = args.patch ?? (isMutating ? args.input : null)
+    if (typeof patch === 'string') {
+      for (const m of patch.matchAll(/^\*\*\*\s+(?:(?:Add|Update)\s+File|Move to):\s+(.+)$/gm)) {
         push(m[1])
       }
     }
@@ -152,28 +160,71 @@ export function extractCandidatePathsFromTool(name, argumentsJson, cwd) {
  */
 export function extractCandidatePathsFromText(text, cwd) {
   if (typeof text !== 'string' || !text.trim()) return []
-  const out = []
+  const out = new Set()
   const push = (val) => {
-    const cleaned = cleanPathToken(val)
-    if (!cleaned) return
-    if (!extname(cleaned)) return
-    out.push(isAbsolute(cleaned) ? resolve(cleaned) : resolve(cwd, cleaned))
+    const cleaned = cleanPathToken(val, true)
+    if (!cleaned || !extname(cleaned) || out.size >= 128) return
+    const abs = resolve(cwd, cleaned)
+    if (isInsideDir(cwd, abs) && !isIgnoredPath(cwd, abs)) out.add(abs)
   }
 
-  // Match backtick-quoted paths (`foo/bar.html`, `D:\...\index.html`)
-  for (const m of text.matchAll(/`([^`\r\n]{3,260})`/g)) {
-    const token = m[1].trim()
-    if (/[\\/]/.test(token) && /\.[A-Za-z0-9]{1,8}$/.test(token)) {
-      push(token)
-    }
+  // Read the destination, not the label. Allow spaces, angle brackets,
+  // URI escapes, line anchors and a balanced pair in the filename.
+  text = text.replace(/^```[^\n]*\n[\s\S]*?^```/gm, '')
+  for (const m of text.matchAll(MARKDOWN_DESTINATION)) {
+    push(m[1].replace(/\s+["'][^"']*["']\s*$/, ''))
   }
-
-  // Match bare Windows drive paths (D:\program\test\...\index.html)
-  for (const m of text.matchAll(/(?:^|[\s(（["'])([A-Za-z]:[\\/][^\s"'`<>()（）,，。；;]+?\.[A-Za-z0-9]{1,8})/g)) {
+  for (const m of text.matchAll(/`([^`\r\n]{1,1024})`/g)) push(m[1])
+  for (const m of text.matchAll(/(?:^|[\s(（["'：])((?:file:\/\/\/|sandbox:\/mnt\/data\/|[A-Za-z]:[\\/]|\.?\/)?[^\s"'`<>()（）,，。；;：]+\.[A-Za-z0-9]{1,12})(?=$|[\s"'`<>()（）,，。；;!?！])/g)) {
     push(m[1])
   }
+  return [...out]
+}
 
-  return out
+function verifiedFile(cwd, abs) {
+  if (!isInsideDir(cwd, abs) || isIgnoredPath(cwd, abs)) return null
+  try {
+    const st = lstatSync(abs)
+    return st.isFile() && isInsideDir(realpathSync(cwd), realpathSync(abs)) ? st : null
+  } catch { return null }
+}
+
+// Buffer only unfinished link destinations. Live frames and the durable
+// transcript must contain exactly the same text, including on interruption.
+export function createWorkspaceLinkStream(cwd) {
+  let pending = ''
+  let inCode = false
+  const rewrite = (match, raw) => {
+    if (inCode || !cwd || !/^(?:<?(?:file:|sandbox:|\/[a-z]:))|[\s\\]/i.test(raw)) return match
+    const path = cleanPathToken(raw, true)
+    if (!path) return match
+    const abs = resolve(cwd, path)
+    if (!verifiedFile(cwd, abs)) return match
+    const href = relative(cwd, abs).split(/[\\/]/).map(part =>
+      encodeURIComponent(part).replaceAll('(', '%28').replaceAll(')', '%29')).join('/')
+    const anchor = raw.match(/(#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)>?$/)?.[1] || ''
+    return `](./${href}${anchor})`
+  }
+  return (chunk = '', flush = false) => {
+    let text = pending + chunk
+    pending = ''
+    if (!flush) {
+      const start = text.lastIndexOf(']')
+      if (start >= 0 && text.length - start <= 1024) {
+        const tail = text.slice(start)
+        if (tail === ']' || (tail.startsWith('](') && !/[\r\n]/.test(tail)
+          && !tail.match(MARKDOWN_DESTINATION))) {
+          pending = tail
+          text = text.slice(0, start)
+        }
+      }
+    }
+    if (!text.includes('`')) return text.replace(MARKDOWN_DESTINATION, rewrite)
+    return text.split(/(`)/).map(part => {
+      if (part === '`') inCode = !inCode
+      return inCode ? part : part.replace(MARKDOWN_DESTINATION, rewrite)
+    }).join('')
+  }
 }
 
 function formatBytes(bytes) {
@@ -227,7 +278,7 @@ export function collectTurnDeliverables({
 
   const consider = (absPath, fromTool) => {
     if (!absPath || typeof absPath !== 'string') return
-    const resolved = resolve(absPath)
+    const resolved = resolve(resolvedCwd, absPath)
     if (!isInsideDir(resolvedCwd, resolved)) return
     if (isIgnoredPath(resolvedCwd, resolved)) return
     const key = normalizeKey(resolved)
@@ -235,10 +286,8 @@ export function collectTurnDeliverables({
       if (fromTool) seen.get(key).fromTool = true
       return
     }
-    if (!existsSync(resolved)) return
-    let st
-    try { st = statSync(resolved) } catch { return }
-    if (!st.isFile()) return
+    const st = verifiedFile(resolvedCwd, resolved)
+    if (!st) return
 
     // Text-mentioned paths MUST have been written/touched during this turn
     const touchedThisTurn = Number.isFinite(turnStartedAt) && st.mtimeMs >= (turnStartedAt - 2000)
@@ -254,6 +303,7 @@ export function collectTurnDeliverables({
 
     seen.set(key, {
       path: resolved,
+      mentioned: !fromTool,
       fromTool,
       mtimeMs: st.mtimeMs,
       size: st.size,
@@ -262,11 +312,11 @@ export function collectTurnDeliverables({
     })
   }
 
-  for (const p of toolPaths) consider(p, true)
   for (const p of textPaths) consider(p, false)
+  for (const p of toolPaths) consider(p, true)
 
   const items = [...seen.values()]
-    .sort((a, b) => (a.priority - b.priority) || (b.mtimeMs - a.mtimeMs))
+    .sort((a, b) => (b.mentioned - a.mentioned) || (a.priority - b.priority) || (b.mtimeMs - a.mtimeMs))
     .slice(0, maxFiles)
 
   return items.map(item => ({

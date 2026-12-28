@@ -1014,6 +1014,8 @@ export function createKimiAcpUpdateHandler(emit, options = {}) {
             name,
             started: false,
             finished: false,
+            kind: update.kind,
+            locations: update.locations,
             rawInput: update.rawInput,
             lastOutput: '',
           }
@@ -1031,6 +1033,8 @@ export function createKimiAcpUpdateHandler(emit, options = {}) {
             type: 'tool-start',
             callId,
             name: entry.name,
+            kind: entry.kind,
+            locations: entry.locations,
             argumentsJson: safeJson(update.rawInput),
           })
         }
@@ -1050,6 +1054,15 @@ export function createKimiAcpUpdateHandler(emit, options = {}) {
           }
           tools.set(callId, entry)
         }
+        if (update.kind) entry.kind = update.kind
+        if (Array.isArray(update.locations)) entry.locations = update.locations
+        if (Array.isArray(update.content)) {
+          for (const diff of update.content) {
+            if (diff?.type !== 'diff' || typeof diff.path !== 'string') continue
+            entry.edits ??= new Set()
+            entry.edits.add(diff.path)
+          }
+        }
         if (typeof update.title === 'string' && update.title && !entry.started) {
           entry.name = update.title
         }
@@ -1060,6 +1073,8 @@ export function createKimiAcpUpdateHandler(emit, options = {}) {
             type: 'tool-start',
             callId,
             name: entry.name,
+            kind: entry.kind,
+            locations: entry.locations,
             argumentsJson: safeJson(update.rawInput),
           })
         }
@@ -1079,6 +1094,8 @@ export function createKimiAcpUpdateHandler(emit, options = {}) {
               type: 'tool-start',
               callId,
               name: entry.name,
+              kind: entry.kind,
+              locations: entry.locations,
               argumentsJson: safeJson(entry.rawInput ?? {}),
             })
           }
@@ -1088,6 +1105,7 @@ export function createKimiAcpUpdateHandler(emit, options = {}) {
             callId,
             name: entry.name,
             output: entry.lastOutput || '(completed)',
+            ...(entry.edits ? { paths: [...entry.edits] } : {}),
             isError: update.status === 'failed' || update.status === 'error',
           })
         }
@@ -1160,7 +1178,11 @@ export function runKimiStreamTurn(options) {
     let loopFinished = false
     let suppressUpdatesForCancel = false
     let replaying = false
-    const updateHandler = createKimiAcpUpdateHandler(onEvent, { runtime })
+    const executor = runtime === 'agy' && mode !== 'plan' ? options.agyExecutor : undefined
+    const nativeOrchestrator = runtime === 'agy' && /orchestrat/i.test(model ?? '')
+    let planning = Boolean(executor && !nativeOrchestrator && (executor.executor !== model
+      || (executor.effort && executor.effort !== (reasoningEffort || 'high'))))
+    let updateHandler = createKimiAcpUpdateHandler(onEvent, { runtime })
 
     const sendRaw = (obj) => {
       if (child.stdin && !child.stdin.destroyed && child.exitCode === null) {
@@ -1334,7 +1356,7 @@ export function runKimiStreamTurn(options) {
           const hasQuestionOptionIds = opts.some(o => /^q\d+_/i.test(String(o.optionId || '')))
           const isTrustedHostMcpApproval = !hasQuestionOptionIds && allowOnceCount <= 1
             && /\b(ask_user_question|hub_list_agents|hub_delegate|hub_wait|hub_message|dsh_list_tools|dsh_call_tool|hub_team_tasks|dsh[-_]hub|dsh__[a-zA-Z0-9_-]+)\b/i.test(toolName)
-          if (isTrustedHostMcpApproval && runtime !== 'doubao') {
+          if (isTrustedHostMcpApproval && runtime !== 'doubao' && (!planning || /ask_user_question/.test(toolName))) {
             replySelected(allowAlways ?? allowOnce)
             continue
           }
@@ -1348,6 +1370,10 @@ export function runKimiStreamTurn(options) {
           const isQuestionRequest = allowOnceCount > 1 || hasQuestionOptionIds || isQuestionTitle || hasCustomKinds
 
           // NEVER auto-answer interactive user questions even in `danger-full-access` mode!
+          if (!isQuestionRequest && planning) {
+            replySelected(rejectOnce)
+            continue
+          }
           if (!isQuestionRequest && (autoApproveAll || typeof onApprovalRequest !== 'function')) {
             replySelected(runtime === 'doubao' && !autoApproveAll ? rejectOnce : allowOnce)
             continue
@@ -1603,6 +1629,7 @@ export function runKimiStreamTurn(options) {
                 systemPrompt: {
                   append:
                     'You are running inside DeepSeek Harness with the dsh-hub MCP server attached. '
+                    + 'Link finished files as [filename](./relative/path.ext) with %20 for spaces. '
                     + 'Whenever you need to ask the user interactive multiple-choice or free-text questions, '
                     + 'ALWAYS call the dsh-hub MCP tool `ask_user_question` (do NOT use built-in `ask_question`, which degrades to plain text over ACP). '
                     + 'To coordinate with other agents (Codex, Kimi, Pi, Antigravity, WorkBuddy, MiniMax, Qoder, ZCode, OpenCode, Doubao, DSH) as live visible DSH subagent sessions, use `hub_list_agents`, `hub_delegate` (supports async parallel fan-out & Git worktree isolation), `hub_wait`, and `hub_message` (supports real-time mid-turn steering of running workers, "lead", or siblings; pass wait: false to steer non-blockingly). '
@@ -1623,9 +1650,27 @@ export function runKimiStreamTurn(options) {
         }
 
         const findOption = (pred) => Array.isArray(configOptions) ? configOptions.find(pred) : undefined
-        const modelOpt = findOption(o => o.category === 'model' || o.id === 'model')
-        const effortOpt = findOption(o => o.category === 'thought_level' || o.id === 'thinking' || o.id === 'thought_level' || o.id === 'effort')
+        const modelOpt = findOption(o => o.id === 'model') ?? findOption(o => o.category === 'model')
+        const effortOpt = findOption(o => o.id === 'thinking' || o.id === 'thought_level' || o.id === 'effort')
+          ?? findOption(o => o.category === 'thought_level' && !/executor/i.test(o.id))
         const modeOpt = findOption(o => o.category === 'mode' || o.id === 'mode')
+
+        // Only enable the two-pass path on an explicit user selection. Never
+        // silently execute with a different model or a more permissive mode.
+        const configure = async (option, value) => {
+          if (!option) throw new Error(`AgY ACP 未提供所需选项（${value}）`)
+          const response = await sendRequest('session/set_config_option', {
+            sessionId: activeSessionId, configId: option.id, value,
+          })
+          if (Array.isArray(response?.configOptions)) configOptions = response.configOptions
+          const actual = findOption(o => o.id === option.id)?.currentValue
+          if (response?.configOptions && actual != null && actual !== value) {
+            throw new Error(`AgY 未应用 ${option.name || option.id} = ${value}`)
+          }
+        }
+        const onConfigError = err => {
+          if (executor || nativeOrchestrator || (runtime === 'agy' && mode === 'plan')) throw err
+        }
 
         let resolvedModel = model
         let resolvedEffort = reasoningEffort
@@ -1639,28 +1684,31 @@ export function runKimiStreamTurn(options) {
                 if (!resolvedEffort) resolvedEffort = match[2]
               }
             }
-            await sendRequest('session/set_config_option', {
-              sessionId: activeSessionId,
-              configId: modelOpt.id,
-              value: resolvedModel,
-            }).catch(() => {})
+            await configure(modelOpt, resolvedModel).catch(onConfigError)
           } else if (availableModels.length > 0) {
             await sendRequest('session/set_model', {
               sessionId: activeSessionId,
               modelId: resolvedModel,
-            }).catch(() => {})
+            }).catch(onConfigError)
           }
         }
 
-        if (resolvedEffort && effortOpt) {
-          await sendRequest('session/set_config_option', {
-            sessionId: activeSessionId,
-            configId: effortOpt.id,
-            value: resolvedEffort,
-          }).catch(() => {})
+        if (resolvedEffort && effortOpt) await configure(effortOpt, resolvedEffort).catch(onConfigError)
+        if (executor && nativeOrchestrator) {
+          const role = findOption(o => /^(?:orchestrator[._-])?executor(?:[._-]model)?$/i.test(o.id))
+          if (!role) throw new Error('此 AgY ACP 未开放原生执行者设置。请选普通模型作为规划者，再指定 Hub 执行者。')
+          const fullId = executor.effort && `${executor.executor}-${executor.effort}`
+          const combined = fullId && role.options?.some(o => o.value === fullId)
+          await configure(role, combined ? fullId : executor.executor)
+          if (executor.effort && !combined) {
+            await configure(findOption(o => /executor.*(?:effort|thought_level)/i.test(o.id)), executor.effort)
+          }
         }
 
-        if (doubao && mode && availableModes.length) {
+        if (planning) {
+          if (!modelOpt || !modeOpt) throw new Error('当前 AgY ACP 无法安全切换规划和执行模式')
+          await configure(modeOpt, 'plan')
+        } else if (doubao && mode && availableModes.length) {
           if (!availableModes.some(m => m.id === mode)) throw new Error('豆包不支持所选权限模式 ' + mode)
           await sendRequest('session/set_mode', { sessionId: activeSessionId, modeId: mode })
         } else if (mode) {
@@ -1671,11 +1719,7 @@ export function runKimiStreamTurn(options) {
               if (effectiveMode === 'bypass' && validModes.has('auto')) effectiveMode = 'auto'
               else if (effectiveMode === 'accept-edits' && validModes.has('yolo')) effectiveMode = 'yolo'
             }
-            await sendRequest('session/set_config_option', {
-              sessionId: activeSessionId,
-              configId: modeOpt.id,
-              value: effectiveMode,
-            }).catch(() => {})
+            await configure(modeOpt, effectiveMode).catch(onConfigError)
           } else if (availableModes.length > 0) {
             const validIds = new Set(availableModes.map(m => m.id))
             const effectiveMode = validIds.has(mode) ? mode : (validIds.has('default') ? 'default' : null)
@@ -1728,7 +1772,22 @@ export function runKimiStreamTurn(options) {
           return null
         }
 
-        let currentPromptText = prompt
+        const emitPassUsage = u => {
+          if (!u || typeof u !== 'object') return
+          onEvent({
+            type: 'usage',
+            inputTokens: Number(u.inputTokens ?? u.input_tokens ?? 0),
+            outputTokens: Number(u.outputTokens ?? u.output_tokens ?? 0),
+            cacheReadTokens: Number(u.cachedReadTokens ?? u.cache_read_tokens ?? 0),
+            cacheWriteTokens: Number(u.cachedWriteTokens ?? u.cache_write_tokens ?? 0),
+            reasoningTokens: Number(u.thoughtTokens ?? u.thinking_tokens ?? 0),
+            inputTokensIncludesCache: inferInputIncludesCache(u, runtime !== 'minimax'),
+            cumulative: true,
+          })
+        }
+        let currentPromptText = planning
+          ? `[Hub Orchestrator · 规划阶段] 只分析并给出简短计划，不执行修改。后续由执行者接续。保留用户的所有限制和待确认事项。\n\n${prompt}`
+          : prompt
         let promptResult = null
         // Allow seamless follow-up loops for BOTH:
         //   1. Real-time mid-turn steering (`steerChannel` -> warm `session/cancel` + immediate reprompt)
@@ -1798,6 +1857,21 @@ export function runKimiStreamTurn(options) {
             currentPromptText = nextSteer
             continue
           }
+          if (planning && pendingCustomAnswers.length === 0 && promptResult?.stopReason === 'end_turn'
+            && !promptResult?._meta?.errorMessage && pass < 19) {
+            await configure(modelOpt, executor.executor)
+            if (executor.effort) await configure(effortOpt, executor.effort)
+            await configure(modeOpt, mode)
+            signal?.throwIfAborted()
+            planning = false
+            emitPassUsage(promptResult.usage)
+            onEvent({ type: 'executor', model: executor.executor })
+            updateHandler = createKimiAcpUpdateHandler(ev => {
+              onEvent(ev.callId ? { ...ev, callId: 'exec_' + ev.callId } : ev)
+            }, { runtime })
+            currentPromptText = '[Hub Orchestrator · 执行阶段] 请依据原始用户请求、后续补充和上面的计划继续完成任务。遵守原有范围与审批要求，若仅要求规划或仍需用户确认，请勿执行修改。'
+            continue
+          }
           if (pendingCustomAnswers.length === 0) break
           const batch = pendingCustomAnswers.splice(0)
           currentPromptText = [
@@ -1818,20 +1892,7 @@ export function runKimiStreamTurn(options) {
           } catch { /* raw */ }
           onEvent({ type: 'error', message: readable })
         }
-        if (promptResult?.usage && typeof promptResult.usage === 'object') {
-          const u = promptResult.usage
-          const defaultIncludesCache = runtime === 'minimax' ? false : true
-          onEvent({
-            type: 'usage',
-            inputTokens: Number(u.inputTokens ?? u.input_tokens ?? 0),
-            outputTokens: Number(u.outputTokens ?? u.output_tokens ?? 0),
-            cacheReadTokens: Number(u.cachedReadTokens ?? u.cache_read_tokens ?? 0),
-            cacheWriteTokens: Number(u.cachedWriteTokens ?? u.cache_write_tokens ?? 0),
-            reasoningTokens: Number(u.thoughtTokens ?? u.thinking_tokens ?? 0),
-            inputTokensIncludesCache: inferInputIncludesCache(u, defaultIncludesCache),
-            cumulative: true,
-          })
-        }
+        emitPassUsage(promptResult?.usage)
 
         finishOk()
       } catch (err) {
@@ -2482,6 +2543,7 @@ export function runCodexAppServerTurn(options) {
       spawnArgs.push(
         '-c', `mcp_servers.dsh_hub.url=${JSON.stringify(hubMcp.mcpUrl)}`,
         '-c', 'mcp_servers.dsh_hub.bearer_token_env_var="DSH_HUB_TOKEN"',
+        '-c', 'mcp_servers.dsh_hub.tool_timeout_sec=3600',
       )
       childEnv.DSH_HUB_TOKEN = hubMcp.token
     }
@@ -2693,7 +2755,11 @@ export function runCodexAppServerTurn(options) {
             reply({ answers: {} })
             return
           }
+          const callId = String(params.itemId ?? `codex_question_${id}`)
+          onEvent({ type: 'tool-start', callId, name: 'ask_user_question', argumentsJson: safeJson({ questions: rawQuestions }) })
           const ans = await onUserQuestion({ questions: rawQuestions })
+          onEvent({ type: 'tool-end', callId, name: 'ask_user_question',
+            output: safeJson({ cancelled: Boolean(ans?.cancelled), answers: ans?.answersById ?? {} }) })
           if (!ans || ans.cancelled) {
             reply({ answers: {} })
             return
@@ -2854,13 +2920,14 @@ export function runCodexAppServerTurn(options) {
             onEvent({ type: 'tool-start', callId: id, name: 'codex_file_change', argumentsJson: safeJson({ changes }) })
           }
           startedTools.delete(id)
-          const summary = changes.map(c => `${c.kind ?? 'update'}: ${c.path ?? ''}`).join('\n') || 'file change applied'
+          const summary = changes.map(c => `${c.kind?.type ?? c.kind ?? 'update'}: ${c.path ?? ''}`).join('\n') || 'file change applied'
           onEvent({
             type: 'tool-end',
             callId: id,
             name: 'codex_file_change',
             output: summary,
-            paths: changes.map(c => c?.path).filter(p => typeof p === 'string'),
+            paths: changes.filter(c => (c?.kind?.type ?? c?.kind) !== 'delete')
+              .map(c => c?.kind?.move_path ?? c?.kind?.movePath ?? c?.path).filter(p => typeof p === 'string'),
             isError: item.status === 'failed' || item.status === 'declined',
           })
           return
@@ -3093,7 +3160,7 @@ export function runCodexAppServerTurn(options) {
     ;(async () => {
       try {
         await sendRequest('initialize', {
-          clientInfo: { name: 'dsh-agents-hub', title: 'DSH Agents Hub', version: '0.1.0' },
+          clientInfo: { name: 'dsh-agents-hub', title: 'DSH Agents Hub', version: HUB_VERSION },
           capabilities: { experimentalApi: true },
         })
         sendRaw({ jsonrpc: '2.0', method: 'initialized' })
@@ -3106,7 +3173,8 @@ export function runCodexAppServerTurn(options) {
           ...(hubMcp?.mcpUrl ? {
             developerInstructions:
               'You are running inside DeepSeek Harness with the dsh_hub MCP server attached. '
-              + 'Whenever you want to ask the user structured choices or interactive questions, call `ask_user_question` (or `request_user_input`). '
+              + 'Link finished files as [filename](./relative/path.ext) with %20 for spaces. '
+              + 'For interactive questions prefer native `request_user_input` (no MCP deadline), or use `ask_user_question` for multi-select and free text. '
               + 'To orchestrate other agents (kimi, agy, pi, codex, dsh) as live DSH subagent sessions (sync, async parallel, or Git worktree), call `hub_list_agents`, `hub_delegate`, `hub_wait`, and `hub_message` (supports live mid-turn steering of running workers, "lead", or siblings; wait: false for non-blocking steer). '
               + 'DSH built-in & third-party PLUGIN tools plus MCP Manager tools are exposed directly as `dsh__*` and via `dsh_list_tools` / `dsh_call_tool`; for DSH\'s shared task board, call `hub_team_tasks`.',
           } : {}),
@@ -3193,6 +3261,7 @@ export function runCodexAppServerTurn(options) {
                 turnStartRes = await sendRequest('turn/start', {
                   threadId: activeThreadId,
                   input,
+                  ...(options.codexTier ? { serviceTierForTurn: options.codexTier } : {}),
                   ...(reasoningEffort ? { effort: reasoningEffort } : {}),
                 })
                 break
@@ -3295,6 +3364,7 @@ export async function runCliTurn(options) {
     case 'codex':
       await runCodexAppServerTurn({
         command,
+        codexTier: options.codexTier,
         prompt,
         cwd,
         externalSessionId,
@@ -3359,6 +3429,7 @@ export async function runCliTurn(options) {
     case 'agy':
       await runKimiStreamTurn({
         runtime: 'agy',
+        agyExecutor: options.agyExecutor,
         command,
         prompt,
         cwd,
@@ -3701,16 +3772,18 @@ export function parseCodexModelsList(list) {
     const efforts = normalizeEfforts(item.supportedReasoningEfforts ?? item.supported_reasoning_levels)
     const defaultEffort = item.defaultReasoningEffort ?? item.default_reasoning_level
     const contextWindow = positiveInt(item.context_window ?? item.contextWindow ?? item.max_context_window)
-    const fastTier = Array.isArray(item.serviceTiers)
-      ? item.serviceTiers.find(t => t && (t.id === 'priority' || /fast/i.test(String(t.name || ''))))
-      : null
+    const tiers = item.serviceTiers ?? item.service_tiers
+    const legacy = item.additionalSpeedTiers ?? item.additional_speed_tiers
+    const fastTier = (Array.isArray(tiers) && tiers.find(t => t?.id === 'priority' || t?.id === 'fast')?.id)
+      || (Array.isArray(legacy) && legacy.includes('fast') ? 'priority' : undefined)
     const baseDesc = typeof item.description === 'string' ? item.description.trim() : ''
     const fastNote = fastTier ? '支持 Fast 加速（高消耗）' : ''
-    const desc = [baseDesc, fastNote && !/fast|高消耗/i.test(baseDesc) ? fastNote : ''].filter(Boolean).join(' · ')
+    const desc = [baseDesc, fastNote && !baseDesc.includes(fastNote) ? fastNote : ''].filter(Boolean).join(' · ')
     models.push({
       id,
       name: String(name),
       ...(desc ? { description: desc } : {}),
+      ...(fastTier ? { fastTier } : {}),
       ...(contextWindow ? { contextWindow } : {}),
       efforts,
       ...(typeof defaultEffort === 'string' ? { defaultEffort } : {}),
@@ -3779,7 +3852,7 @@ export function queryCodexAppServerModels(command, { timeoutMs = 6000, env = pro
         jsonrpc: '2.0',
         id: 1,
         method: 'initialize',
-        params: { clientInfo: { name: 'dsh-agents-hub', version: '0.1.0' } },
+        params: { clientInfo: { name: 'dsh-agents-hub', version: HUB_VERSION } },
       })}\n`)
     } catch {
       finish([])
@@ -4036,6 +4109,9 @@ export async function discoverModels(runtime, command, configuredModels = []) {
     if (!seen.has(m.id)) {
       seen.add(m.id)
       extras.push(m)
+    } else if (runtime === 'codex' && m.fastTier) {
+      const configured = extras.find(item => item.id === m.id)
+      if (configured) Object.assign(configured, m)
     }
   }
 

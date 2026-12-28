@@ -5,10 +5,42 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   collectTurnDeliverables,
+  createWorkspaceLinkStream,
   extractCandidatePathsFromText,
   extractCandidatePathsFromTool,
 } from '../deliverables.js'
 import { extractText, mapDshPermissionForRuntime } from '../drivers.js'
+import { pathToFileURL } from 'node:url'
+import { symlinkSync } from 'node:fs'
+
+test('workspace links support split file URLs, spaces, escaped Unicode, parentheses and anchors', t => {
+  const root = mkdtempSync(join(tmpdir(), 'hub-links-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const dir = join(root, 'workspace')
+  mkdirSync(dir)
+  const file = join(dir, '报告 (2).pptx')
+  writeFileSync(file, 'slide')
+  const uri = pathToFileURL(file).href
+  const expected = '[打开](./%E6%8A%A5%E5%91%8A%20%282%29.pptx#L3)'
+  for (const dest of [uri, file, 'sandbox:/mnt/data/报告%20(2).pptx', '<报告 (2).pptx#L3>']) {
+    const text = '[打开](' + (dest.startsWith('<') ? dest : dest + '#L3') + ')'
+    assert.deepEqual(extractCandidatePathsFromText(text, dir), [file])
+    const stream = createWorkspaceLinkStream(dir)
+    assert.equal([...text].map(c => stream(c)).join('') + stream('', true), expected)
+  }
+  const untouched = '[web](https://example.org/foo.md) and `[example](' + uri + ')` [partial](file:'
+  const stream = createWorkspaceLinkStream(dir)
+  assert.equal(stream(untouched) + stream('', true), untouched)
+  assert.deepEqual(extractCandidatePathsFromText('已交付 `result.pdf` 和 [报告](./output/book.xlsx "说明")', dir).sort(),
+    [join(dir, 'result.pdf'), join(dir, 'output/book.xlsx')].sort())
+  const out = join(root, 'outside')
+  mkdirSync(out)
+  writeFileSync(join(out, 'x.md'), 'outside')
+  symlinkSync(out, join(dir, 'link'), process.platform === 'win32' ? 'junction' : 'dir')
+  const escaped = '[x](<link/x.md>) [y](../outside/x.md) [z](%2E%2E/outside/x.md)'
+  assert.deepEqual(collectTurnDeliverables({ cwd: dir, toolPaths: extractCandidatePathsFromText(escaped, dir) }), [])
+  assert.deepEqual(extractCandidatePathsFromTool('read', '{"files":["x.md"]}', dir), [])
+})
 
 test('extractCandidatePathsFromTool handles Pi, Kimi, Codex, and Antigravity mutating tool shapes', () => {
   const cwd = 'D:\\program\\test'

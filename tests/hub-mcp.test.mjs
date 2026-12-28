@@ -2,6 +2,38 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { HubMcpServer } from '../hub-mcp.js'
 
+test('MCP / Pi stream whitespace while waiting and release pending calls on cancellation', async t => {
+  const hub = new HubMcpServer({ heartbeatMs: 12 })
+  t.after(() => hub.close())
+  const stopped = []
+  const wait = (signal, id) => new Promise(resolve => {
+    signal.addEventListener('abort', () => { stopped.push(id); resolve({ cancelled: true }) }, { once: true })
+  })
+  const scope = await hub.openTurnScope({
+    onUserQuestion: ({ signal }) => wait(signal, 'question'),
+    callDshTool: (_, signal) => wait(signal, 'tool'),
+  })
+  const post = (url, body) => fetch(url, {
+    method: 'POST', headers: { authorization: 'Bearer ' + scope.token, 'content-type': 'application/json' },
+    body: JSON.stringify(body), signal: AbortSignal.timeout(4000),
+  })
+  const response = await post(scope.mcpUrl, {
+    jsonrpc: '2.0', id: 7, method: 'tools/call', params: {
+      name: 'ask_user_question', arguments: { questions: [{ id: 'q', question: 'test' }] },
+    },
+  })
+  const pi = await post(scope.rpcUrl, { tool: 'dsh_call_tool', arguments: { name: 'long' } })
+  assert.deepEqual(stopped, [])
+  const cancel = await post(scope.mcpUrl, { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 7 } })
+  assert.equal(cancel.status, 202)
+  const json = await response.json()
+  assert.equal(JSON.parse(json.result.content[0].text).cancelled, true)
+  assert.deepEqual(stopped, ['question'])
+  scope.dispose()
+  assert.equal((await pi.json()).value.cancelled, true)
+  assert.deepEqual(stopped, ['question', 'tool'])
+})
+
 test('HubMcpServer authenticates per-turn tokens and serves MCP + thin /rpc tools cleanly', async () => {
   const hub = new HubMcpServer()
   try {

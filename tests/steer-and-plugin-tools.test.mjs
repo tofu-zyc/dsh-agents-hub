@@ -1,10 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
-import { registerHooks } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import './test-runtime.mjs'
 import { HubMcpServer, DIRECT_DSH_TOOL_PREFIX, normalizeHubToolName } from '../hub-mcp.js'
 import { createHubOrchestrator } from '../orchestrator.js'
 import {
@@ -18,38 +18,61 @@ import {
 } from '../drivers.js'
 
 const PLUGIN_DIR = join(dirname(fileURLToPath(import.meta.url)), '..')
-const RUNTIME_CHANNELS = process.env.DSH_TEST_RUNTIME
-  ? [process.env.DSH_TEST_RUNTIME, 'rc', 'alpha']
-  : ['rc', 'alpha']
-const DSH_RUNTIME_NM = RUNTIME_CHANNELS
-  .map(ch => join(PLUGIN_DIR, '..', '.dsh-runtime', ch, 'node_modules', '@deepseek-ai', 'dsh', 'node_modules'))
-  .find(dir => existsSync(dir))
-if (DSH_RUNTIME_NM) {
-  registerHooks({
-    resolve(specifier, context, nextResolve) {
-      try {
-        return nextResolve(specifier, context)
-      } catch (err) {
-        if (specifier.startsWith('@deepseek-ai/')) {
-          const [scope, pkg, ...rest] = specifier.split('/')
-          const pkgDir = join(DSH_RUNTIME_NM, scope, pkg)
-          const pkgJsonPath = join(pkgDir, 'package.json')
-          if (existsSync(pkgJsonPath)) {
-            const pkgJson = JSON.parse(readFileSync(pkgJsonPath, 'utf8'))
-            const sub = rest.length > 0 ? `./${rest.join('/')}` : '.'
-            const exp = pkgJson.exports?.[sub]
-            const target = typeof exp === 'string' ? exp : (exp?.default ?? exp?.import ?? pkgJson.main ?? 'lib/index.js')
-            return { url: pathToFileURL(join(pkgDir, target)).href, shortCircuit: true }
-          }
-        }
-        throw err
-      }
-    },
-  })
-}
 
 const { executeCliTurnOnAgent, buildPromptFromMessages } = await import('../bridge.js')
 const { Session: DshSession } = await import('@deepseek-ai/dsh-session-store')
+
+test('real session accepts planner handoff, native CLI rows, split links and verified deliveries', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'hub-views-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const log = []
+  const id = 'display-test'
+  const session = DshSession.fromData({
+    header: { id, cwd, version: 4, isSeeded: false, createdAt: Date.now() },
+    inheritedEventCount: 0,
+    snapshotEvents: () => [...log],
+    append: evs => log.push(...(Array.isArray(evs) ? evs : [evs])),
+  }, { mode: 'create' })
+  session.append('turn/start', { turn: 1 })
+  await executeCliTurnOnAgent({
+    ctx: { on: createEventBus().on, events: { dispatch: () => [] }, get() {} },
+    agent: { session, id, inbox: { nextStep: [], nextTurn: [] }, events: createEventBus() },
+    turn: 1, runtime: 'agy', command: 'agy',
+    modelSelection: { provider: 'cli-agy', model: 'planner' },
+    claimedMessages: [{ id: 'u', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
+    signal: new AbortController().signal,
+    runTurnImpl: async ({ onEvent }) => {
+      onEvent({ type: 'text-delta', text: 'Plan' })
+      onEvent({ type: 'usage', inputTokens: 16, outputTokens: 4 })
+      onEvent({ type: 'executor', model: 'worker' })
+      const run = (name, args, output, isError = false) => {
+        onEvent({ type: 'tool-start', name, callId: name, argumentsJson: JSON.stringify(args) })
+        onEvent({ type: 'tool-end', name, callId: name, output, isError })
+      }
+      run('codex_shell', { command: 'pwsh.exe -Command Get-Date' }, 'today')
+      run('view_file', { AbsolutePath: 'input.md' }, 'text')
+      run('mcp__dsh_hub__dsh__web_search', { query: 'abc' }, '{"output":"matches"}')
+      run('MCP Tool ask_user_question', { questions: [{ question: 'Which?' }] }, '{"answers":{"q_1":["yes"]}}')
+      writeFileSync(join(cwd, 'failed.md'), 'unchanged')
+      run('write_to_file', { TargetFile: 'failed.md' }, 'denied', true)
+      writeFileSync(join(cwd, 'report 1.pdf'), 'test')
+      onEvent({ type: 'text-delta', text: 'x'.repeat(35000) + '[report](sand' })
+      onEvent({ type: 'text-delta', text: 'box:/mnt/data/report%201.pdf)' })
+    },
+  })
+  session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  const events = type => session.snapshotEvents().filter(e => e.type === type).map(e => e.data)
+  const calls = events('tool/call')
+  assert.deepEqual(calls.map(c => c.name), ['pwsh', 'read', 'web_search', 'ask_user_question', 'write'])
+  assert.equal(JSON.parse(calls[1].arguments).file_path, 'input.md')
+  assert.deepEqual(JSON.parse(events('tool/result')[3].message.content[0].text).answers, [{ id: 'q_1', selected: ['yes'] }])
+  const messages = events('assistant/message')
+  assert.equal(messages[0].message.source.model, 'planner')
+  assert.equal(messages[0].usage.inputTokens, 16)
+  assert.equal(messages.at(-1).message.source.model, 'worker')
+  assert.match(messages.at(-1).message.content.at(-1).text, /\[report\]\(\.\/report%201.pdf\)$/)
+  assert.deepEqual(events('deliverables/presented')[0].files.map(f => f.path), [join(cwd, 'report 1.pdf')])
+})
 
 function createMockSession(id = 'session-test-1') {
   const events = []
@@ -414,7 +437,7 @@ test('executeCliTurnOnAgent handles Tier-1 native steer (deferred during active 
   })
   const synthResult = session2.events.find(e => e.type === 'tool/result')
   assert.ok(synthResult, 'expected synthetic tool/result closing interrupted tool call')
-  assert.match(synthResult.data.message.content[0].content[0].text, /插话中断/)
+  assert.match(synthResult.data.message.content[0].text, /插话中断/)
   assert.equal(nextStepQueue2.length, 0)
 })
 

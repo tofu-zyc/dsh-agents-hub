@@ -539,7 +539,7 @@ test('codex app-server maps imageView, imageGeneration, and collabAgentToolCall 
 
 test('runZcodeAppServerTurn defers empty tool.updated until real input arrives', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'cli-agents-zcode-tool-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
   const mockCli = join(dir, 'mock-zcode.cjs')
   writeFileSync(mockCli, String.raw`
     const { createInterface } = require('node:readline')

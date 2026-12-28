@@ -26,6 +26,9 @@
  */
 import { randomBytes, randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
+
+const HUB_VERSION = createRequire(import.meta.url)('./package.json').version
 
 export const DIRECT_DSH_TOOL_PREFIX = 'dsh__'
 export const MAX_DIRECT_DSH_TOOLS = 32
@@ -383,8 +386,9 @@ function extractToken(req) {
 }
 
 function sendJson(res, status, body, extraHeaders = {}) {
+  if (res.destroyed || res.writableEnded) return
   const payload = JSON.stringify(body)
-  res.writeHead(status, {
+  if (!res.headersSent) res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     ...extraHeaders,
@@ -396,7 +400,8 @@ function sendJson(res, status, body, extraHeaders = {}) {
  * Localhost MCP + JSON RPC control plane owned by `dsh-plugin-cli-agents`.
  */
 export class HubMcpServer {
-  constructor() {
+  constructor({ heartbeatMs = 15_000 } = {}) {
+    this.heartbeatMs = heartbeatMs
     this.server = null
     this.port = null
     this.startPromise = null
@@ -449,9 +454,11 @@ export class HubMcpServer {
   async openTurnScope(scope) {
     await this.ensureStarted()
     const token = randomBytes(24).toString('base64url')
+    scope = { ...scope, pendingCalls: new Map() }
     this.scopes.set(token, scope)
     const dispose = () => {
       this.scopes.delete(token)
+      for (const controller of scope.pendingCalls.values()) controller.abort()
     }
     return {
       token,
@@ -543,7 +550,31 @@ export class HubMcpServer {
     return id
   }
 
-  async executeTool(scope, toolName, rawArgs) {
+  async _serveTool(scope, res, key, name, args) {
+    const controller = new AbortController()
+    const signal = scope.signal ? AbortSignal.any([controller.signal, scope.signal]) : controller.signal
+    scope.pendingCalls.set(key, controller)
+    const disconnect = () => controller.abort()
+    res.once('close', disconnect)
+    // A single JSON document may have leading whitespace. Keep both headers
+    // and body moving during human waits, including for non-SSE Pi/stdio clients.
+    const timer = setInterval(() => {
+      if (res.destroyed || res.writableEnded || res.writableNeedDrain) return
+      if (!res.headersSent) res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      res.write(' ')
+    }, this.heartbeatMs)
+    timer.unref?.()
+    try {
+      signal.throwIfAborted()
+      return await this.executeTool(scope, name, args, signal)
+    } finally {
+      clearInterval(timer)
+      res.off('close', disconnect)
+      if (scope.pendingCalls.get(key) === controller) scope.pendingCalls.delete(key)
+    }
+  }
+
+  async executeTool(scope, toolName, rawArgs, signal = scope.signal) {
     const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {}
 
     if (toolName === 'ask_user_question') {
@@ -554,7 +585,7 @@ export class HubMcpServer {
       if (questions.length === 0) {
         throw new Error('ask_user_question requires a non-empty questions array')
       }
-      const res = await scope.onUserQuestion({ questions })
+      const res = await scope.onUserQuestion({ questions, signal })
       return {
         cancelled: Boolean(res?.cancelled),
         answers: res?.answersById ?? {},
@@ -630,7 +661,7 @@ export class HubMcpServer {
       return await scope.callDshTool({
         name: args.name,
         arguments: args.arguments && typeof args.arguments === 'object' ? args.arguments : {},
-      })
+      }, signal)
     }
 
     if (typeof toolName === 'string' && toolName.startsWith(DIRECT_DSH_TOOL_PREFIX)) {
@@ -647,7 +678,7 @@ export class HubMcpServer {
       return await scope.callDshTool({
         name: origName,
         arguments: args,
-      })
+      }, signal)
     }
 
     if (toolName === 'hub_team_tasks') {
@@ -707,6 +738,9 @@ export class HubMcpServer {
       }
 
       if (body.id === undefined || body.id === null) {
+        if (body.method === 'notifications/cancelled') {
+          scope.pendingCalls.get(JSON.stringify([req.headers['mcp-session-id'] ?? '', body.params?.requestId]))?.abort()
+        }
         res.writeHead(202)
         res.end()
         return
@@ -726,9 +760,10 @@ export class HubMcpServer {
             result: {
               protocolVersion: clientProto,
               capabilities: { tools: { listChanged: false } },
-              serverInfo: { name: 'dsh-hub', version: '0.5.4' },
+              serverInfo: { name: 'dsh-hub', version: HUB_VERSION },
               instructions:
                 'dsh-hub connects you to DeepSeek Harness host capabilities: '
+                + 'Link local deliverables as [filename](./relative/path.ext) with forward slashes and %20 for spaces. Use actual workspace files, never sandbox: or file: URLs. '
                 + 'use ask_user_question for interactive UI questions; '
                 + 'use hub_list_agents, hub_delegate (sync/async/worktree live DSH subagents), hub_wait, and hub_message (real-time mid-turn steering of running workers, "lead", or siblings; wait: false for non-blocking steer) to orchestrate other agents; '
                 + 'DSH built-in & third-party plugin tools plus MCP Manager tools are exposed directly as `dsh__*` and via dsh_list_tools / dsh_call_tool (including the built-in AI Browser tool set: navigation, snapshots, precise interaction, waits, dialogs, uploads/downloads and task protection); '
@@ -769,7 +804,8 @@ export class HubMcpServer {
         if (method === 'tools/call') {
           const toolName = String(params.name || '')
           try {
-            const value = await this.executeTool(scope, toolName, params.arguments)
+            const key = JSON.stringify([req.headers['mcp-session-id'] ?? '', rpcId])
+            const value = await this._serveTool(scope, res, key, toolName, params.arguments)
             const isErr = Boolean(value && typeof value === 'object' && value.isError === true)
             const images = value && typeof value === 'object' && Array.isArray(value.images) ? value.images : []
             let textPayload = value
@@ -828,7 +864,7 @@ export class HubMcpServer {
       try {
         const body = await readJsonBody(req)
         const toolName = String(body?.tool || '')
-        const value = await this.executeTool(scope, toolName, body?.arguments)
+        const value = await this._serveTool(scope, res, Symbol(), toolName, body?.arguments)
         sendJson(res, 200, { ok: true, value })
       } catch (err) {
         sendJson(res, 200, { ok: false, error: err instanceof Error ? err.message : String(err) })
@@ -840,6 +876,9 @@ export class HubMcpServer {
   }
 
   close() {
+    for (const scope of this.scopes.values()) {
+      for (const controller of scope.pendingCalls.values()) controller.abort()
+    }
     this.scopes.clear()
     this.workers.clear()
     if (this.server) {

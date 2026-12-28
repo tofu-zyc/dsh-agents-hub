@@ -1,11 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import vm from 'node:vm'
 import { join, dirname } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
-import { registerHooks } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import './test-runtime.mjs'
 import {
   normalizeResetTime,
   parseAgyUsage,
@@ -20,35 +20,6 @@ import {
 } from '../usage.js'
 
 const pluginDir = join(dirname(fileURLToPath(import.meta.url)), '..')
-const runtimeChannels = process.env.DSH_TEST_RUNTIME
-  ? [process.env.DSH_TEST_RUNTIME, 'rc', 'alpha']
-  : ['rc', 'alpha']
-const dshRuntimeNm = runtimeChannels
-  .map(ch => join(pluginDir, '..', '.dsh-runtime', ch, 'node_modules', '@deepseek-ai', 'dsh', 'node_modules'))
-  .find(dir => existsSync(dir))
-if (dshRuntimeNm) {
-  registerHooks({
-    resolve(specifier, context, nextResolve) {
-      try {
-        return nextResolve(specifier, context)
-      } catch (err) {
-        if (specifier.startsWith('@deepseek-ai/')) {
-          const [scope, pkg, ...rest] = specifier.split('/')
-          const pkgDir = join(dshRuntimeNm, scope, pkg)
-          const pkgJsonPath = join(pkgDir, 'package.json')
-          if (existsSync(pkgJsonPath)) {
-            const pkgJson = JSON.parse(readFileSync(pkgJsonPath, 'utf8'))
-            const sub = rest.length > 0 ? `./${rest.join('/')}` : '.'
-            const exp = pkgJson.exports?.[sub]
-            const target = typeof exp === 'string' ? exp : (exp?.default ?? exp?.import ?? pkgJson.main ?? 'lib/index.js')
-            return { url: pathToFileURL(join(pkgDir, target)).href, shortCircuit: true }
-          }
-        }
-        throw err
-      }
-    },
-  })
-}
 
 test('parseCodexRateLimits extracts plan, 5h/7d remaining percentages, and reset ISO times', () => {
   const card = parseCodexRateLimits({
@@ -271,6 +242,8 @@ test('client.js registers UI slots and confirms CLI operations in settings', asy
     'tool.call.toolview',
     'tool.call.toolview',
     'tool.call.toolview',
+    // Codex multi-file, image and collaboration rows
+    ...Array(3).fill('tool.call.toolview'),
     // 10 built-in AI Browser tool cards (`browser_*`)
     'tool.call.toolview',
     'tool.call.toolview',
@@ -858,6 +831,20 @@ test('AgentScopedModelPicker renders conversation.input.model.teamIcon when agen
   assert.doesNotMatch(btnLoading.props.className, /\bca-trigger-team\b/)
   assert.equal(nodesLoading.find(n => n.props?.className === 'ca-trigger-team-icon'), undefined)
 
+  // Blank sessions have no projection. The directory already has the default.
+  const hero = registered.find(r => r.opts.id === 'cli-agents-quota-hero')
+  const dock = registered.find(r => r.opts.id === 'cli-agents-quota')
+  for (const slot of [hero, dock]) {
+    const wrapper = slot.comp({ ...slot.opts.inject('s1'), useProjection: () => undefined })
+    const render = provider => {
+      dirSnapshot = { ...dirSnapshot, status: 'ready', current: { provider, model: 'm' } }
+      return collectNodes(wrapper.type(wrapper.props)).find(n => n.props?.className === 'ca-dock-text').children[0]
+    }
+    assert.match(render('cli-codex'), /Codex/)
+    assert.match(render('cli-agy'), /Antigravity/)
+    assert.equal(render('lab'), 'DSH 余额')
+  }
+
   for (const d of disposers) if (typeof d === 'function') d()
 })
 
@@ -1048,6 +1035,29 @@ test('AgentScopedModelPicker exposes Agent Teams switch in popover with native c
     useProjection: (key) => (key === 'agentTeam' ? { enabled: false } : { lastUsed: null }),
   })
   assert.equal(collectNodes(treeSub).find(n => n.type === 'button' && n.props?.role === 'switch'), undefined)
+
+  const calls = []
+  mockCtx.connection.rpc.call = async (_api, method, { args }) => {
+    calls.push({ method, ...args })
+    return { ok: true, value: { modelOptions: {} } }
+  }
+  const optionsFor = (provider, models) => {
+    hookIdx = 0
+    const state = { status: 'ready', groups: [{ id: provider, models }], current: { provider, model: models[0].id }, pending: null }
+    const directory = { getSnapshot: () => state, subscribe: () => () => {} }
+    const tree = modelEntry.comp({ ...injRoot, directory, locked: false, useProjection: () => null })
+    return collectNodes(tree).filter(n => n.type === 'select')
+  }
+  const [speed] = optionsFor('cli-codex', [{ id: 'gpt', name: 'GPT', description: '支持 Fast 加速（高消耗）' }])
+  assert.equal(speed.props['aria-label'], '响应速度')
+  speed.props.onChange({ target: { value: 'fast' } })
+  assert.deepEqual(calls[0], { method: 'cliAgents/setModelOption', sessionId: 's1', runtime: 'codex', model: 'gpt', value: 'fast', effort: '' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(optionsFor('cli-codex', [{ id: 'normal', name: 'normal' }]).length, 0)
+  const [executor] = optionsFor('cli-agy', [{ id: 'p' }, { id: 'e', reasoning: { efforts: [{ id: 'high' }] } }])
+  assert.equal(executor.props['aria-label'], 'Hub 执行者')
+  executor.props.onChange({ target: { value: 'e' } })
+  assert.deepEqual(calls[1], { method: 'cliAgents/setModelOption', sessionId: 's1', runtime: 'agy', model: 'p', value: 'e', effort: 'high' })
 
   for (const d of disposers) if (typeof d === 'function') d()
 })

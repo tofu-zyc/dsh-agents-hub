@@ -273,6 +273,11 @@ export class CliAgentsService extends TypertRemoteService {
     return this.permissions()
   }
 
+  setModelOption(sessionId, runtime, model, value, effort) {
+    this.permissionStore.setModelOption({ sessionId, runtime, model, value, effort })
+    return this.permissions()
+  }
+
   setMinimaxAdvisor(advisor, scope, sessionId) {
     if (!this.permissionStore) {
       return this.permissions()
@@ -350,7 +355,7 @@ Object.defineProperty(CliAgentsService.prototype, '@deepseek-ai/dsh-typert-proto
     version: 1,
     methods: Object.freeze([
       'quotas', 'status', 'usage', 'resetUsage', 'mcpTools', 'permissions',
-      'setPermission', 'setMinimaxAdvisor', 'setRuntimeConfig', 'rescanRuntimes', 'cliPackages', 'manageCli',
+      'setPermission', 'setMinimaxAdvisor', 'setModelOption', 'setRuntimeConfig', 'rescanRuntimes', 'cliPackages', 'manageCli',
       'browserStatus', 'browserPoll', 'browserAction', 'browserInput',
       'browserConfig', 'browserResolveHuman', 'browserClearProfile', 'browserClearSiteData',
     ].map(method =>
@@ -1165,6 +1170,7 @@ export async function apply(ctx, config) {
       command,
       modelSelection,
       runtimeConfig: rtCfg,
+      fastTier: adapterByRuntime.get(runtime)?.discoveredById.get(modelSelection?.model)?.fastTier,
       bindingProjectionHandle,
       hubMcp,
       orchestrator,

@@ -19,11 +19,12 @@ import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-sto
 import { DEFAULT_MODEL_ID, RUNTIME_META, runCliTurn } from './drivers.js'
 import {
   collectTurnDeliverables,
+  createWorkspaceLinkStream,
   extractCandidatePathsFromText,
   extractCandidatePathsFromTool,
 } from './deliverables.js'
 import { buildCrossAgentHandoff } from './handoff.js'
-import { normalizeHubToolName } from './hub-mcp.js'
+import { toolView, toolResultView } from './tool-view.js'
 import { CREDITS_RECORD_TYPE } from './usage.js'
 
 export const BINDING_RECORD_TYPE = 'plugin:cli-agents/binding'
@@ -215,7 +216,8 @@ export function buildPromptFromMessages(messages) {
  * and committing exact durable `assistant/message` or `assistant/attempt` events.
  */
 export class LiveAssistantAttempt {
-  constructor({ sessionId, attempt, nextRevision, turn, step, emitFrame, provider, model }) {
+  constructor({ sessionId, attempt, nextRevision, turn, step, emitFrame, provider, model, cwd }) {
+    this.cwd = cwd
     this.attemptId = brandString(`${sessionId}:cli:${attempt}`)
     this.nextRevision = nextRevision
     this.turn = turn
@@ -261,6 +263,13 @@ export class LiveAssistantAttempt {
 
   closeOpenBlock() {
     if (!this.openBlock) return
+    if (this.openBlock.type === 'text') {
+      const tail = this.linkStream('', true)
+      if (tail) {
+        this.openBlock.text += tail
+        this.pushChunk({ type: 'text-delta', index: this.openBlock.index, text: tail })
+      }
+    }
     const { index, type, text } = this.openBlock
     this.openBlock = null
     this.pushChunk({
@@ -292,8 +301,11 @@ export class LiveAssistantAttempt {
     if (!this.openBlock) {
       const idx = this.nextBlockIndex++
       this.openBlock = { index: idx, type: 'text', text: '' }
+      this.linkStream = createWorkspaceLinkStream(this.cwd)
       this.pushChunk({ type: 'block-start', index: idx, blockType: 'text' })
     }
+    text = this.linkStream(text)
+    if (!text) return
     this.openBlock.text += text
     this.pushChunk({ type: 'text-delta', index: this.openBlock.index, text })
   }
@@ -524,7 +536,7 @@ export function normalizeCliQuestions(rawQuestions) {
       ...(header ? { header } : {}),
       ...(detail ? { detail } : {}),
       ...(options && options.length > 0 ? { options } : {}),
-      ...(q?.multiSelect === true ? { multiSelect: true } : {}),
+      ...(q?.multiSelect === true || q?.multi_select === true ? { multiSelect: true } : {}),
     }
   })
 }
@@ -544,6 +556,7 @@ export async function executeCliTurnOnAgent({
   runtime,
   command,
   modelSelection,
+  fastTier,
   runtimeConfig,
   bindingProjectionHandle,
   hubMcp,
@@ -561,7 +574,7 @@ export async function executeCliTurnOnAgent({
 
   const meta = RUNTIME_META[runtime]
   const provider = meta.providerId
-  const selectedModel = modelSelection?.provider === provider
+  let selectedModel = modelSelection?.provider === provider
     ? (modelSelection.model || DEFAULT_MODEL_ID)
     : DEFAULT_MODEL_ID
   const reasoningEffort = modelSelection?.provider === provider
@@ -770,6 +783,7 @@ export async function executeCliTurnOnAgent({
         turn,
         step: currentStep,
         emitFrame,
+        cwd,
         provider,
         model: selectedModel,
       })
@@ -1000,7 +1014,9 @@ export async function executeCliTurnOnAgent({
           ? (req) => orchestrator.listDshTools({ ...req, agentCtx: sharedAgentCtx })
           : undefined,
         callDshTool: orchestrator?.callDshTool
-          ? (req) => orchestrator.callDshTool({ ...req, agentCtx: sharedAgentCtx })
+          ? (req, callSignal) => orchestrator.callDshTool({
+              ...req, agentCtx: { ...sharedAgentCtx, signal: callSignal ?? signal },
+            })
           : undefined,
         teamTasks: orchestrator?.handleTeamTasks
           ? (req) => orchestrator.handleTeamTasks({ ...req, agentCtx: sharedAgentCtx })
@@ -1164,6 +1180,10 @@ export async function executeCliTurnOnAgent({
 
   try {
     const permissionOverride = permissionStore?.getEffective?.(agent.id, runtime) ?? null
+    const modelOption = permissionStore?.getModelOption?.(agent.id, runtime, selectedModel)
+    if (runtime === 'codex' && modelOption?.speed === 'fast' && !fastTier) {
+      throw new Error('当前 Codex 模型未提供 Fast，请重新加载模型列表或选择标准速度。')
+    }
     const minimaxAdvisor = runtime === 'minimax'
       ? (permissionStore?.getEffectiveMinimaxAdvisor?.(agent.id) ?? 'follow-local')
       : undefined
@@ -1175,6 +1195,8 @@ export async function executeCliTurnOnAgent({
       externalSessionId: currentExternalSessionId ?? undefined,
       model: selectedModel,
       reasoningEffort,
+      codexTier: modelOption?.speed === 'fast' ? fastTier : modelOption?.speed,
+      agyExecutor: modelOption?.executor ? modelOption : undefined,
       imagePaths,
       runtimeConfig,
       dshPermissions,
@@ -1208,62 +1230,87 @@ export async function executeCliTurnOnAgent({
           return
         }
 
+        if (ev.type === 'executor' && runtime === 'agy') {
+          // Finish the planner's step before starting a new model/usage counter.
+          if (live && !live.ended && live.pendingToolCalls.length) flushToolCallsMessage()
+          if (live && !live.ended && live.started) {
+            const usage = takeUncommittedUsage()
+            if (usage) live.pushUsage(usage)
+            live.commit(agent.session, 'stop')
+          }
+          closeStep()
+          resetPassUsage()
+          latestContextUsedTokens = null
+          selectedModel = ev.model
+          emittedToolResults = false
+          live = null
+          currentStep++
+          openStep()
+          recordRequestContext(meta.defaultContextWindow)
+          ensureLive().pushReasoningDelta(`执行者 · ${ev.model}\n`)
+          return
+        }
+
         if (ev.type === 'text-delta') {
           if (live && !live.ended && live.pendingToolCalls.length > 0) {
             flushToolCallsMessage()
           }
-          if (typeof ev.text === 'string' && assistantTextBuffer.length < 32 * 1024) {
-            assistantTextBuffer += ev.text
-          }
+          if (typeof ev.text === 'string') assistantTextBuffer = (assistantTextBuffer + ev.text).slice(-32 * 1024)
           ensureLive().pushTextDelta(ev.text)
           return
         }
 
         if (ev.type === 'tool-start') {
           const rawCallId = String(ev.callId)
-          const normalizedName = normalizeHubToolName(ev.name)
-          // Never emit duplicate tool/call for the same callId within a turn
-          if (allToolCallsInTurn.has(rawCallId)) {
-            for (const candidate of extractCandidatePathsFromTool(normalizedName, ev.argumentsJson, cwd)) {
-              const key = process.platform === 'win32' ? candidate.toLowerCase() : candidate
-              if (!existedBefore.has(key)) existedBefore.set(key, existsSync(candidate))
-              toolDeliverablePaths.push(candidate)
-            }
-            return
+          const view = toolView(ev.name, ev.argumentsJson, ev)
+          if (view.name === 'ask_user_question') {
+            try {
+              const args = JSON.parse(view.argumentsJson)
+              if (Array.isArray(args?.questions)) {
+                args.questions = normalizeCliQuestions(args.questions).map(q => ({ ...q, multi_select: !!q.multiSelect }))
+                view.argumentsJson = JSON.stringify(args)
+              }
+            } catch { /* preserve malformed CLI arguments */ }
           }
-          const emittedId = allocateUniqueCallId(rawCallId)
-          const attempt = ensureLive()
-          attempt.pushToolCall(emittedId, normalizedName, ev.argumentsJson)
-          allToolCallsInTurn.set(rawCallId, { emittedId, name: normalizedName, committed: false, finished: false })
-          for (const candidate of extractCandidatePathsFromTool(normalizedName, ev.argumentsJson, cwd)) {
+          let entry = allToolCallsInTurn.get(rawCallId)
+          if (!entry) {
+            const emittedId = allocateUniqueCallId(rawCallId)
+            ensureLive().pushToolCall(emittedId, view.name, view.argumentsJson)
+            entry = { emittedId, name: view.name, wrapped: view.wrapped, committed: false, finished: false, paths: new Set() }
+            allToolCallsInTurn.set(rawCallId, entry)
+          }
+          if (entry.finished) return
+          for (const candidate of extractCandidatePathsFromTool(view.name, view.argumentsJson, cwd)) {
             const key = process.platform === 'win32' ? candidate.toLowerCase() : candidate
             if (!existedBefore.has(key)) existedBefore.set(key, existsSync(candidate))
-            toolDeliverablePaths.push(candidate)
+            entry.paths.add(candidate)
           }
           return
         }
 
         if (ev.type === 'tool-end') {
-          if (Array.isArray(ev.paths)) {
-            for (const p of ev.paths) {
-              if (typeof p === 'string' && p.trim()) toolDeliverablePaths.push(p)
-            }
-          }
           const rawCallId = String(ev.callId)
-          const normalizedName = normalizeHubToolName(ev.name ?? 'cli_tool')
           let entry = allToolCallsInTurn.get(rawCallId)
           if (!entry) {
             const emittedId = allocateUniqueCallId(rawCallId)
             const attempt = ensureLive()
-            attempt.pushToolCall(emittedId, normalizedName, '{}')
-            entry = { emittedId, name: normalizedName, committed: false, finished: false }
+            const view = toolView(ev.name, ev.argumentsJson, ev)
+            attempt.pushToolCall(emittedId, view.name, view.argumentsJson)
+            entry = { emittedId, name: view.name, wrapped: view.wrapped, committed: false, finished: false }
             allToolCallsInTurn.set(rawCallId, entry)
           }
           if (entry.finished) return
           entry.finished = true
+          const result = toolResultView(entry, ev)
+          if (!result.isError) {
+            for (const path of entry.paths ?? []) toolDeliverablePaths.push(path)
+            if (Array.isArray(ev.paths)) {
+              for (const p of ev.paths) if (typeof p === 'string' && p.trim()) toolDeliverablePaths.push(p)
+            }
+          }
 
           if (live && !live.ended && live.pendingToolCalls.length > 0) {
-            bufferedResults.push({ callId: entry.emittedId, output: ev.output, isError: ev.isError })
+            bufferedResults.push(result)
             // Only flush the live tool-calls message once ALL pending tool calls in
             // this batch have finished (prevents nested tools like MiniMax PTC
             // `run_code` -> `glob`/`read`/`grep` from closing a step while the outer
@@ -1280,7 +1327,7 @@ export async function executeCliTurnOnAgent({
               flushToolCallsMessage()
             }
           } else if (entry.committed) {
-            appendToolResultRecord({ callId: entry.emittedId, output: ev.output, isError: ev.isError })
+            appendToolResultRecord(result)
           }
           if (pendingNativeSteerCommit && !hasUnfinishedToolCalls()) {
             pendingNativeSteerCommit = false

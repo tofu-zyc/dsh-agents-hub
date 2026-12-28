@@ -698,11 +698,12 @@ window.__ModuleLoader__.load({
       const load = async (force = false) => {
         if (inflight && !force) return inflight
         emit({ ...state, status: 'loading', error: null })
-        const promise = (async () => {
+        const promise = Promise.resolve().then(async () => {
           try {
             const rpc = ctx.connection?.rpc
             if (!rpc || typeof rpc.call !== 'function') throw new Error('RPC 连接未就绪')
             const resp = await rpc.call('/api', 'cliAgents/quotas', { args: { force: Boolean(force) } })
+            if (inflight !== promise) return
             if (!resp || resp.ok !== true) throw new Error(resp?.error?.message || '获取订阅额度失败')
             const val = resp.value || {}
             const runtimes = Array.isArray(val.runtimes) ? val.runtimes : []
@@ -718,6 +719,7 @@ window.__ModuleLoader__.load({
               error: null,
             })
           } catch (err) {
+            if (inflight !== promise) return
             emit({
               ...state,
               status: state.runtimes.length > 0 ? 'ready' : 'error',
@@ -726,7 +728,7 @@ window.__ModuleLoader__.load({
           } finally {
             if (inflight === promise) inflight = null
           }
-        })()
+        })
         inflight = promise
         return promise
       }
@@ -980,6 +982,7 @@ window.__ModuleLoader__.load({
         defaults: {},
         sessions: {},
         minimaxAdvisor: { default: 'follow-local', sessions: {} },
+        modelOptions: {},
         localMinimaxAdvisor: { enabled: false, model: null },
         catalog: {},
         dshCatalog: FALLBACK_DSH_PERMISSIONS,
@@ -1031,6 +1034,7 @@ window.__ModuleLoader__.load({
                 defaults: val.defaults || {},
                 sessions: val.sessions || {},
                 minimaxAdvisor: val.minimaxAdvisor || { default: 'follow-local', sessions: {} },
+                modelOptions: val.modelOptions || {},
                 localMinimaxAdvisor: val.localMinimaxAdvisor || { enabled: false, model: null },
                 catalog: val.catalog || {},
                 dshCatalog: nextDsh,
@@ -1085,6 +1089,19 @@ window.__ModuleLoader__.load({
         return state
       }
 
+      const setModelOption = async (args) => {
+        if (inflight) await inflight
+        emit({ ...state, saving: true, error: null })
+        try {
+          const resp = await ctx.connection.rpc.call('/api', 'cliAgents/setModelOption', { args })
+          if (!resp?.ok || !resp.value?.modelOptions) throw new Error(resp?.error?.message || '保存模型选项失败')
+          emit({ ...state, saving: false, modelOptions: resp.value.modelOptions })
+        } catch (err) {
+          emit({ ...state, saving: false, error: String(err.message || err) })
+        }
+        return state
+      }
+
       const setMinimaxAdvisor = async ({ advisor = 'follow-local', scope = 'session', sessionId = '' }) => {
         const rpc = ctx.connection?.rpc
         if (!rpc || typeof rpc.call !== 'function') return state
@@ -1125,6 +1142,7 @@ window.__ModuleLoader__.load({
         subscribe: (fn) => { listeners.add(fn); return () => { listeners.delete(fn) } },
         load,
         setPermission,
+        setModelOption,
         setMinimaxAdvisor,
       }
     }
@@ -1353,7 +1371,7 @@ window.__ModuleLoader__.load({
     // (`conversation.input.permission`, priority -10)
     // ------------------------------------------------------------------------
 
-    function AgentAwarePermissionPicker({ sessionId, locked, useProjection, permissionStore, ctx, useMediaQuery }) {
+    function AgentAwarePermissionPicker({ directory, loadModels, sessionId, locked, useProjection, permissionStore, ctx, useMediaQuery }) {
       const isSheet = useNarrowSheet(useMediaQuery)
       const permState = useStore(permissionStore)
       const modelSel = useProjection ? useProjection(MODEL_PROJECTION_KEY) : null
@@ -1368,9 +1386,8 @@ window.__ModuleLoader__.load({
       const panelRef = React.useRef(null)
       const [panelStyle, setPanelStyle] = React.useState(null)
 
-      const activeRuntime = runtimeFromModelProjection(modelSel)
-        || (binding?.activeRuntime && AGENTS[binding.activeRuntime] ? binding.activeRuntime : null)
-        || 'native'
+      const dirState = useAgentDirectory(directory, loadModels)
+      const activeRuntime = selectedRuntime(dirState, modelSel, binding) ?? 'native'
       const isCli = activeRuntime !== 'native'
       const agentInfo = AGENTS[activeRuntime] || AGENTS.native
       const dshPreset = dshPermProj?.currentValue || 'workspace-write'
@@ -1709,6 +1726,25 @@ window.__ModuleLoader__.load({
       return React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
     }
 
+    // The model directory includes the catalog default before the first selection event.
+    function useAgentDirectory(directory, loadModels) {
+      const state = React.useSyncExternalStore(
+        React.useCallback(fn => directory ? directory.subscribe(fn) : NOOP_SUBSCRIBE(), [directory]),
+        React.useCallback(() => directory?.getSnapshot() ?? EMPTY_DIR_STATE, [directory]),
+        React.useCallback(() => directory?.getSnapshot() ?? EMPTY_DIR_STATE, [directory]),
+      )
+      React.useEffect(() => {
+        if (directory && state.status === 'idle') loadModels?.()
+      }, [directory, state.status, loadModels])
+      return state
+    }
+
+    function selectedRuntime(directory, model, binding) {
+      const provider = directory.current?.provider ?? model?.next?.provider ?? model?.provider ?? model?.lastUsed?.provider
+      if (provider) return runtimeFromProvider(provider)
+      return CLI_RUNTIME_ORDER.includes(binding?.activeRuntime) ? binding.activeRuntime : null
+    }
+
     function resolveTargetModelForAgent(groups, agentKey) {
       const targetGroups = groups.filter(g => (runtimeFromProvider(g.id) ?? 'native') === agentKey)
       if (targetGroups.length === 0) return null
@@ -1875,11 +1911,7 @@ window.__ModuleLoader__.load({
       useMediaQuery,
     }) {
       const isSheet = useNarrowSheet(useMediaQuery)
-      const dirState = React.useSyncExternalStore(
-        React.useCallback(fn => (directory ? directory.subscribe(fn) : NOOP_SUBSCRIBE()), [directory]),
-        React.useCallback(() => (directory ? directory.getSnapshot() : EMPTY_DIR_STATE), [directory]),
-        React.useCallback(() => (directory ? directory.getSnapshot() : EMPTY_DIR_STATE), [directory]),
-      )
+      const dirState = useAgentDirectory(directory, loadModels)
       const quotas = useStore(quotaStore)
       const presetState = useStore(presetStore)
       const balance = useStore(balanceStore)
@@ -1892,10 +1924,6 @@ window.__ModuleLoader__.load({
       const [panelStyle, setPanelStyle] = React.useState({})
       const triggerRef = React.useRef(null)
       const panelRef = React.useRef(null)
-
-      React.useEffect(() => {
-        if (directory && dirState.status === 'idle' && typeof loadModels === 'function') loadModels()
-      }, [directory, dirState.status, loadModels])
 
       React.useEffect(() => {
         if (presetState.status === 'idle') void presetStore.load()
@@ -1916,9 +1944,7 @@ window.__ModuleLoader__.load({
         [groups],
       )
 
-      const currentRuntime = runtimeFromProvider(dirState.current?.provider)
-        ?? runtimeFromModelProjection(modelProj)
-        ?? (typeof bindingProj?.activeRuntime === 'string' && !dirState.current ? bindingProj.activeRuntime : null)
+      const currentRuntime = selectedRuntime(dirState, modelProj, bindingProj)
 
       const isNative = !currentRuntime
       const currentAgent = currentRuntime ? AGENTS[currentRuntime] : AGENTS.native
@@ -2346,8 +2372,6 @@ window.__ModuleLoader__.load({
         return () => clearTimeout(id)
       }, [toastText])
 
-      if (!available) return null
-
       const busy = state.pending !== null
 
       const openPicker = () => {
@@ -2466,6 +2490,31 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const saved = permState?.modelOptions?.[sessionId]?.[currentRuntime]
+      const option = saved?.model === state.current?.model ? saved : undefined
+      const fastAvailable = currentRuntime === 'codex' && /支持 Fast 加速/.test(currentChoice?.model.description || '')
+      const isAgy = currentRuntime === 'agy'
+      const nativeOrchestrator = isAgy && /orchestrat/i.test(state.current?.model || '')
+      const executors = isAgy ? scopedGroups.flatMap(g => g.models.filter(m => m.id !== 'default' && !/orchestrat/i.test(m.id))) : []
+      const executor = executors.find(m => m.id === option?.executor)
+      const saveOption = async (value, effort = '') => {
+        if (!sessionId || !state.current || busy || locked || permState?.saving) return
+        const result = await permissionStore.setModelOption({
+          sessionId, runtime: currentRuntime, model: state.current.model, value, effort,
+        })
+        if (result.error) setToastText(result.error)
+      }
+      const optionSelect = (label, value, choices, change, title) => h('div', { className: 'ca-effort-bar ca-advisor-bar' },
+        h('span', { className: 'ca-effort-label', title }, label),
+        h('select', {
+          className: 'ca-advisor-select', value, 'aria-label': label, title,
+          disabled: busy || locked || permState?.saving,
+          onChange: e => { void change(e.target.value) },
+        }, choices.map(o => h('option', { key: o.id, value: o.id }, o.name || o.id))),
+      )
+      const optionBadge = option?.speed === 'fast' ? 'Fast' : option?.speed === 'default' ? '标准'
+        : option?.executor ? `→ ${executor?.name || option.executor}${option.effort ? ' · ' + option.effort : ''}` : ''
+
       // MiniMax Advisor (顾问模型) state & options when MiniMax Code is active
       const isMinimax = activeAgentKey === 'minimax'
       const effectiveAdvisor = isMinimax && permState
@@ -2507,6 +2556,7 @@ window.__ModuleLoader__.load({
         return `顾问 ${shortModelName(effectiveAdvisor)}`
       }, [isMinimax, effectiveAdvisor, localAdv.enabled, localAdv.model])
 
+      if (!available) return null
       let rowCounter = 0
 
       const popover = renderResponsivePopover({
@@ -2608,6 +2658,25 @@ window.__ModuleLoader__.load({
               ),
           ),
 
+          sessionId && permissionStore && currentRuntime === 'codex' && (fastAvailable || option?.speed)
+            ? optionSelect('响应速度', option?.speed || '', [
+                { id: '', name: '跟随 Codex' }, { id: 'default', name: '标准' },
+                ...(fastAvailable ? [{ id: 'fast', name: 'Fast · 更高用量' }] : []),
+              ], saveOption, '仅对当前会话的此模型生效，不修改本地 Codex 配置') : null,
+          sessionId && permissionStore && isAgy && currentChoice && state.current.model !== 'default'
+            ? optionSelect(nativeOrchestrator ? '原生执行者' : 'Hub 执行者', option?.executor || '', [
+                { id: '', name: nativeOrchestrator ? '跟随 AgY Orchestrator' : '关闭 · 单模型' }, ...executors,
+              ], id => {
+                const target = executors.find(m => m.id === id)
+                const effort = target?.reasoning?.defaultEffort || target?.reasoning?.efforts?.find(e => e.id === 'high')?.id
+                return saveOption(id, effort)
+              }, nativeOrchestrator ? '需要 AgY ACP 支持原生执行者选项' : 'Hub Orchestrator · 当前模型先规划，执行者在同一会话继续。只读模式不执行。') : null,
+          executor?.reasoning?.efforts?.length
+            ? optionSelect('执行深度', option.effort || '', [{ id: '', name: '默认' }, ...executor.reasoning.efforts],
+                effort => saveOption(executor.id, effort)) : null,
+          option?.executor && !nativeOrchestrator ? h('div', { className: 'ca-team-desc ca-executor-desc' },
+            'Hub Orchestrator · 当前模型先规划，执行者接续处理。只读模式仅规划。') : null,
+
           isMinimax && permissionStore ? h('div', { className: 'ca-effort-bar ca-advisor-bar' },
             h('span', { className: 'ca-effort-label', title: 'MiniMax Code 顾问模型（架构/代码把关，主模型负责干活）' }, '顾问模型'),
             h('select', {
@@ -2681,6 +2750,7 @@ window.__ModuleLoader__.load({
             h(AgentIcon, { runtime: activeAgentKey, size: 15 }),
           ),
           h('span', { className: 'ca-trigger-model' }, triggerName),
+          optionBadge ? h('span', { className: 'ca-trigger-advisor', title: optionBadge }, optionBadge) : null,
           advisorBadgeText ? h('span', { className: 'ca-trigger-advisor', title: `MiniMax ${advisorBadgeText}` }, advisorBadgeText) : null,
           showTeam && TeamIconComp
             ? h('span', { className: 'ca-trigger-team-icon', 'aria-hidden': 'true' }, h(TeamIconComp, { size: 14 }))
@@ -2697,7 +2767,7 @@ window.__ModuleLoader__.load({
     // (`conversation.hero.options` & `conversation.composer.dock`)
     // ------------------------------------------------------------------------
 
-    function ActiveAgentQuotaPill({ useProjection, quotaStore, balanceStore, align = 'left', prefer = 'top', useMediaQuery }) {
+    function ActiveAgentQuotaPill({ directory, loadModels, useProjection, quotaStore, balanceStore, align = 'left', prefer = 'top', useMediaQuery }) {
       const isSheet = useNarrowSheet(useMediaQuery)
       const quotas = useStore(quotaStore)
       const balance = useStore(balanceStore)
@@ -2717,8 +2787,8 @@ window.__ModuleLoader__.load({
         if (balance.status === 'idle') void balanceStore.load(false)
       }, [balance.status, balanceStore])
 
-      const activeRuntime = runtimeFromModelProjection(modelSel)
-        ?? (typeof binding?.activeRuntime === 'string' && !modelSel?.next?.provider ? binding.activeRuntime : null)
+      const dirState = useAgentDirectory(directory, loadModels)
+      const activeRuntime = selectedRuntime(dirState, modelSel, binding)
 
       const isNative = !activeRuntime
       const activeCard = activeRuntime ? quotas.byRuntime[activeRuntime] : null
@@ -5358,6 +5428,9 @@ window.__ModuleLoader__.load({
     }
 
     const COMPACT_HUB_TOOL_LABELS = {
+      codex_file_change: '文件变更',
+      codex_image_gen: '生成图片',
+      codex_collab: 'Codex 协作',
       hub_list_agents: '查看可用 Agent 与额度',
       hub_wait: '等待子智能体完成',
       hub_message: '实时插话 / 联系子智能体',
@@ -5402,6 +5475,12 @@ window.__ModuleLoader__.load({
 
       let subtitle = ''
       if (toolName === 'dsh_call_tool' && args.name) subtitle = String(args.name)
+      else if (toolName === 'codex_file_change' && Array.isArray(args.changes)) {
+        const files = args.changes.map(c => c?.path).filter(Boolean)
+        subtitle = files.length > 1 ? `${files[0]} 等 ${files.length} 个文件` : files[0] || ''
+      }
+      else if (toolName === 'codex_collab') subtitle = [args.tool, args.model].filter(Boolean).join(' · ')
+      else if (toolName === 'codex_image_gen') subtitle = String(args.prompt || args.revisedPrompt || '').slice(0, 96)
       else if (toolName === 'dsh_list_tools') subtitle = resultObj ? `${resultObj.totalTools ?? resultObj.tools?.length ?? 0} 个可用工具` : (args.query || '')
       else if (toolName === 'hub_wait' && resultObj) subtitle = `已完成 ${resultObj.completed?.length ?? 0} 个${resultObj.stillRunning?.length ? ` · 运行中 ${resultObj.stillRunning.length}` : ''}`
       else if (toolName === 'hub_message') subtitle = `${args.workerId || ''}${args.interrupt ? '（已中断）' : ''}`
@@ -5435,7 +5514,7 @@ window.__ModuleLoader__.load({
           className: 'ca-tool-head',
           onClick: () => { if (resultText) setExpanded(v => !v) },
         },
-          h('span', { className: 'ca-tool-ico' }, isBrowserTool ? h(BrowserSparkleIcon, { size: 13 }) : h(AgentIcon, { runtime: 'native', size: 13 })),
+          h('span', { className: 'ca-tool-ico' }, isBrowserTool ? h(BrowserSparkleIcon, { size: 13 }) : h(AgentIcon, { runtime: toolName.startsWith('codex_') ? 'codex' : 'native', size: 13 })),
           h('span', { className: 'ca-tool-title' }, title),
           subtitle ? h('span', { className: 'ca-tool-summary' }, subtitle) : null,
           h('div', { className: 'ca-tool-right', onClick: e => e.stopPropagation() },
@@ -5607,6 +5686,9 @@ window.__ModuleLoader__.load({
 .ca-team-title-icon-on{color:var(--dsw-alias-button-info-fill,#2563eb)}
 .ca-team-title{font-size:12.5px;font-weight:500;color:var(--dsw-alias-label-primary)}
 .ca-team-desc{font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary)}
+.ca-executor-desc{padding:0 12px 8px}
+.ca-picker-panel:has(.ca-advisor-select){overflow-y:auto}
+.ca-picker-panel:has(.ca-advisor-select) .ca-model-list{min-height:88px}
 
 /* Current-Agent Single-Card Quota / Balance Pill & Popover */
 .ca-dock-anchor{display:inline-flex;min-width:0;max-width:100%;overflow:hidden;font-size:calc(var(--dsh-content-font-size-secondary,13px) - 1px);line-height:20px}
@@ -6338,6 +6420,7 @@ window.__ModuleLoader__.load({
           scope.slots.inject('conversation.input.permission', () => scope.slots.register(
             {
               name: 'conversation.input.permission',
+              inject: directoryPropsFor,
               priority: -10,
             },
             props => h(AgentAwarePermissionPicker, { ...props, permissionStore, ctx }),
@@ -6359,26 +6442,17 @@ window.__ModuleLoader__.load({
             },
             props => h(OrcaAgentSwitcher, { ...props, variant: 'header' }),
           ))
+
+          for (const [name, id, order, align, prefer] of [
+            ['conversation.hero.options', 'cli-agents-quota-hero', 10, 'right', 'bottom'],
+            ['conversation.composer.dock', 'cli-agents-quota', 1, 'left', 'top'],
+          ]) {
+            scope.slots.inject(name, () => scope.slots.register(
+              { name, id, order, inject: directoryPropsFor },
+              props => h(ActiveAgentQuotaPill, { ...props, quotaStore, balanceStore, align, prefer }),
+            ))
+          }
         })
-
-        // 4. Current-Agent-Only Quota / DSH Balance Pill (Hero + Active Composer Dock) + Per-Session Cost Card
-        ctx.slots.inject('conversation.hero.options', () => ctx.slots.register(
-          {
-            name: 'conversation.hero.options',
-            id: 'cli-agents-quota-hero',
-            order: 10,
-          },
-          props => h(ActiveAgentQuotaPill, { ...props, quotaStore, balanceStore, align: 'right', prefer: 'bottom' }),
-        ))
-
-        ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register(
-          {
-            name: 'conversation.composer.dock',
-            id: 'cli-agents-quota',
-            order: 1,
-          },
-          props => h(ActiveAgentQuotaPill, { ...props, quotaStore, balanceStore, align: 'left', prefer: 'top' }),
-        ))
 
         ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register(
           {
@@ -6446,7 +6520,8 @@ window.__ModuleLoader__.load({
                 sessionsList: ctx.sessions?.list ?? null,
               }),
             ),
-            ...['hub_wait', 'hub_message', 'hub_list_agents', 'hub_team_tasks', 'dsh_list_tools', 'dsh_call_tool', ...AI_BROWSER_TOOLS].map(key =>
+            ...['hub_wait', 'hub_message', 'hub_list_agents', 'hub_team_tasks', 'dsh_list_tools', 'dsh_call_tool',
+              'codex_file_change', 'codex_image_gen', 'codex_collab', ...AI_BROWSER_TOOLS].map(key =>
               ctx.slots.register(
                 { name: 'tool.call.toolview', key },
                 props => h(HubCompactToolCard, { ...props, ctx }),

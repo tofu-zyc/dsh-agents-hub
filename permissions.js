@@ -537,6 +537,7 @@ export class PermissionStore {
     this.sessionOverrides = new Map() // sessionId -> { [runtime]: { mode, ... } }
     this.minimaxAdvisorDefault = 'follow-local' // 'follow-local' | 'off' | '<provider/model>'
     this.sessionMinimaxAdvisor = new Map() // sessionId -> string
+    this.sessionModelOptions = new Map() // sessionId -> runtime -> model-specific overrides
     this.runtimePrefs = {} // { [runtime]: { enabled?: boolean, command?: string } }
     this._load()
   }
@@ -607,6 +608,32 @@ export class PermissionStore {
     else this.runtimePrefs[runtime] = prev
     this._save()
     return this.snapshot()
+  }
+
+  setModelOption({ sessionId, runtime, model, value, effort }) {
+    const validId = s => typeof s === 'string' && s.length > 0 && s.length <= 256 && !/[\x00-\x1f]/.test(s)
+    if (!validId(sessionId) || !validId(model) || !['codex', 'agy'].includes(runtime)) {
+      throw new Error('需要指定会话和模型')
+    }
+    const entry = { ...(this.sessionModelOptions.get(sessionId) ?? {}) }
+    if (value === '') {
+      delete entry[runtime]
+    } else if (runtime === 'codex' && ['default', 'fast'].includes(value)) {
+      entry.codex = { model, speed: value }
+    } else if (runtime === 'agy' && validId(value) && value !== 'default' && !/orchestrat/i.test(value)
+      && (!effort || validId(effort))) {
+      entry.agy = { model, executor: value, ...(effort ? { effort } : {}) }
+    } else {
+      throw new Error('无效的速度或执行者模型')
+    }
+    this.sessionModelOptions.delete(sessionId)
+    if (Object.keys(entry).length) this.sessionModelOptions.set(sessionId, entry)
+    if (this.sessionModelOptions.size > 300) this.sessionModelOptions.delete(this.sessionModelOptions.keys().next().value)
+  }
+
+  getModelOption(sessionId, runtime, model) {
+    const option = this.sessionModelOptions.get(String(sessionId))?.[runtime]
+    return option?.model === model ? option : undefined
   }
 
   getEffectiveMinimaxAdvisor(sessionId) {
@@ -707,6 +734,7 @@ export class PermissionStore {
         default: this.minimaxAdvisorDefault || 'follow-local',
         sessions: advisorSessions,
       },
+      modelOptions: Object.fromEntries(this.sessionModelOptions),
       runtimePrefs: { ...this.runtimePrefs },
       catalog: AGENT_PERMISSION_CATALOG,
       updatedAt: Date.now(),
