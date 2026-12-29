@@ -11,8 +11,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { spawn } from 'node:child_process'
-import { killProcessTree, resolveSpawnTarget, runQuickCommand } from './exec.js'
+import { killProcessTree, resolveSpawnTarget, runQuickCommand, spawnCli } from './exec.js'
 import { RUNTIME_META, resolveRuntimeCommand } from './drivers.js'
 
 /**
@@ -349,7 +348,7 @@ export async function fetchCodexQuota(command = 'codex', timeoutMs = 10_000) {
       resolve(result)
     }
 
-    const child = spawn(target.command, [...target.prefixArgs, 'app-server'], {
+    const child = spawnCli(target.command, [...target.prefixArgs, 'app-server'], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       shell: target.shell,

@@ -3160,11 +3160,17 @@ window.__ModuleLoader__.load({
       const [confirmReset, setConfirmReset] = React.useState(false)
       const [catalog, setCatalog] = React.useState({})
       const [pending, setPending] = React.useState(null)
+      const [installKeys, setInstallKeys] = React.useState({})
       const [working, setWorking] = React.useState(false)
       const [packageError, setPackageError] = React.useState('')
       const job = catalog.job
       const busy = working || job?.running
       const verbs = { install: '安装', uninstall: '卸载', update: '更新' }
+      const sourceLabel = pkg => {
+        if (pkg.source === 'brew') return 'Homebrew ' + (pkg.kind === 'cask' ? 'Cask' : 'Formula') + ' · ' + pkg.name
+        if (pkg.source === 'npm') return 'npm 全局 · ' + pkg.name
+        return pkg.name
+      }
 
       React.useEffect(() => {
         let disposed = false
@@ -3362,7 +3368,9 @@ window.__ModuleLoader__.load({
                 }))
             ).map((item) => {
               const info = AGENTS[item.id] || { name: item.name, subtitle: item.description }
-              const pkg = catalog.packages?.[item.id]
+              const primary = catalog.packages?.[item.id]
+              const choices = primary ? [primary, ...(primary.alternatives || [])] : []
+              const pkg = choices.find(option => option.key === installKeys[item.id]) || primary
               const confirm = pending?.runtime === item.id && pending?.key === pkg?.key && !busy
               const operation = job?.id === item.id ? job : null
               const isSaving = busy || runtimeStatus.savingId === item.id || runtimeStatus.savingId === '__all__'
@@ -3418,8 +3426,18 @@ window.__ModuleLoader__.load({
                 ),
                 pkg ? h('div', { className: 'ca-cli-pkg' },
                   h('div', { className: 'ca-cli-source', title: pkg.path },
-                    h('span', null, (pkg.source === 'npm' ? 'npm 全局 · ' : '') + pkg.name),
-                    pkg.version ? h('span', { className: 'ca-cli-ver' }, 'v' + pkg.version) : null,
+                    choices.length > 1 ? h('select', {
+                      className: 'ca-advisor-select', value: pkg.key, disabled: isSaving,
+                      'aria-label': info.name + ' 安装来源',
+                      onChange: e => {
+                        const key = e.target.value
+                        setPending(null)
+                        setInstallKeys(prev => ({ ...prev, [item.id]: key }))
+                      },
+                    }, choices.map(option => h('option', { key: option.key, value: option.key }, sourceLabel(option))))
+                      : h('span', null, sourceLabel(pkg)),
+                    pkg.version ? h('span', { className: 'ca-cli-ver', title: pkg.version },
+                      'v' + String(pkg.version).replace(/^v/, '').split(',')[0]) : null,
                     pkg.community ? h('span', { className: 'ca-rt-badge ca-rt-badge-warn' }, '第三方') : null,
                     pkg.external ? h('span', { className: 'ca-rt-badge ca-rt-badge-muted' }, '当前使用其他来源') : null),
                   h('div', { className: 'ca-rt-actions' },
@@ -3428,7 +3446,7 @@ window.__ModuleLoader__.load({
                     pkg.actions.map(action => h('button', {
                       type: 'button', key: action, disabled: isSaving,
                       className: 'ca-rt-path-btn ca-cli-' + action,
-                      title: action === 'update' ? pkg.updateLabel : pkg.path,
+                      title: pkg.commands?.[action] || (action === 'update' ? pkg.updateLabel : pkg.path),
                       'aria-label': verbs[action] + ' ' + info.name,
                       onClick: () => setPending({ runtime: item.id, action, key: pkg.key }),
                     }, verbs[action]))),
@@ -3439,8 +3457,8 @@ window.__ModuleLoader__.load({
                     (operation.action === 'uninstall' && item.installed ? '，仍检测到其他来源的 CLI' : '')) : null,
                   confirm ? h('div', { className: 'ca-cli-confirm', role: 'group' },
                     h('strong', null, '确认' + verbs[pending.action] + ' ' + info.name + '？'),
-                    h('code', null, pending.action === 'update' ? pkg.updateLabel : pkg.source === 'npm'
-                      ? 'npm ' + pending.action + ' -g ' + pkg.name + (pending.action === 'install' ? '@latest' : '') : pkg.name),
+                    h('code', null, pkg.commands?.[pending.action] || (pending.action === 'update' ? pkg.updateLabel : pkg.source === 'npm'
+                      ? 'npm ' + pending.action + ' -g ' + pkg.name + (pending.action === 'install' ? '@latest' : '') : pkg.name)),
                     h('span', null, pkg.path),
                     pkg.community ? h('span', { className: 'ca-cli-failed' }, '这是社区维护的 zcode-app-cli，来自第三方。') : null,
                     pkg.external ? h('span', null, '当前生效路径与管理目标不同。操作只针对上方目标，扫描后默认命令可能切换。') : null,

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setImmediate } from 'node:timers/promises'
@@ -95,12 +95,14 @@ test('CLI manager restricts targets and never runs the Qoder desktop SDK', t => 
   for (const id of RUNTIME_IDS) {
     const entry = packageInfo(id, root, worker)
     assert.notEqual(entry.path, worker)
-    assert.ok(actionsFor(entry).length > 0)
+    assert.equal(entry.source, 'external')
+    assert.deepEqual(actionsFor(entry), [])
+    assert.ok(actionsFor(packageInfo(id, root)).length > 0)
     if (id !== 'zcode') assert.ok(updateArgs[id].length)
   }
 })
 
-test('npm install, native self-update and uninstall use a single fixed global target', async t => {
+test('npm install, update and uninstall use a single fixed global target', async t => {
   const root = temp(t)
   const scan = () => packageInfo('doubao', root)
   const before = scan()
@@ -113,17 +115,24 @@ test('npm install, native self-update and uninstall use a single fixed global ta
     mkdirSync(dirname(before.bin),{recursive:true})
     writeFileSync(join(before.path,'package.json'), JSON.stringify({ name:before.name,version:'2.42.1' }))
     const script = join(before.path,'run.cjs')
-    writeFileSync(script,'// mock CLI')
-    writeFileSync(before.bin,process.platform==='win32' ? '"%_prog%" "%dp0%\\node_modules\\@bytedance\\doubao-cli\\run.cjs" %*' : '#!/bin/sh\n',{mode:0o755})
+    writeFileSync(script,'#!/usr/bin/env node\n// mock CLI',{mode:0o755})
+    if (process.platform === 'win32') writeFileSync(before.bin, '"%_prog%" "%dp0%\\node_modules\\@bytedance\\doubao-cli\\run.cjs" %*')
+    else symlinkSync(script, before.bin)
   })
   const installed=scan()
   assert.notEqual(installed.key,before.key)
   assert.deepEqual(actionsFor(installed), ['update','uninstall'])
   await assert.rejects(changePackage('doubao','other',installed))
-  await changePackage('doubao','update',installed,async args=>assert.equal(args.at(-1),'update'))
+  await changePackage('doubao','update',installed,async args=>{
+    if (process.platform === 'darwin') {
+      assert.equal(args[args.indexOf('--prefix')+1], root)
+      assert.equal(args.at(-1), '@bytedance/doubao-cli@latest')
+    } else assert.equal(args.at(-1),'update')
+  })
   await changePackage('doubao','uninstall',installed,async args=>{
     assert.equal(args.at(-1),before.name)
     assert.ok(args.includes('uninstall'))
+    rmSync(before.bin)
     rmSync(before.path,{recursive:true})
   })
   assert.equal(scan().action,'install')

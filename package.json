@@ -1,6 +1,6 @@
 {
   "name": "dsh-agents-hub",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "author": "tofu-zyc <tofu.zyc@foxmail.com>",
   "license": "MIT",
   "homepage": "https://github.com/tofu-zyc/dsh-agents-hub#readme",
@@ -86,6 +86,7 @@
     "exec.js",
     "mcp-stdio.js",
     "cli-manager.js",
+    "homebrew.js",
     "drivers.js",
     "bridge.js",
     "tool-view.js",

@@ -38,7 +38,8 @@ import {
 import { HubMcpServer } from './hub-mcp.js'
 import { createHubOrchestrator } from './orchestrator.js'
 import { PermissionStore } from './permissions.js'
-import { describePackage, currentJob, globalPrefix, packageInfo, startChange } from './cli-manager.js'
+import { describePackage, currentJob, globalPrefix, packageChoices, startChange } from './cli-manager.js'
+import { brewCommands } from './homebrew.js'
 import { AiBrowserManager } from './browser-engine.js'
 
 export const name = 'dsh-agents-hub'
@@ -196,9 +197,11 @@ export class CliAgentsService extends TypertRemoteService {
 
   async cliPackages() {
     const prefix = await (this.npmPrefix ??= globalPrefix())
+    const brews = brewCommands()
     const entries = await Promise.all(this.status().runtimes.map(async item => {
-      const info = packageInfo(item.id, prefix, item.resolvedPath)
-      return [item.id, await describePackage(info)]
+      const choices = packageChoices(item.id, prefix, item.resolvedPath, brews)
+      const [info, ...alternatives] = await Promise.all(choices.map(describePackage))
+      return [item.id, { ...info, alternatives }]
     }))
     return { packages: Object.fromEntries(entries), job: currentJob() }
   }
@@ -207,8 +210,8 @@ export class CliAgentsService extends TypertRemoteService {
     if (!RUNTIME_IDS.includes(runtime)) throw new Error('不支持的 CLI')
     const prefix = await (this.npmPrefix ??= globalPrefix())
     const active = resolveRuntimeCommand(runtime, this.getCommand(runtime))?.executable
-    const info = packageInfo(runtime, prefix, active)
-    if (key !== info.key) throw new Error('CLI 安装状态已改变，请重新扫描后确认。')
+    const info = packageChoices(runtime, prefix, active).find(option => option.key === key)
+    if (!info) throw new Error('CLI 安装状态已改变，请重新扫描后确认。')
     return startChange(runtime, action, info, () => this.rescanRuntimes())
   }
 
@@ -226,8 +229,8 @@ export class CliAgentsService extends TypertRemoteService {
     return this.status()
   }
 
-  rescanRuntimes() {
-    this.npmPrefix = null
+  async rescanRuntimes() {
+    await (this.npmPrefix = globalPrefix())
     this.syncRuntimes?.()
     this.invalidateQuotas()
     return this.status()
@@ -1110,7 +1113,7 @@ export async function apply(ctx, config) {
 
   // Non-blocking background pre-warm so Quota Pill is instant on first open
   setTimeout(() => {
-    void rpcService.quotas(false).catch(() => {})
+    if (!disposed) void rpcService.quotas(false).catch(() => {})
   }, 600).unref()
 
   // 2. Optional legacy Agent Presets (off by default — unified Agent+Model Picker replaces preset hopping)

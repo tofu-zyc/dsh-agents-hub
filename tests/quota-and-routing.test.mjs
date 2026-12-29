@@ -303,6 +303,10 @@ test('client.js registers UI slots and confirms CLI operations in settings', asy
   const settings = registered[7].comp()
   const props = settings.args[1]
   const snapshot = { packages: {
+    codex: { key: 'brew', actions: ['install'], name: 'codex', source: 'brew', kind: 'cask',
+      commands: { install: 'brew install --cask codex' },
+      alternatives: [{ key: 'npm', actions: ['install'], name: '@openai/codex', source: 'npm' }] },
+    pi: { key: 'custom', actions: [], source: 'external', name: 'pnpm' },
     doubao: { key: 'v1', actions: ['update', 'uninstall'], name: '@bytedance/doubao-cli', source: 'npm', updateLabel: 'doubao update' },
     qoder: { key: 'v2', actions: ['install'], name: 'Qoder CN', source: 'native' },
   } }
@@ -310,7 +314,7 @@ test('client.js registers UI slots and confirms CLI operations in settings', asy
   props.runtimeStatusStore.packages = async args => {
     if (!args) return snapshot
     requests.push(args)
-    return { key: 'op', running: true, id: args.runtime, action: args.action }
+    return { key: 'op', running: args.runtime !== 'codex', id: args.runtime, action: args.action }
   }
   const values = []
   let index
@@ -325,7 +329,7 @@ test('client.js registers UI slots and confirms CLI operations in settings', asy
     function visit(node) {
       if (Array.isArray(node)) return node.forEach(visit)
       if (!node?.args) return
-      if (node.args[0] === 'button') nodes.push(node.args)
+      if (['button', 'select', 'code'].includes(node.args[0])) nodes.push(node.args)
       node.args.slice(2).forEach(visit)
     }
     visit(settings.args[0](props))
@@ -339,6 +343,17 @@ test('client.js registers UI slots and confirms CLI operations in settings', asy
   const find = label => buttons().find(([, opts, child]) => opts?.['aria-label'] === label || child === label)
   assert.ok(find('安装 Qoder'))
   assert.ok(find('卸载 豆包'))
+  assert.equal(find('卸载 Pi'), undefined)
+  assert.equal(find('安装 Pi'), undefined)
+  assert.equal(find('Codex 安装来源')[1].value, 'brew')
+  find('安装 Codex')[1].onClick()
+  assert.ok(find('brew install --cask codex'))
+  find('Codex 安装来源')[1].onChange({ target: { value: 'npm' } })
+  assert.equal(find('确认安装'), undefined)
+  find('安装 Codex')[1].onClick()
+  assert.ok(find('npm install -g @openai/codex@latest'))
+  await find('确认安装')[1].onClick()
+  assert.deepEqual({ ...requests.pop() }, { runtime: 'codex', action: 'install', key: 'npm' })
   find('更新 豆包')[1].onClick()
   assert.equal(requests.length, 0)
   find('取消')[1].onClick()

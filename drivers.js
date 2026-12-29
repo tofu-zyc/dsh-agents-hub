@@ -16,12 +16,11 @@
  * @module dsh-plugin-cli-agents/drivers
  */
 import { randomUUID } from 'node:crypto'
-import { spawn } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, parse } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { killProcessTree, resolveSpawnTarget, runJsonLinesProcess, runQuickCommand } from './exec.js'
+import { killProcessTree, resolveSpawnTarget, runJsonLinesProcess, runQuickCommand, spawnCli } from './exec.js'
 import { globalCommand } from './cli-manager.js'
 import { resolveRuntimePermission } from './permissions.js'
 
@@ -237,7 +236,10 @@ export function resolveRuntimeCommand(runtime, configuredCommand) {
     if (runtime === 'kimi') candidates.push(join(home, '.kimi-code', 'bin', 'kimi.exe'))
     if (runtime === 'pi') candidates.push(join(home, '.pi', 'agent', 'bin', 'pi.cmd'))
   }
-  if (runtime === 'agy') {
+  if (runtime === 'codex' && isMac) {
+    candidates.push('/Applications/Codex.app/Contents/Resources/codex',
+      join(home, 'Applications', 'Codex.app', 'Contents', 'Resources', 'codex'))
+  } else if (runtime === 'agy') {
     candidates.push('agy')
     if (isWin && process.env.LOCALAPPDATA) candidates.push(join(process.env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe'))
     if (isMac) {
@@ -1155,7 +1157,7 @@ export function runKimiStreamTurn(options) {
       return
     }
 
-    const child = spawn(target.command, [...target.prefixArgs, ...acpArgs], {
+    const child = spawnCli(target.command, [...target.prefixArgs, ...acpArgs], {
       cwd,
       env,
       shell: target.shell,
@@ -2144,7 +2146,7 @@ export async function runPiRpcTurn({
       return
     }
 
-    const child = spawn(target.command, args, {
+    const child = spawnCli(target.command, args, {
       cwd,
       env: spawnEnv,
       shell: target.shell,
@@ -2549,7 +2551,7 @@ export function runCodexAppServerTurn(options) {
     }
     spawnArgs.push('app-server', '--stdio')
 
-    const child = spawn(target.command, spawnArgs, {
+    const child = spawnCli(target.command, spawnArgs, {
       cwd,
       env: childEnv,
       shell: target.shell,
@@ -3477,7 +3479,7 @@ export async function runCliTurn(options) {
 
     case 'minimax': {
       const resolved = resolveRuntimeCommand('minimax', command)
-      if (!resolved) throw new Error('MiniMax Code CLI (mcode) 未安装。请先运行 npm i -g @minimax-ai/code。')
+      if (!resolved) throw new Error('MiniMax Code CLI (mcode) 未找到，请在「Agent 管理」中安装或配置路径。')
       const overlayPath = buildMinimaxConfigOverlay(options.minimaxAdvisor)
       const acpArgs = overlayPath ? ['acp', '--config', overlayPath] : ['acp']
       try {
@@ -3800,7 +3802,7 @@ export function queryCodexAppServerModels(command, { timeoutMs = 6000, env = pro
   return new Promise((resolvePromise) => {
     let settled = false
     let buffer = ''
-    const child = spawn(target.command, [...target.prefixArgs, 'app-server'], {
+    const child = spawnCli(target.command, [...target.prefixArgs, 'app-server'], {
       env,
       shell: target.shell,
       detached: process.platform !== 'win32',
@@ -4463,7 +4465,7 @@ async function queryAcpSessionModels(resolved, acpArgs = ['acp'], { timeoutMs = 
       resolve(list)
     }
 
-    const child = spawn(resolved.command, [...resolved.prefixArgs, ...acpArgs], {
+    const child = spawnCli(resolved.command, [...resolved.prefixArgs, ...acpArgs], {
       cwd: process.cwd(),
       shell: resolved.shell,
       detached: process.platform !== 'win32',
@@ -4778,7 +4780,7 @@ async function queryZcodeAppServerModels(resolved, { timeoutMs = 10000 } = {}) {
       resolve(list)
     }
 
-    const child = spawn(resolved.command, [...resolved.prefixArgs, 'app-server'], {
+    const child = spawnCli(resolved.command, [...resolved.prefixArgs, 'app-server'], {
       cwd: process.cwd(),
       shell: resolved.shell,
       detached: process.platform !== 'win32',
@@ -4953,7 +4955,7 @@ export async function runZcodeAppServerTurn({
       return
     }
 
-    const child = spawn(resolved.command, [...resolved.prefixArgs, 'app-server'], {
+    const child = spawnCli(resolved.command, [...resolved.prefixArgs, 'app-server'], {
       cwd,
       env: process.env,
       shell: resolved.shell,

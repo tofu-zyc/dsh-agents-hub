@@ -28,28 +28,50 @@ function isRunnableFile(filePath) {
  * Return standard Unix user/Homebrew/runtime bin directories as fallback when
  * GUI-launched DSH on macOS/Linux inherits a minimal PATH.
  */
-function extraUnixSearchDirs() {
+function extraUnixSearchDirs(env) {
   if (IS_WIN) return []
   const home = homedir()
   const dirs = [
+    ...[env.NVM_BIN, env.PNPM_HOME].filter(dir => dir && isAbsolute(dir)),
     dirname(process.execPath),
     join(home, '.local', 'bin'),
     join(home, '.bun', 'bin'),
     join(home, '.opencode', 'bin'),
     join(home, '.kimi-code', 'bin'),
+    join(home, '.minimax-code', 'bin'),
     join(home, '.pi', 'agent', 'bin'),
     join(home, '.npm-global', 'bin'),
+    join(home, '.volta', 'bin'),
+    join(home, '.nvm', 'current', 'bin'),
+    join(home, '.local', 'share', 'fnm', 'aliases', 'default', 'bin'),
+    join(home, '.local', 'share', 'mise', 'shims'),
     join(home, '.pnpm'),
     join(home, '.cargo', 'bin'),
+    ...(env.HOMEBREW_PREFIX && isAbsolute(env.HOMEBREW_PREFIX) ? [join(env.HOMEBREW_PREFIX, 'bin')] : []),
     '/opt/homebrew/bin',
     '/usr/local/bin',
   ]
   if (process.platform === 'darwin') {
-    dirs.push(join(home, 'Library', 'pnpm'))
+    dirs.push(join(home, 'Library', 'pnpm'), join(home, 'Library', 'pnpm', 'bin'),
+      join(home, 'Library', 'Application Support', 'fnm', 'aliases', 'default', 'bin'))
   } else {
     dirs.push(join(home, '.local', 'share', 'pnpm'))
   }
   return dirs
+}
+
+function commandSearchDirs(env) {
+  const path = env.PATH ?? env.Path ?? (IS_WIN ? '' : '/usr/bin:/bin')
+  return [...new Set([...path.split(delimiter), ...extraUnixSearchDirs(env)].filter(Boolean))]
+}
+
+// An absolute path to npm or a CLI is insufficient for a #!/usr/bin/env node
+// launcher. Give only child processes the same fallback PATH as discovery.
+export function spawnCli(command, args, options = {}) {
+  if (IS_WIN) return spawn(command, args, options)
+  const env = options.env ?? process.env
+  const PATH = commandSearchDirs(env).join(delimiter)
+  return spawn(command, args, { ...options, env: { ...env, PATH } })
 }
 
 /**
@@ -136,15 +158,7 @@ export function findExecutable(command, env = process.env) {
     return null
   }
 
-  const pathVar = env.PATH ?? env.Path ?? ''
-  const seenDirs = new Set()
-  const dirs = []
-  for (const d of [...pathVar.split(delimiter), ...extraUnixSearchDirs()]) {
-    if (d && !seenDirs.has(d)) {
-      seenDirs.add(d)
-      dirs.push(d)
-    }
-  }
+  const dirs = commandSearchDirs(env)
   const hasExt = extname(trimmed).length > 0
 
   for (const dir of dirs) {
@@ -247,7 +261,7 @@ export function runQuickCommand(command, args, options = {}) {
   return new Promise((resolvePromise) => {
     let stdout = ''
     let settled = false
-    const child = spawn(target.command, [...target.prefixArgs, ...args], {
+    const child = spawnCli(target.command, [...target.prefixArgs, ...args], {
       cwd,
       env,
       shell: target.shell,
@@ -321,7 +335,7 @@ export function runJsonLinesProcess(options) {
       return
     }
 
-    const child = spawn(target.command, [...target.prefixArgs, ...args], {
+    const child = spawnCli(target.command, [...target.prefixArgs, ...args], {
       cwd,
       env,
       shell: target.shell,

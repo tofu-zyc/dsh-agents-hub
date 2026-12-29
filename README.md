@@ -26,26 +26,31 @@
 
 ---
 
-## CLI 安装与管理（0.4.0）
+## CLI 安装与管理（0.7.0）
 
-在 **设置 → Agent 管理** 查看生效的命令路径、安装来源和版本。每行的开关仅控制接入。点击安装、更新或卸载后，核对目标路径与命令，再确认执行。任务在运行 DSH 的主机上执行，使用该进程的用户权限。全局安装可能影响同一主机上的其他应用，请先结束对应的 CLI 任务。操作完成后列表自动刷新，也可手动扫描。
+在 **设置 → Agent 管理** 查看生效路径、安装来源和版本。操作在运行 DSH 的主机上执行。每行的开关只控制接入，安装、更新和卸载都需要单独确认。请先结束对应 CLI 的任务，再核对命令和目标路径。操作完成后列表会自动刷新。
 
-| Agent | 新安装来源 | 更新方式 |
+在装有 Homebrew 的 Mac 上，尚未安装的 CLI 如果有多个可选来源，会显示安装来源下拉框，默认选中 Homebrew。已安装的 CLI 沿用当前生效的来源。例如，从 Homebrew 安装的 Codex 会显示 `brew upgrade --cask codex`，独立版 Antigravity 会显示 `agy update`。如果同一命令有多个副本，可以通过「配置路径」指定目标，再检查来源。
+
+| Agent | macOS Homebrew 安装项 | 其他新安装来源 |
 | --- | --- | --- |
-| [Codex](https://developers.openai.com/codex/cli/) | `@openai/codex` | `codex update` |
-| [Kimi](https://www.kimi.com/code/docs/kimi-code-cli/guides/getting-started.html) | `@moonshot-ai/kimi-code` | `kimi upgrade --yes` |
-| [Pi](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/cli.md) | `@earendil-works/pi-coding-agent` | `pi update self --no-approve`，仅更新 Pi |
-| [Antigravity](https://antigravity.google/docs/cli/reference/) | Google 发布的独立程序 | `agy update` |
-| [CodeBuddy](https://www.codebuddy.cn/docs/cli/installation) | `@tencent-ai/codebuddy-code` | `codebuddy update` |
-| [MiniMax Code](https://github.com/MiniMax-AI/minimax-code) | `@minimax-ai/code` | `mcode update` |
-| [Qoder CN](https://docs.qoder.cn/cli/installation) | 官方独立版 | `qoderclicn update`，旧版 npm 安装按原包更新 |
-| [ZCode](https://github.com/kingsword09/zcode-cli) | **第三方** `zcode-app-cli`，需确认 | `npm install -g zcode-app-cli@latest` |
-| [Claude Code](https://code.claude.com/docs/en/setup) | `@anthropic-ai/claude-code` | `claude update` |
-| [OpenCode](https://opencode.ai/docs/) | `@opencode/cli` | `opencode upgrade`，npm 版指定 `--method npm` |
-| [豆包](https://www.npmjs.com/package/@bytedance/doubao-cli) | `@bytedance/doubao-cli` | `doubao update` |
+| [Codex](https://developers.openai.com/codex/cli/) | [Cask · codex](https://formulae.brew.sh/cask/codex) | `@openai/codex` |
+| [Kimi](https://www.kimi.com/code/docs/kimi-code-cli/guides/getting-started.html) | [Formula · kimi-code](https://formulae.brew.sh/formula/kimi-code) | `@moonshot-ai/kimi-code` |
+| [Pi](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/cli.md) | [Formula · pi-coding-agent](https://formulae.brew.sh/formula/pi-coding-agent) | `@earendil-works/pi-coding-agent` |
+| [Antigravity](https://antigravity.google/docs/cli/reference/) | [Cask · antigravity-cli](https://formulae.brew.sh/cask/antigravity-cli) | Google 官方独立版 |
+| [WorkBuddy / CodeBuddy](https://www.codebuddy.cn/docs/cli/installation) | Formula · `tencent-codebuddy/tap/codebuddy-code` | `@tencent-ai/codebuddy-code` |
+| [MiniMax Code](https://github.com/MiniMax-AI/minimax-code) | — | `@minimax-ai/code` |
+| [Qoder CN](https://docs.qoder.cn/cli/installation) | — | 官方独立版 |
+| [ZCode](https://github.com/kingsword09/zcode-cli) | — | **第三方** `zcode-app-cli` |
+| [Claude Code](https://code.claude.com/docs/en/setup) | [Cask · claude-code](https://formulae.brew.sh/cask/claude-code) | `@anthropic-ai/claude-code` |
+| [OpenCode](https://opencode.ai/docs/) | [Formula · opencode](https://formulae.brew.sh/formula/opencode) | `@opencode/cli` |
+| [豆包](https://www.npmjs.com/package/@bytedance/doubao-cli) | [Cask · doubao-cli](https://formulae.brew.sh/cask/doubao-cli) | `@bytedance/doubao-cli` |
 
-- npm 包在检测到的全局目录中安装和卸载。独立版按受支持的标准安装路径管理，卸载保留账号、配置和会话，部分 CLI 会留下版本缓存、启动脚本或 PATH 项。自定义路径、应用内置版和包管理器链接不会作为任意删除目标。若页面显示“当前使用其他来源”，请核对管理目标和生效路径。
-- Qoder 优先使用独立中国版，也可指定国际版 `qodercli`。不再调用桌面应用的私有 worker。Antigravity 和 Qoder CN 安装时从厂商发布清单下载并校验，Qoder CN 解压需要系统 tar。
+- **Homebrew** 识别时核对实际命令指向、安装记录和 tap，支持 Apple Silicon 的 `/opt/homebrew` 和 Intel 的 `/usr/local`。更新、卸载分别调用对应的 `brew upgrade` 和 `brew uninstall`，保留 Formula 或 Cask 类型。已有的 `claude-code@latest`、旧版 `kimi-cli` 和支持的 OpenCode tap 保留原包名。
+- **npm** 在检测到的全局目录中安装和卸载。macOS 的 npm 版更新也固定使用原包和前缀。桌面或 SSH 启动时，Hub 会为子进程补充常用的 Node.js 和 CLI 路径，保留原有 PATH 顺序，无需修改 shell 启动脚本。
+- **独立版** 按标准安装目录识别，使用各 CLI 自带的更新命令。支持检测 Codex、Kimi、Pi、Antigravity、CodeBuddy、MiniMax Code、Qoder、Claude Code 和 OpenCode 的常见独立安装。卸载保留账号、配置和会话，部分 CLI 只移除主命令，保留版本缓存、其他组件和 PATH 项。
+- **其他来源** 包括应用内置 CLI、pnpm、Bun、uv、pipx 等。无法核实管理目标时只显示来源提示，仍可接入。请用原来的安装方式维护，再点击「扫描并刷新」。
+- Qoder 优先使用独立中国版，也可指定国际版 `qodercli`，不调用桌面应用的私有 worker。Antigravity 和 Qoder CN 的独立版从厂商发布清单下载并校验，压缩包使用系统 tar 提取指定程序。
 - 首次使用豆包请在同一主机的终端执行 `doubao login`，然后重新扫描。Hub 使用 `doubao acp serve`，通过本地 stdio 转接共享 MCP 工具。账号可用模型及推理强度来自 `doubao model list --json`。额度卡仅显示登录状态。
 - 更新使用非交互方式。若厂商要求退出正在运行的实例或在终端确认，请先处理提示后重新扫描。管理入口仅接受预设目标，不允许从页面传入任意命令。
 
