@@ -918,7 +918,7 @@ export async function executeCliTurnOnAgent({
         // `unavailable` (headless / Schedule / `/goal` with no interactive UI):
         // respect DSH permission preset cleanly instead of hanging or crashing.
         if (dshPermissions.preset === 'danger-full-access') return 'allow'
-        if (dshPermissions.preset === 'workspace-write' && !dshPermissions.planActive && runtimeConfig?.autoApprove !== false) {
+        if ((dshPermissions.preset === 'workspace-write' || dshPermissions.preset === 'auto') && !dshPermissions.planActive && runtimeConfig?.autoApprove !== false) {
           return 'allow'
         }
         return 'reject'
@@ -929,7 +929,7 @@ export async function executeCliTurnOnAgent({
       }
     }
     if (dshPermissions.preset === 'danger-full-access') return 'allow'
-    if (dshPermissions.preset === 'workspace-write' && !dshPermissions.planActive && runtimeConfig?.autoApprove !== false) {
+    if ((dshPermissions.preset === 'workspace-write' || dshPermissions.preset === 'auto') && !dshPermissions.planActive && runtimeConfig?.autoApprove !== false) {
       return 'allow'
     }
     return 'reject'

@@ -1205,15 +1205,22 @@ export async function apply(ctx, config) {
   //      old agent's `agent/disposed` deletes the new agent's interceptor!
   let disposeGlobalPreStep = null
   const ensureOutermostPreStep = () => {
-    if (disposed) return
+    if (disposed || ctx.fiber?.isLive === false) return
     if (disposeGlobalPreStep) {
       try { disposeGlobalPreStep() } catch { /* ignore */ }
       disposeGlobalPreStep = null
     }
-    disposeGlobalPreStep = ctx.on('agent/pre-step', (ev, next) => handleCliPreStep(ev, next), {
-      prepend: true,
-      global: true,
-    })
+    try {
+      disposeGlobalPreStep = ctx.on('agent/pre-step', (ev, next) => handleCliPreStep(ev, next), {
+        prepend: true,
+        global: true,
+      })
+    } catch (err) {
+      // Cordis 4.3+ (DSH 0.4.1-alpha.1+) throws FiberError('NOT_LIVE' / 'DISPOSED')
+      // if a queued callback races with plugin unloading.
+      if (err?.code === 'NOT_LIVE' || err?.code === 'DISPOSED') return
+      throw err
+    }
   }
 
   ctx.effect(() => () => {

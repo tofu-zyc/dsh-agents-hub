@@ -228,6 +228,7 @@ test('client.js registers UI slots and confirms CLI operations in settings', asy
     'conversation.input.model',
     'conversation.input.permission',
     'conversation.session.header.actions',
+    'conversation.input.left',
     'conversation.hero.options',
     'conversation.composer.dock',
     'conversation.composer.dock',
@@ -272,12 +273,15 @@ test('client.js registers UI slots and confirms CLI operations in settings', asy
   assert.equal(registered[2].opts.priority, -10)
   assert.equal(registered[3].opts.id, 'agent-preset')
   assert.equal(registered[3].opts.priority, -10)
-  assert.equal(registered[4].opts.id, 'cli-agents-quota-hero')
-  assert.equal(registered[5].opts.id, 'cli-agents-quota')
-  assert.equal(registered[6].opts.id, 'cli-agents-cost')
-  assert.equal(registered[7].opts.id, 'cli-agents-quotas')
+  assert.equal(registered[4].opts.id, 'agent-preset')
+  assert.equal(registered[4].opts.priority, -10)
+  assert.equal(registered[4].comp(), null)
+  assert.equal(registered[5].opts.id, 'cli-agents-quota-hero')
+  assert.equal(registered[6].opts.id, 'cli-agents-quota')
+  assert.equal(registered[7].opts.id, 'cli-agents-cost')
   assert.equal(registered[8].opts.id, 'cli-agents-quotas')
-  assert.equal(registered[9].opts.id, 'cli-agents-row-icon')
+  assert.equal(registered[9].opts.id, 'cli-agents-quotas')
+  assert.equal(registered[10].opts.id, 'cli-agents-row-icon')
 
   // Verify hero OrcaAgentSwitcher handles sessionId=undefined (directory=null) with stable getSnapshot
   const heroEntry = registered[0]
@@ -300,7 +304,7 @@ test('client.js registers UI slots and confirms CLI operations in settings', asy
   }
 
   // Render the real settings component with the same mock stores as the other slots.
-  const settings = registered[7].comp()
+  const settings = registered[8].comp()
   const props = settings.args[1]
   const snapshot = { packages: {
     codex: { key: 'brew', actions: ['install'], name: 'codex', source: 'brew', kind: 'cask',
@@ -1075,4 +1079,253 @@ test('AgentScopedModelPicker exposes Agent Teams switch in popover with native c
   assert.deepEqual(calls[1], { method: 'cliAgents/setModelOption', sessionId: 's1', runtime: 'agy', model: 'p', value: 'e', effort: 'high' })
 
   for (const d of disposers) if (typeof d === 'function') d()
+})
+
+test('client.js aligns with DSH 0.4.1-alpha.1 session-modes (ptc default, chatEnabled filtering, selectable header) and auto permission fallback', async () => {
+  const clientSrc = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  const stateSlots = []
+  let hookIdx = 0
+  const ReactMock = {
+    Fragment: Symbol.for('react.fragment'),
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useState: (init) => {
+      const i = hookIdx++
+      if (!(i in stateSlots)) stateSlots[i] = typeof init === 'function' ? init() : init
+      return [stateSlots[i], (v) => { stateSlots[i] = typeof v === 'function' ? v(stateSlots[i]) : v }]
+    },
+    useEffect: () => {},
+    useLayoutEffect: () => {},
+    useRef: (init) => ({ current: init }),
+    useMemo: (fn) => fn(),
+    useCallback: (fn) => fn,
+    useSyncExternalStore: (_sub, get) => get(),
+  }
+  const collectText = (node) => {
+    if (node == null || typeof node === 'boolean') return ''
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (Array.isArray(node)) return node.map(collectText).join(' ')
+    if (node && typeof node === 'object') {
+      return [collectText(node.children), collectText(node.props?.children)].filter(Boolean).join(' ')
+    }
+    return ''
+  }
+
+  let factory = null
+  const vmCtx = {
+    window: {
+      __ModuleLoader__: { load: (def) => { factory = def.factory } },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      innerWidth: 1280,
+      innerHeight: 800,
+    },
+    document: {
+      createElement: () => ({ dataset: {}, textContent: '', remove: () => {} }),
+      head: { appendChild: () => {} },
+      body: {},
+      visibilityState: 'visible',
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 2,
+    clearInterval: () => {},
+    console,
+  }
+  vm.runInNewContext(clientSrc, vmCtx)
+  const plugin = factory((id) => {
+    if (id === 'react') return ReactMock
+    if (id === 'react-dom') return { createPortal: (node) => node }
+    throw new Error(`Unexpected require: ${id}`)
+  })
+
+  let chatFormSnap = { status: 'ready', value: {} }
+  const registered = []
+  const disposers = []
+  const mockCtx = {
+    get: (key) => {
+      if (key === 'remote:agentPresets') {
+        return {
+          list: async () => ({
+            ok: true,
+            value: {
+              presets: [
+                { id: 'ptc', order: 1, isDefault: true },
+                { id: 'chat', order: 2, isDefault: false },
+              ],
+              unavailable: {
+                standard: { id: 'standard', order: 3 },
+                cordis: { id: 'standard', order: 3 },
+              },
+            },
+          }),
+          select: async () => ({ ok: true }),
+        }
+      }
+      if (key === 'configForms') {
+        return {
+          get: (ns) => (ns === 'ui-agent-preset'
+            ? { getSnapshot: () => chatFormSnap, subscribe: () => () => {} }
+            : undefined),
+        }
+      }
+      return undefined
+    },
+    slots: {
+      inject: (_name, fn) => fn(),
+      register: (opts, comp) => { registered.push({ opts, comp }); return () => {} },
+    },
+    sessions: {
+      list: { getSnapshot: () => ({ byId: {} }), subscribe: () => () => {} },
+      subagentAddress: () => undefined,
+    },
+    modelDirectories: {
+      directoryFor: () => ({
+        store: {
+          getSnapshot: () => ({
+            status: 'ready',
+            groups: [{ id: 'lab', models: [{ id: 'deepseek-v4.1-flash', name: 'DeepSeek' }] }],
+            current: { provider: 'lab', model: 'deepseek-v4.1-flash' },
+            pending: null,
+            error: null,
+          }),
+          subscribe: () => () => {},
+        },
+        load: async () => {},
+        select: async () => ({ ok: true }),
+      }),
+    },
+    connection: { rpc: { call: async () => ({ ok: true, value: {} }) } },
+    effect: (fn) => disposers.push(fn()),
+    on: () => () => {},
+    inject: (_deps, fn) => fn(mockCtx),
+  }
+
+  plugin.apply(mockCtx)
+
+  const heroEntry = registered.find(r => r.opts.name === 'conversation.hero.agentPreset')
+  const headerEntry = registered.find(r => r.opts.name === 'conversation.session.header.actions')
+  const permEntry = registered.find(r => r.opts.name === 'conversation.input.permission')
+
+  const heroInj = heroEntry.opts.inject('s1')
+  await heroInj.presetStore.load()
+  assert.equal(heroInj.presetStore.getSnapshot().defaultId, 'ptc')
+  assert.deepEqual(heroInj.presetStore.getSnapshot().unavailable.standard, { id: 'standard', order: 3 })
+
+  // 1. Default 0.4.1-alpha.1 (chatEnabled unset on ready ui-agent-preset form):
+  //    hero label is "DSH · 智能体模式", and hidden built-in `chat` is excluded from menu.
+  stateSlots.length = 0
+  stateSlots[0] = true // open = true
+  hookIdx = 0
+  const heroWrapper = heroEntry.comp({ ...heroInj, sessionId: 's1', useProjection: () => undefined })
+  const heroTree = heroWrapper.type(heroWrapper.props)
+  const heroText = collectText(heroTree)
+  assert.match(heroText, /DSH · 智能体模式/)
+  assert.doesNotMatch(heroText, /聊天模式/)
+
+  // 2. When chatEnabled === true, built-in `chat` appears as "聊天模式"
+  chatFormSnap = { status: 'ready', value: { chatEnabled: true } }
+  hookIdx = 0
+  const heroTreeWithChat = heroWrapper.type(heroWrapper.props)
+  assert.match(collectText(heroTreeWithChat), /聊天模式/)
+
+  // 3. On older runtimes where `ui-agent-preset` form is absent (status !== 'ready'), `chat` stays visible
+  chatFormSnap = { status: 'unavailable', value: undefined }
+  hookIdx = 0
+  const heroTreeLegacy = heroWrapper.type(heroWrapper.props)
+  assert.match(collectText(heroTreeLegacy), /聊天模式/)
+
+  // 4. Switchable non-blank header (`agentPresetSelectable === true`) offers preset choices in header menu
+  chatFormSnap = { status: 'ready', value: { chatEnabled: true } }
+  const headerInj = headerEntry.opts.inject('s2')
+  stateSlots.length = 0
+  stateSlots[0] = true // open = true
+  hookIdx = 0
+  const headerWrapper = headerEntry.comp({
+    ...headerInj,
+    sessionId: 's2',
+    useProjection: (key) => (key === 'agentPresetSelectable' ? true : (key === 'agentPreset' ? 'ptc' : undefined)),
+  })
+  const headerTree = headerWrapper.type(headerWrapper.props)
+  const headerMenuText = collectText(headerTree)
+  assert.match(headerMenuText, /DSH 原生模式/)
+  assert.match(headerMenuText, /智能体模式/)
+  assert.match(headerMenuText, /聊天模式/)
+
+  // 5. Permission picker fallback label for DSH 0.4.1 `auto` mode before catalog loads
+  stateSlots.length = 0
+  hookIdx = 0
+  const permInj = permEntry.opts.inject('s1')
+  const permWrapper = permEntry.comp({
+    ...permInj,
+    sessionId: 's1',
+    locked: false,
+    useProjection: (key) => (key === 'permissions' ? { currentValue: 'auto' } : null),
+  })
+  const permTree = permWrapper.type(permWrapper.props)
+  assert.match(collectText(permTree), /自动审查/)
+
+  for (const d of disposers) if (typeof d === 'function') d()
+})
+
+test('index.js ensureOutermostPreStep guards against Cordis 4.3 FiberError(NOT_LIVE) during unloading race', async () => {
+  const { apply } = await import('../index.js')
+  const listeners = new Map()
+  const effects = []
+  let throwNotLive = false
+  const fakeFiber = { isLive: true }
+  const fakeSession = { id: 'sess-race', header: { cwd: process.cwd() }, snapshotEvents: () => [] }
+  const fakeAgent = { id: 'sess-race', session: fakeSession, model: { current: () => null, select: () => {} } }
+
+  const reflect = { provide() {}, get() { return undefined } }
+  const mockCtx = {
+    fiber: fakeFiber,
+    root: { provide() {}, reflect },
+    reflect,
+    provide() {},
+    logger: { info() {}, warn() {}, error() {} },
+    agents: { values: () => [], get: (id) => (id === 'sess-race' ? fakeAgent : undefined) },
+    llm: { registerAdapter: () => () => {} },
+    sessionProjections: { register: async () => ({ stateOf: () => ({ sessions: {}, activeRuntime: null }) }) },
+    get: () => undefined,
+    inject: () => {},
+    effect: (fn) => { effects.push(fn()) },
+    on: (name, fn) => {
+      if (throwNotLive) {
+        const err = new Error('fiber is not live')
+        err.code = 'NOT_LIVE'
+        throw err
+      }
+      if (!listeners.has(name)) listeners.set(name, [])
+      listeners.get(name).push(fn)
+      return () => {}
+    },
+  }
+
+  await apply(mockCtx, {
+    codex: { enabled: false }, kimi: { enabled: false }, pi: { enabled: false }, agy: { enabled: false },
+    workbuddy: { enabled: false }, minimax: { enabled: false }, qoder: { enabled: false }, zcode: { enabled: false },
+    claude: { enabled: false }, doubao: { enabled: false }, opencode: { enabled: false },
+  })
+
+  // Case 1: Fiber becomes non-live before queued setImmediate fires
+  const sessionEventHandlers = listeners.get('session/event') ?? []
+  assert.ok(sessionEventHandlers.length > 0)
+  fakeFiber.isLive = false
+  assert.doesNotThrow(() => {
+    for (const h of sessionEventHandlers) h(fakeSession, { type: 'agent-preset/selected' })
+  })
+  await new Promise(resolve => setImmediate(resolve))
+
+  // Case 2: Fiber throws NOT_LIVE synchronously during ctx.on()
+  fakeFiber.isLive = true
+  throwNotLive = true
+  assert.doesNotThrow(() => {
+    for (const h of sessionEventHandlers) h(fakeSession, { type: 'agent-preset/selected' })
+  })
+  await new Promise(resolve => setImmediate(resolve))
+
+  for (const cleanup of effects) if (typeof cleanup === 'function') cleanup()
 })
