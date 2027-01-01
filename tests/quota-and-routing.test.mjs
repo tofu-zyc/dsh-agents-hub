@@ -393,6 +393,10 @@ test('resolveModelPricing & estimateUsageUsd compute API-equivalent USD accurate
     inputPerM: 0.66, cacheReadPerM: 0.022, cacheWritePerM: 0, outputPerM: 1.98,
   })
 
+  assert.equal(resolveModelPricing('cli-codex', 'dsh:lab/vendor%2Fm',
+    [{ model: 'lab/vendor/m', inputPerM: 7 }]).inputPerM, 7)
+  assert.equal(resolveModelPricing('cli-codex', 'dsh:lab/default'), null)
+
   // WorkBuddy free vs paid hy4.1-flash
   assert.equal(resolveModelPricing('cli-workbuddy', 'hy4.1-flash').inputPerM, 0)
   assert.ok(resolveModelPricing('cli-workbuddy', 'hy4.1-flash-paid').inputPerM > 0)
@@ -862,6 +866,10 @@ test('AgentScopedModelPicker renders conversation.input.model.teamIcon when agen
     assert.match(render('cli-codex'), /Codex/)
     assert.match(render('cli-agy'), /Antigravity/)
     assert.equal(render('lab'), 'DSH 余额')
+    dirSnapshot = { ...dirSnapshot, current: { provider: 'cli-codex', model: 'dsh:lab/model' } }
+    const pill = collectNodes(wrapper.type(wrapper.props))
+    assert.equal(pill.find(n => n.props?.className === 'ca-dock-text').children[0], 'DSH · lab')
+    assert.equal(pill.some(n => n.props?.title?.includes('订阅额度')), false)
   }
 
   for (const d of disposers) if (typeof d === 'function') d()
@@ -1077,6 +1085,70 @@ test('AgentScopedModelPicker exposes Agent Teams switch in popover with native c
   assert.equal(executor.props['aria-label'], 'Hub 执行者')
   executor.props.onChange({ target: { value: 'e' } })
   assert.deepEqual(calls[1], { method: 'cliAgents/setModelOption', sessionId: 's1', runtime: 'agy', model: 'p', value: 'e', effort: 'high' })
+
+  // Browse providers without selecting a model until the user chooses a row.
+  const local = { id: 'default', name: 'Local' }
+  const remote = { id: 'dsh:lab/v4', name: 'DeepSeek V4', reasoning: { defaultEffort: 'off', efforts: [{ id: 'off' }, { id: 'max' }] } }
+  const other = { id: 'dsh:other/v4', name: 'DeepSeek V4' }
+  const catalog = {
+    status: 'ready', pending: null, current: { provider: 'cli-codex', model: 'default' },
+    groups: [
+      { id: 'lab', name: 'Laboratory', models: [{ id: 'v4', name: 'V4' }] },
+      { id: 'cli-codex', models: [local, remote, other] },
+      { id: 'cli-pi', models: [local, remote, other] },
+    ],
+  }
+  const directory = { getSnapshot: () => catalog, subscribe: () => () => {} }
+  const picked = []
+  const select = async value => { picked.push({ ...value }); catalog.current = value; return { ok: true } }
+  const states = []
+  ReactMock.useState = initial => {
+    const i = hookIdx++
+    if (!(i in states)) states[i] = initial
+    return [states[i], v => { states[i] = v }]
+  }
+  function renderPicker() {
+    hookIdx = 0
+    return collectNodes(modelEntry.comp({ ...injRoot, directory, select, locked: false, useProjection: () => null }))
+  }
+  const click = (nodes, name) => nodes.find(n => n.type === 'button' && n.children.includes(name)).props.onClick()
+  const rows = nodes => nodes.filter(n => n.props?.role === 'option')
+  renderPicker().find(n => n.props?.['aria-haspopup'] === 'dialog').props.onClick()
+  assert.equal(rows(renderPicker()).length, 1)
+  click(renderPicker(), 'DSH 模型')
+  assert.equal(rows(renderPicker()).length, 2)
+  const filter = renderPicker().find(n => n.props?.['aria-label'] === 'DSH 供应商')
+  filter.props.onChange({ target: { value: 'lab' } })
+  assert.equal(rows(renderPicker()).length, 1)
+  assert.equal(picked.length, 0)
+  rows(renderPicker())[0].props.onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(picked[0], { provider: 'cli-codex', model: 'dsh:lab/v4', reasoningEffort: 'off' })
+  assert.match(renderPicker().find(n => n.props?.['aria-haspopup'] === 'dialog').props.title, /DSH \/ lab/)
+  renderPicker().find(n => n.props?.['aria-haspopup'] === 'dialog').props.onClick()
+  assert.ok(rows(renderPicker())[0].props['aria-selected'])
+  click(renderPicker(), 'CLI 原生')
+  rows(renderPicker())[0].props.onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(picked[1], { provider: 'cli-codex', model: 'default' })
+
+  // Switching CLI frameworks keeps the same explicitly selected DSH backend.
+  catalog.current = picked[0]
+  states.length = 0
+  const hero = registered.find(r => r.opts.name === 'conversation.hero.agentPreset')
+  const node = hero.comp({ ...hero.opts.inject('s1'), directory, selectModel: select, useProjection: () => null })
+  const renderMenu = () => { hookIdx = 0; return collectNodes(node.type(node.props)) }
+  renderMenu().find(n => n.props?.['aria-haspopup'] === 'menu').props.onClick()
+  const piRow = () => renderMenu().find(n => n.props?.key === 'pi')
+  piRow().props.onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(picked[2], { ...picked[0], provider: 'cli-pi' })
+  catalog.current = picked[0]
+  catalog.groups[2].models = [local]
+  renderMenu().find(n => n.props?.['aria-haspopup'] === 'menu').props.onClick()
+  piRow().props.onClick()
+  assert.equal(picked.length, 3)
+  assert.ok(renderMenu().some(n => n.props?.role === 'alert'))
 
   for (const d of disposers) if (typeof d === 'function') d()
 })

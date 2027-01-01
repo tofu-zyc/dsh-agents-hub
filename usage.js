@@ -11,6 +11,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { parseRoute } from './model-routes.js'
 
 export const USAGE_PROJECTION_KEY = 'cliAgentsUsage'
 export const CREDITS_RECORD_TYPE = 'plugin:cli-agents/credits'
@@ -112,8 +113,15 @@ export function agentKeyFromProvider(provider) {
  * @param {readonly any[]} [customPricing]
  */
 export function resolveModelPricing(provider, model, customPricing = []) {
-  const m = typeof model === 'string' ? model.trim() : ''
-  const p = typeof provider === 'string' ? provider.trim() : ''
+  let m = typeof model === 'string' ? model.trim() : ''
+  let p = typeof provider === 'string' ? provider.trim() : ''
+  if (p.startsWith('cli-') && m.startsWith('dsh:')) {
+    try {
+      const route = parseRoute(m, agentKeyFromProvider(p))
+      m = route.model
+      p = route.provider
+    } catch { return null }
+  }
 
   // 1. User-configured overrides first (exact model or `provider/model`)
   if (Array.isArray(customPricing)) {

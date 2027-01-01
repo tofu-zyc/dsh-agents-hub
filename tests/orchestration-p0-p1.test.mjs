@@ -264,7 +264,7 @@ test('createHubOrchestrator spawns native DSH live subagents (sync, async, wait,
   const ctx = {
     config: { bridgeDshTools: true },
     agents: new Map([[parentAgent.id, parentAgent]]),
-    llm: { listModels: async () => [{ provider: 'lab', id: 'deepseek-v4.1-flash', name: 'DeepSeek' }] },
+    llm: { listProviders: () => [{ id: 'lab' }], listModels: async () => [{ provider: 'lab', id: 'deepseek-v4.1-flash', name: 'DeepSeek' }] },
     get: (key) => {
       if (key === 'subagents') return mockSubagents
       if (key === 'tools') return mockTools
@@ -293,6 +293,9 @@ test('createHubOrchestrator spawns native DSH live subagents (sync, async, wait,
   })
 
   try {
+    const agents = await orchestrator.listAgents({ callerRuntime: 'codex', parentSessionId: parentAgent.id })
+    assert.equal(agents.agents.find(a => a.agent === 'dsh').models[0].id, 'lab/deepseek-v4.1-flash')
+
     // 1. Async live DSH subagent spawn + hub_wait
     const asyncLaunch = await orchestrator.delegateToAgent({
       agent: 'kimi',

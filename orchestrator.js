@@ -18,6 +18,8 @@
  *
  * @module dsh-plugin-cli-agents/orchestrator
  */
+import { runWithModelGateway } from './model-gateway.js'
+import { nativeModels, parseRoute, resolveRoute } from './model-routes.js'
 import { randomUUID } from 'node:crypto'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { DEFAULT_MODEL_ID, RUNTIME_IDS, RUNTIME_META, runCliTurn } from './drivers.js'
@@ -395,7 +397,7 @@ async function resolveNativeDshModel(ctx, requestedModel, parentAgent) {
     }
   }
   try {
-    const list = await ctx.llm.listModels()
+    const list = await nativeModels(ctx.llm)
     const nonCli = (Array.isArray(list) ? list : []).filter(m =>
       typeof m?.provider === 'string' && !m.provider.startsWith('cli-'),
     )
@@ -487,17 +489,17 @@ export function createHubOrchestrator({
 
     // Include DSH native models too so any CLI lead can delegate to DSH native!
     try {
-      const allModels = await ctx.llm.listModels()
-      const nativeModels = (Array.isArray(allModels) ? allModels : [])
+      const allModels = await nativeModels(ctx.llm)
+      const nativeEntries = (Array.isArray(allModels) ? allModels : [])
         .filter(m => typeof m?.provider === 'string' && !m.provider.startsWith('cli-'))
         .map(m => ({ id: `${m.provider}/${m.id}`, name: m.name || m.id }))
-      if (nativeModels.length > 0) {
+      if (nativeEntries.length > 0) {
         agents.push({
           agent: 'dsh',
           name: 'DSH 原生',
           description: 'DeepSeek Harness native agent loop (full DSH tools & MCP servers)',
           isSelf: callerRuntime === 'native',
-          models: nativeModels,
+          models: nativeEntries,
           quota: null,
         })
       }
@@ -563,6 +565,14 @@ export function createHubOrchestrator({
     if (workerId && !existingWorker) throw new Error(`Unknown worker "${workerId}" in this session.`)
     if (existingWorker && existingWorker.runtime !== targetKind) throw new Error(`Resume this worker with agent="${existingWorker.runtime}".`)
     if (existingWorker?.pendingPromise) throw new Error('Worker is already running. Use hub_message to steer it.')
+    if (targetKind !== 'dsh') {
+      const route = parseRoute(model, targetKind)
+      if (route) await resolveRoute(ctx.llm, route, agentCtx.signal)
+      if (existingWorker && model && existingWorker.model !== model
+        && (route || parseRoute(existingWorker.model, targetKind))) {
+        throw new Error('请为新的模型来源创建独立的工作会话。')
+      }
+    }
     const baseCwd = existingWorker?.worktree?.worktreePath || requestedCwd || existingWorker?.cwd || agentCtx.cwd || process.cwd()
     const subagents = ctx.get('subagents')
     const canUseNativeSubagent = Boolean(
@@ -836,7 +846,7 @@ export function createHubOrchestrator({
     } catch { /* non-fatal */ }
 
     try {
-      await runCliTurn({
+      await runWithModelGateway(ctx, {
         runtime: targetKind,
         command: getCommand(targetKind),
         prompt: task,
@@ -864,12 +874,17 @@ export function createHubOrchestrator({
           } else if (ev.type === 'tool-end' && Array.isArray(ev.paths)) {
             for (const p of ev.paths) if (typeof p === 'string') toolPaths.push(p)
           } else if (ev.type === 'usage') {
-            latestUsage = ev
+            if (ev.cumulative === false && ev.inputTokensIncludesCache === false) {
+              latestUsage ??= { inputTokensIncludesCache: false }
+              for (const k of ['inputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens']) {
+                latestUsage[k] = (latestUsage[k] ?? 0) + (ev[k] ?? 0)
+              }
+            } else latestUsage = ev
           } else if (ev.type === 'error' && ev.message) {
             errorMessage = String(ev.message)
           }
         },
-      })
+      }, runCliTurn, parentAgent?.id)
     } finally {
       if (childHubScope) {
         try { childHubScope.dispose() } catch { /* ignore */ }
@@ -890,7 +905,7 @@ export function createHubOrchestrator({
     let usageSummary = null
     if (latestUsage) {
       const providerId = RUNTIME_META[targetKind].providerId
-      const uncachedIn = Math.max(0, Number(latestUsage.inputTokens ?? 0) - Number(latestUsage.cacheReadTokens ?? 0))
+      const uncachedIn = Math.max(0, Number(latestUsage.inputTokens ?? 0) - (latestUsage.inputTokensIncludesCache === false ? 0 : Number(latestUsage.cacheReadTokens ?? 0)))
       const usageObj = {
         inputTokens: uncachedIn,
         cacheReadTokens: Number(latestUsage.cacheReadTokens ?? 0),

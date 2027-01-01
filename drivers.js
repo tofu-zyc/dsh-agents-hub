@@ -21,6 +21,7 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join, parse } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { killProcessTree, resolveSpawnTarget, runJsonLinesProcess, runQuickCommand, spawnCli } from './exec.js'
+import { modelLaunch } from './model-launch.js'
 import { globalCommand } from './cli-manager.js'
 import { resolveRuntimePermission } from './permissions.js'
 
@@ -1663,13 +1664,18 @@ export function runKimiStreamTurn(options) {
           if (Array.isArray(response?.configOptions)) configOptions = response.configOptions
           const actual = findOption(o => o.id === option.id)?.currentValue
           if (response?.configOptions && actual != null && actual !== value) {
-            throw new Error(`AgY 未应用 ${option.name || option.id} = ${value}`)
+            throw new Error(`${RUNTIME_META[runtime]?.name || runtime} 未应用 ${option.name || option.id} = ${value}`)
           }
         }
         const onConfigError = err => {
-          if (executor || nativeOrchestrator || (runtime === 'agy' && mode === 'plan')) throw err
+          if (options.requireModel || executor || nativeOrchestrator || (runtime === 'agy' && mode === 'plan')) throw err
         }
 
+        if (options.requireModel) {
+          const listed = modelOpt ? modelOpt.options?.some(o => o.value === model)
+            : availableModels.some(m => m.modelId === model)
+          if (!listed) throw new Error('OpenCode 未加载 DSH 模型，已停止，未调用默认模型。请检查 CLI 版本。')
+        }
         let resolvedModel = model
         let resolvedEffort = reasoningEffort
         if (resolvedModel && resolvedModel !== DEFAULT_MODEL_ID) {
@@ -2135,8 +2141,10 @@ export async function runPiRpcTurn({
   if (reasoningEffort) args.push('--thinking', reasoningEffort)
 
   const spawnEnv = { ...env }
-  if (hubMcp?.rpcUrl && hubMcp?.token && existsSync(PI_HUB_EXTENSION_PATH)) {
+  if (env.DSH_MODEL_PI || (hubMcp?.rpcUrl && hubMcp?.token && existsSync(PI_HUB_EXTENSION_PATH))) {
     args.push('--extension', PI_HUB_EXTENSION_PATH)
+  }
+  if (hubMcp?.rpcUrl && hubMcp?.token && existsSync(PI_HUB_EXTENSION_PATH)) {
     args.push(
       '--append-system-prompt',
       'You are running inside DeepSeek Harness with the dsh-hub bridge attached. '
@@ -2183,6 +2191,8 @@ export async function runPiRpcTurn({
     let sawEnd = false
     const inflightSteerCmds = new Map()
     const queuedPrompts = []
+    let verifyingModel = Boolean(env.DSH_MODEL_PI)
+    let verificationTimer
     const sendFollowUps = () => {
       if (settled || agentRunning || !sawEnd || inflightSteerCmds.size || !queuedPrompts.length) return
       const batch = queuedPrompts.splice(0).sort((a, b) => a.seq - b.seq)
@@ -2221,6 +2231,7 @@ export async function runPiRpcTurn({
     }
 
     const cleanup = () => {
+      clearTimeout(verificationTimer)
       if (settleTimer) { clearTimeout(settleTimer); settleTimer = null }
       for (const entry of inflightSteerCmds.values()) {
         clearTimeout(entry.timeout)
@@ -2262,7 +2273,7 @@ export async function runPiRpcTurn({
       if (!msgText && images.length === 0) return 'native'
       if (settleTimer) { clearTimeout(settleTimer); settleTimer = null }
       const entry = { seq: cmdSeq++, message: msgText, images }
-      if (!agentRunning || sawEnd || queuedPrompts.length) {
+      if (verifyingModel || !agentRunning || sawEnd || queuedPrompts.length) {
         queuedPrompts.push(entry)
         sendFollowUps()
         return 'reprompt'
@@ -2300,6 +2311,16 @@ export async function runPiRpcTurn({
         if (!obj || typeof obj !== 'object') continue
 
         if (obj.type === 'response') {
+          if (verifyingModel && obj.id === 'dsh-model-check') {
+            const selected = obj.data?.model
+            if (!obj.success || selected?.provider + '/' + selected?.id !== model) {
+              return finishErr(new Error('Pi 未选中 DSH 模型，已停止请求。请检查扩展和 CLI 版本。'))
+            }
+            clearTimeout(verificationTimer)
+            verifyingModel = false
+            sendCmd(initialPrompt)
+            continue
+          }
           if (obj.command === 'steer') {
             const saved = obj.id !== undefined ? inflightSteerCmds.get(obj.id) : undefined
             if (obj.id !== undefined) inflightSteerCmds.delete(obj.id)
@@ -2363,12 +2384,16 @@ export async function runPiRpcTurn({
       prompt || '',
       ...initUnsupported.map(p => `@${p}`),
     ].filter(Boolean).join('\n')
-    sendCmd({
-      id: `prompt-${cmdSeq++}`,
+    const initialPrompt = {
+      id: 'prompt-' + cmdSeq++,
       type: 'prompt',
       message: initMessage,
       ...(initImages.length > 0 ? { images: initImages } : {}),
-    })
+    }
+    if (verifyingModel) {
+      verificationTimer = setTimeout(() => finishErr(new Error('Pi 模型检查超时，未发送提示词。')), 20_000)
+      sendCmd({ id: 'dsh-model-check', type: 'get_state' })
+    } else sendCmd(initialPrompt)
   })
 }
 
@@ -2568,6 +2593,7 @@ export function runCodexAppServerTurn(options) {
       '-c', 'features.default_mode_request_user_input=true',
     ]
     const childEnv = { ...env }
+    if (options.modelOverrides) spawnArgs.push(...options.modelOverrides.args)
     if (hubMcp?.mcpUrl && hubMcp?.token) {
       spawnArgs.push(
         '-c', `mcp_servers.dsh_hub.url=${JSON.stringify(hubMcp.mcpUrl)}`,
@@ -3181,7 +3207,13 @@ export function runCodexAppServerTurn(options) {
         })
         sendRaw({ jsonrpc: '2.0', method: 'initialized' })
 
+        const checkThread = result => {
+          if (options.modelOverrides && result.thread?.modelProvider !== options.modelOverrides.provider) {
+            throw new Error('Codex 未确认 DSH 供应商，已停止请求')
+          }
+        }
         const threadParams = {
+          ...(options.modelOverrides && { modelProvider: options.modelOverrides.provider }),
           cwd,
           approvalPolicy,
           sandbox,
@@ -3202,6 +3234,7 @@ export function runCodexAppServerTurn(options) {
               threadId: activeThreadId,
               ...threadParams,
             })
+            checkThread(resumed)
             if (resumed?.thread?.id) activeThreadId = resumed.thread.id
           } catch {
             activeThreadId = null
@@ -3213,6 +3246,7 @@ export function runCodexAppServerTurn(options) {
             ...threadParams,
             ephemeral: false,
           })
+          checkThread(started)
           activeThreadId = started?.thread?.id
           if (!activeThreadId) {
             throw new Error('Codex app-server did not return a thread id')
@@ -3353,8 +3387,8 @@ export async function runCliTurn(options) {
     prompt,
     cwd,
     externalSessionId,
-    model,
-    reasoningEffort,
+    model: configuredModel,
+    reasoningEffort: configuredEffort,
     imagePaths = [],
     runtimeConfig = {},
     dshPermissions = {},
@@ -3372,14 +3406,20 @@ export async function runCliTurn(options) {
   let args
   let parser
   let stdinText
-  let spawnEnv = process.env
+  const launch = modelLaunch(runtime, options.modelGateway, options.env)
+  const spawnEnv = launch.env
+  const model = launch.model ?? configuredModel
+  // The selected DSH effort need not be a valid CLI flag.
+  const reasoningEffort = options.modelGateway ? undefined : configuredEffort
   let preassignedSessionId = externalSessionId
 
   switch (runtime) {
     case 'codex':
       await runCodexAppServerTurn({
         command,
-        codexTier: options.codexTier,
+        env: launch.env,
+        modelOverrides: options.modelGateway ? launch : undefined,
+        codexTier: options.modelGateway ? undefined : options.codexTier,
         prompt,
         cwd,
         externalSessionId,
@@ -3426,6 +3466,7 @@ export async function runCliTurn(options) {
         onEvent({ type: 'session', externalSessionId: preassignedSessionId })
       }
       await runPiRpcTurn({
+        env: launch.env,
         command,
         prompt,
         cwd,
@@ -3533,6 +3574,8 @@ export async function runCliTurn(options) {
         throw new Error(`${RUNTIME_META[runtime].name} CLI 未找到。`)
       }
       await runStreamJsonCliTurn({
+        env: launch.env,
+        modelArgs: launch.args,
         imagePaths,
         runtime,
         resolved,
@@ -3593,6 +3636,8 @@ export async function runCliTurn(options) {
       await runKimiStreamTurn({
         imagePaths,
         runtime: 'opencode',
+        env: launch.env,
+        requireModel: Boolean(options.modelGateway),
         command: resolved,
         acpArgs: ['acp'],
         prompt,
@@ -4352,6 +4397,8 @@ export function createStreamJsonEventHandler(onEvent, { onSession } = {}) {
  * with live thinking/text streaming, tool calls, `--resume`, and `dsh-hub` MCP.
  */
 export async function runStreamJsonCliTurn({
+  env = process.env,
+  modelArgs = [],
   runtime,
   resolved,
   prompt,
@@ -4396,7 +4443,7 @@ export async function runStreamJsonCliTurn({
         currentPrompt = currentPrompt ? `${currentPrompt}\n\n${steerText}` : steerText
       }
     }
-    const args = [...resolved.prefixArgs, '-p', '--output-format', 'stream-json']
+    const args = [...resolved.prefixArgs, ...modelArgs, '-p', '--output-format', 'stream-json']
     if (runtime === 'claude') {
       args.push('--verbose', '--include-partial-messages')
     }
@@ -4445,7 +4492,7 @@ export async function runStreamJsonCliTurn({
         stdinText,
         args,
         cwd,
-        env: process.env,
+        env,
         signal: passController.signal,
         onJson: (obj) => streamHandler.handle(obj),
       })

@@ -37,6 +37,19 @@ const SNIPPETS = {
 }
 
 export default function dshHubExtension(pi) {
+  if (process.env.DSH_MODEL_PI && process.env.DSH_MODEL_TOKEN) {
+    const cfg = JSON.parse(process.env.DSH_MODEL_PI)
+    pi.registerProvider(cfg.provider, {
+      name: 'DSH Hub', baseUrl: cfg.baseUrl, api: 'openai-completions', apiKey: '$DSH_MODEL_TOKEN',
+      models: [{
+        type: 'chat', id: cfg.model, name: 'DSH Hub', reasoning: false,
+        input: cfg.vision ? ['text', 'image'] : ['text'],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: cfg.contextWindow || 128000,
+        maxTokens: cfg.maxTokens || 8192,
+      }],
+    })
+  }
   const rpcUrl = process.env.DSH_HUB_RPC_URL
   const token = process.env.DSH_HUB_TOKEN
   if (!rpcUrl || !token || typeof pi?.registerTool !== 'function') return

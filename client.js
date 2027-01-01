@@ -1770,25 +1770,39 @@ window.__ModuleLoader__.load({
       return CLI_RUNTIME_ORDER.includes(binding?.activeRuntime) ? binding.activeRuntime : null
     }
 
-    function resolveTargetModelForAgent(groups, agentKey) {
+    const MODEL_GATEWAY_AGENTS = new Set(['codex', 'claude', 'pi', 'opencode'])
+    function dshRoute(id) {
+      if (typeof id !== 'string' || !id.startsWith('dsh:')) return null
+      try {
+        const [provider, model] = id.slice(4).split('/').map(decodeURIComponent)
+        return provider && model ? { provider, model } : null
+      } catch { return null }
+    }
+
+    function resolveTargetModelForAgent(groups, agentKey, current, forceNative = false) {
       const targetGroups = groups.filter(g => (runtimeFromProvider(g.id) ?? 'native') === agentKey)
       if (targetGroups.length === 0) return null
 
-      const remembered = readLastModelMap()[agentKey]
+      const carry = MODEL_GATEWAY_AGENTS.has(agentKey)
+        && MODEL_GATEWAY_AGENTS.has(runtimeFromProvider(current?.provider)) && dshRoute(current?.model)
+      const remembered = forceNative ? null : carry
+        ? { ...current, provider: targetGroups[0].id }
+        : readLastModelMap()[agentKey]
       if (remembered) {
         const g = targetGroups.find(item => item.id === remembered.provider)
         const m = g?.models?.find(item => item.id === remembered.model)
         if (g && m) {
-          return {
-            provider: g.id,
-            model: m.id,
-            ...(remembered.reasoningEffort ? { reasoningEffort: remembered.reasoningEffort } : {}),
-          }
+          const effort = m.reasoning?.efforts?.some(e => e.id === remembered.reasoningEffort)
+            ? remembered.reasoningEffort : m.reasoning?.defaultEffort
+          return { provider: g.id, model: m.id, ...(effort && { reasoningEffort: effort }) }
+        }
+        if (MODEL_GATEWAY_AGENTS.has(agentKey) && dshRoute(remembered.model)) {
+          return { unavailable: true }
         }
       }
 
       const firstGroup = targetGroups[0]
-      const realModel = firstGroup.models.find(m => m.id !== 'default') || firstGroup.models[0]
+      const realModel = firstGroup.models.find(m => m.id !== 'default' && !dshRoute(m.id)) || firstGroup.models[0]
       if (!realModel) return null
       const defaultEffort = realModel.reasoning?.defaultEffort
       return {
@@ -2044,6 +2058,7 @@ window.__ModuleLoader__.load({
 
       const [open, setOpen] = React.useState(false)
       const [switching, setSwitching] = React.useState(false)
+      const [missingTarget, setMissingTarget] = React.useState(null)
       const [panelStyle, setPanelStyle] = React.useState({})
       const triggerRef = React.useRef(null)
       const panelRef = React.useRef(null)
@@ -2076,7 +2091,9 @@ window.__ModuleLoader__.load({
         || presetState.unavailable?.[activePresetId]
         || { id: activePresetId },
       )
-      const extSessionId = currentRuntime ? bindingProj?.sessions?.[currentRuntime] : null
+      const selectedId = dirState.current?.model ?? modelProj?.next?.model ?? modelProj?.model ?? modelProj?.lastUsed?.model
+      const bindingKey = dshRoute(selectedId) ? currentRuntime + '|' + selectedId : currentRuntime
+      const extSessionId = currentRuntime ? bindingProj?.sessions?.[bindingKey] : null
 
       const updatePosition = React.useCallback(() => {
         const el = triggerRef.current
@@ -2116,14 +2133,17 @@ window.__ModuleLoader__.load({
         }
       }, [open])
 
-      const pickCliAgent = async (runtime) => {
+      const pickCliAgent = async (runtime, forceNative = false) => {
         if (switching || typeof selectModel !== 'function') return
-        const target = resolveTargetModelForAgent(groups, runtime)
+        const target = resolveTargetModelForAgent(groups, runtime, dirState.current, forceNative)
         if (!target) return
+        if (target.unavailable) { setMissingTarget(runtime); return }
+        setMissingTarget(null)
         setSwitching(true)
         try {
+          const result = await selectModel(target)
+          if (result?.ok === false) return
           saveLastModelForAgent(runtime, target)
-          await selectModel(target)
           setOpen(false)
         } finally {
           setSwitching(false)
@@ -2190,12 +2210,19 @@ window.__ModuleLoader__.load({
         children: [
           h('div', { className: 'ca-agent-menu-scroll' },
             h('div', { className: 'ca-menu-sec-label' }, '本地 CLI Agent'),
+            missingTarget ? h('div', { className: 'ca-err-bar', role: 'alert' },
+              h('span', null, 'DSH 模型不可用，尚未切换。'),
+              h('button', { type: 'button', className: 'ca-link-btn', disabled: busy,
+                onClick: () => void pickCliAgent(missingTarget, true) },
+                '使用 ' + AGENTS[missingTarget].name + ' 原生模型')) : null,
             cliAgents.length === 0
               ? h('div', { className: 'ca-empty' }, dirState.status === 'loading' ? '正在探测本地 CLI…' : '未检测到已启用的 CLI Agent')
               : cliAgents.map(({ runtime, agent }) => {
                   const selected = currentRuntime === runtime
+                  const target = resolveTargetModelForAgent(groups, runtime, dirState.current)
+                  const sourceRoute = dshRoute(target?.model)
                   const qCard = quotas.byRuntime[runtime]
-                  const qSum = compactQuotaSummary(qCard)
+                  const qSum = sourceRoute || target?.unavailable ? null : compactQuotaSummary(qCard)
                   const minPct = worstRemaining(qCard)
                   return h('button', {
                     key: runtime,
@@ -2214,7 +2241,9 @@ window.__ModuleLoader__.load({
                         h('span', { className: 'ca-agent-opt-name' }, agent.name),
                         qSum ? h('span', { className: `ca-agent-opt-quota ca-qtag-${quotaTone(minPct)}` }, qSum) : null,
                       ),
-                      h('span', { className: 'ca-agent-opt-desc' }, agent.subtitle),
+                      h('span', { className: 'ca-agent-opt-desc' },
+                        sourceRoute ? 'DSH · ' + sourceRoute.provider + ' / ' + sourceRoute.model
+                          : target?.unavailable ? '上次的 DSH 模型不可用' : agent.subtitle),
                     ),
                     selected ? h('span', { className: 'ca-row-check' }, h(CheckIcon)) : null,
                   )
@@ -2288,6 +2317,7 @@ window.__ModuleLoader__.load({
             const next = !open
             setOpen(next)
             if (next) {
+              setMissingTarget(null)
               if (typeof loadModels === 'function') loadModels()
               if (quotas.status === 'idle') void quotaStore.load(false)
               if (presetState.status === 'idle') void presetStore.load()
@@ -2363,6 +2393,8 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = React.useState(false)
       const [query, setQuery] = React.useState('')
       const [highlightIdx, setHighlightIdx] = React.useState(0)
+      const [sourceFilter, setSourceFilter] = React.useState(null)
+      const [providerFilter, setProviderFilter] = React.useState('')
       const [panelStyle, setPanelStyle] = React.useState({})
       const [toastText, setToastText] = React.useState(null)
       const [teamPending, setTeamPending] = React.useState(false)
@@ -2394,8 +2426,7 @@ window.__ModuleLoader__.load({
 
       // Scope strictly to the currently selected Agent's provider group(s)
       const scopedGroups = React.useMemo(() => {
-        const matched = allGroups.filter(g => g.agentKey === activeAgentKey)
-        return matched.length > 0 ? matched : allGroups
+        return allGroups.filter(g => g.agentKey === activeAgentKey)
       }, [allGroups, activeAgentKey])
 
       const currentChoice = React.useMemo(() => {
@@ -2408,6 +2439,30 @@ window.__ModuleLoader__.load({
         return null
       }, [allGroups, state.current])
 
+      const supportsGateway = MODEL_GATEWAY_AGENTS.has(currentRuntime)
+      const activeRoute = React.useMemo(() => supportsGateway && dshRoute(state.current?.model), [supportsGateway, state.current?.model])
+      const source = supportsGateway ? (sourceFilter ?? (activeRoute ? 'dsh' : 'cli')) : 'cli'
+      const browsingCurrent = !supportsGateway || (source === 'dsh') === Boolean(activeRoute)
+      const providerGroups = React.useMemo(() => {
+        if (!supportsGateway) return scopedGroups
+        const groups = new Map()
+        for (const group of scopedGroups) {
+          for (const model of group.models) {
+            const route = dshRoute(model.id)
+            if ((source === 'dsh') !== Boolean(route)) continue
+            const key = route?.provider ?? group.id
+            if (!groups.has(key)) {
+              const provider = route && allGroups.find(g => g.id === key)
+              groups.set(key, { ...group, key, name: provider?.name || key, models: [] })
+            }
+            groups.get(key).models.push(model)
+          }
+        }
+        return Array.from(groups.values())
+      }, [scopedGroups, allGroups, supportsGateway, source])
+      const selectedProvider = providerGroups.some(g => g.key === providerFilter) ? providerFilter : ''
+      const visibleGroups = source === 'dsh' && selectedProvider
+        ? providerGroups.filter(g => g.key === selectedProvider) : providerGroups
       const reasoning = currentChoice?.model?.reasoning
       const effectiveEffort = state.current?.reasoningEffort ?? reasoning?.defaultEffort
       const effortOptions = React.useMemo(() => {
@@ -2424,14 +2479,14 @@ window.__ModuleLoader__.load({
 
       const effortDisplay = React.useMemo(() => {
         if (!currentChoice) return null
-        if (!reasoning) return state.retainedEffort || null
+        if (!reasoning) return activeRoute ? null : state.retainedEffort || null
         if (!effectiveEffort) return null
         return reasoning.efforts?.find(e => e.id === effectiveEffort)?.name ?? effectiveEffort
-      }, [currentChoice, reasoning, effectiveEffort, state.retainedEffort])
+      }, [currentChoice, reasoning, effectiveEffort, state.retainedEffort, activeRoute])
 
       const filteredSections = React.useMemo(() => {
         const q = query.trim().toLowerCase()
-        return scopedGroups
+        return visibleGroups
           .map(g => ({
             group: g,
             models: g.models.filter(m =>
@@ -2443,7 +2498,7 @@ window.__ModuleLoader__.load({
             ),
           }))
           .filter(s => s.models.length > 0)
-      }, [scopedGroups, query])
+      }, [visibleGroups, query])
 
       const flatItems = React.useMemo(() => {
         const out = []
@@ -2454,8 +2509,8 @@ window.__ModuleLoader__.load({
       }, [filteredSections])
 
       const totalScopedModels = React.useMemo(
-        () => scopedGroups.reduce((sum, g) => sum + g.models.length, 0),
-        [scopedGroups],
+        () => visibleGroups.reduce((sum, g) => sum + g.models.length, 0),
+        [visibleGroups],
       )
 
       const updatePosition = React.useCallback(() => {
@@ -2511,9 +2566,15 @@ window.__ModuleLoader__.load({
 
       const busy = state.pending !== null
 
-      const openPicker = () => {
-        setQuery('')
+      const switchSource = (next, provider = '') => {
+        setSourceFilter(next)
+        setProviderFilter(provider)
         setHighlightIdx(0)
+        setQuery('')
+      }
+
+      const openPicker = () => {
+        switchSource(activeRoute ? 'dsh' : 'cli', activeRoute?.provider || '')
         setOpen(true)
         load()
       }
@@ -2529,12 +2590,12 @@ window.__ModuleLoader__.load({
           model: model.id,
           ...(nextEffort !== undefined ? { reasoningEffort: nextEffort } : {}),
         }
-        saveLastModelForAgent(group.agentKey, payload)
         const res = await select(payload)
         if (res && !res.ok) {
           setToastText(res.error?.message || '切换模型失败')
           return
         }
+        saveLastModelForAgent(group.agentKey, payload)
         setOpen(false)
         triggerRef.current?.focus()
       }
@@ -2547,9 +2608,9 @@ window.__ModuleLoader__.load({
           model: state.current.model,
           ...(effortId !== undefined ? { reasoningEffort: effortId } : {}),
         }
-        saveLastModelForAgent(activeAgentKey, payload)
         const res = await select(payload)
         if (res && !res.ok) setToastText(res.error?.message || '切换思考深度失败')
+        else saveLastModelForAgent(activeAgentKey, payload)
       }
 
       const onSearchKeyDown = (e) => {
@@ -2580,7 +2641,7 @@ window.__ModuleLoader__.load({
       const hasTeamControl = Boolean(sessionId && !isListedSubagent && agentTeam !== undefined && agentTeam !== null)
       const triggerName = waiting
         ? '加载中…'
-        : (currentChoice?.model?.name || state.current?.model || '选择模型')
+        : (currentChoice?.model?.name || activeRoute?.model || state.current?.model || '选择模型')
 
       const handleToggleTeam = async (nextEnabled) => {
         if (locked || teamPending || !sessionId || !hasTeamControl) return
@@ -2714,6 +2775,22 @@ window.__ModuleLoader__.load({
             isSheet ? h(SheetCloseBtn, { onClick: () => setOpen(false) }) : null,
           ),
 
+          supportsGateway ? h('div', { className: 'ca-source', role: 'group', 'aria-label': '模型来源' },
+            [['cli', 'CLI 原生'], ['dsh', 'DSH 模型']].map(([id, label]) =>
+              h('button', {
+                key: id, type: 'button', disabled: busy, 'aria-pressed': source === id,
+                onClick: () => switchSource(id),
+              }, label)),
+          ) : null,
+          source === 'dsh' && providerGroups.length ? h('label', { className: 'ca-provider-filter' },
+            h('span', null, '供应商'),
+            h('select', {
+              'aria-label': 'DSH 供应商', className: 'ca-advisor-select',
+              value: selectedProvider, disabled: busy,
+              onChange: e => switchSource('dsh', e.target.value),
+            }, h('option', { value: '' }, '全部供应商'),
+            providerGroups.map(g => h('option', { key: g.key, value: g.key }, g.name + ' · ' + g.models.length))),
+          ) : null,
           totalScopedModels > 4 ? h('div', { className: 'ca-search-wrap' },
             h(SearchIcon),
             h('input', {
@@ -2743,13 +2820,16 @@ window.__ModuleLoader__.load({
               )
             : null,
           toastText ? h('div', { className: 'ca-err-bar' }, toastText) : null,
+          activeRoute && !waiting && !currentChoice
+            ? h('div', { className: 'ca-err-bar', role: 'alert' }, '当前 DSH 模型不可用，请重新选择。') : null,
 
           h('div', { className: 'ca-model-list', role: 'listbox' },
             filteredSections.length === 0 && state.status !== 'loading'
-              ? h('div', { className: 'ca-empty' }, '未找到匹配的模型')
+              ? h('div', { className: 'ca-empty' }, source === 'dsh' && !providerGroups.length
+                  ? '请先在 DSH 设置中添加供应商和模型，再重新打开此菜单。' : '未找到匹配的模型')
               : filteredSections.map(({ group, models }) =>
-                h('div', { key: group.id, className: 'ca-group' },
-                  scopedGroups.length > 1
+                h('div', { key: group.key || group.id, className: 'ca-group' },
+                  visibleGroups.length > 1
                     ? h('div', { className: 'ca-group-head' },
                         h('span', { className: 'ca-group-name' }, group.name),
                         h('span', { className: 'ca-group-count' }, String(models.length)),
@@ -2761,7 +2841,9 @@ window.__ModuleLoader__.load({
                     const highlighted = idx === highlightIdx
                     const subline = model.description || (model.id !== model.name && model.id !== 'default' ? model.id : '')
                     const badge = parseModelBillingBadges(model.description)
-                    const cleanSubline = model.description ? badge.cleanSubline : subline
+                    const remoteId = source === 'dsh' && dshRoute(model.id)?.model
+                    const cleanSubline = remoteId ? (remoteId === model.name ? null : remoteId)
+                      : model.description ? badge.cleanSubline : subline
                     return h('button', {
                       key: `${group.id}/${model.id}`,
                       ref: (node) => { itemRefs.current[idx] = node },
@@ -2795,7 +2877,7 @@ window.__ModuleLoader__.load({
               ),
           ),
 
-          sessionId && permissionStore && currentRuntime === 'codex' && (fastAvailable || option?.speed)
+          sessionId && permissionStore && source === 'cli' && !activeRoute && currentRuntime === 'codex' && (fastAvailable || option?.speed)
             ? optionSelect('响应速度', option?.speed || '', [
                 { id: '', name: '跟随 Codex' }, { id: 'default', name: '标准' },
                 ...(fastAvailable ? [{ id: 'fast', name: 'Fast · 更高用量' }] : []),
@@ -2832,7 +2914,7 @@ window.__ModuleLoader__.load({
             ),
           ) : null,
 
-          effortOptions.length > 0 ? h('div', { className: 'ca-effort-bar' },
+          browsingCurrent && (!selectedProvider || selectedProvider === activeRoute?.provider) && effortOptions.length > 0 ? h('div', { className: 'ca-effort-bar' },
             h('span', { className: 'ca-effort-label' }, '思考深度'),
             h('div', { className: 'ca-effort-pills' },
               effortOptions.map((opt) => {
@@ -2880,13 +2962,14 @@ window.__ModuleLoader__.load({
           'aria-haspopup': 'dialog',
           'aria-expanded': open,
           'aria-busy': busy,
-          title: `${currentAgent.name} · ${triggerName}${effortDisplay ? ` · ${effortDisplay}` : ''}${showTeam ? ' · Team' : ''}`,
+          title: `${currentAgent.name} · ${activeRoute ? 'DSH / ' + activeRoute.provider + ' / ' : ''}${triggerName}${effortDisplay ? ` · ${effortDisplay}` : ''}${showTeam ? ' · Team' : ''}`,
           onClick: () => { if (open) setOpen(false); else openPicker() },
         },
           h('span', { className: 'ca-trigger-icon-wrap' },
             h(AgentIcon, { runtime: activeAgentKey, size: 15 }),
           ),
           h('span', { className: 'ca-trigger-model' }, triggerName),
+          activeRoute ? h('span', { className: 'ca-trigger-advisor', title: 'DSH · ' + activeRoute.provider }, activeRoute.provider) : null,
           optionBadge ? h('span', { className: 'ca-trigger-advisor', title: optionBadge }, optionBadge) : null,
           advisorBadgeText ? h('span', { className: 'ca-trigger-advisor', title: `MiniMax ${advisorBadgeText}` }, advisorBadgeText) : null,
           showTeam && TeamIconComp
@@ -2966,6 +3049,17 @@ window.__ModuleLoader__.load({
       }, [open])
 
       const available = useStore(runtimeStatusStore).updates?.items?.[activeRuntime]
+      const selectedModel = dirState.current?.model ?? modelSel?.next?.model ?? modelSel?.model ?? modelSel?.lastUsed?.model
+      const route = MODEL_GATEWAY_AGENTS.has(activeRuntime) && dshRoute(selectedModel)
+      if (route) {
+        const label = 'DSH · ' + route.provider
+        return h('span', { className: 'ca-dock-anchor', 'data-cli-agents-quota': prefer === 'bottom' ? 'hero' : 'dock' },
+          h('span', { className: 'ca-dock-pill ca-source-pill',
+            title: AGENTS[activeRuntime].name + ' · ' + route.provider + ' / ' + route.model + ' · 由 DSH 供应商计费' },
+            h('span', { className: 'ca-dock-pill-main' },
+              h(AgentIcon, { runtime: activeRuntime, size: 13 }),
+              h('span', { className: 'ca-dock-text' }, label))))
+      }
       const reminder = available?.status === 'available'
         ? 'CLI 可更新至 v' + available.latest + ' · 插件 → dsh-agents-hub → 设置' : null
       const primaryWindow = activeCard?.windows?.[0] ?? null
@@ -3255,7 +3349,7 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'ca-cost-route-head' },
                   h('span', { className: 'ca-cost-route-name' },
                     h(AgentIcon, { runtime: r.agent || 'native', size: 13 }),
-                    h('span', { className: 'ca-cost-route-model' }, r.model),
+                    h('span', { className: 'ca-cost-route-model' }, dshRoute(r.model)?.model || r.model),
                   ),
                   h('span', { className: 'ca-cost-route-usd' },
                     (r.creditsUsed || 0) > 0
@@ -3263,7 +3357,8 @@ window.__ModuleLoader__.load({
                       : (r.priced ? formatUsd(r.estimatedUsd) : '未定价')),
                 ),
                 h('div', { className: 'ca-cost-route-meta' },
-                  h('span', null, `${AGENTS[r.agent]?.name || r.provider} · ${r.requests || 1} 次`),
+                  h('span', null, [AGENTS[r.agent]?.name || r.provider, dshRoute(r.model)?.provider,
+                    (r.requests || 1) + ' 次'].filter(Boolean).join(' · ')),
                   h('span', null, `${formatTokens(promptTok)} → ${formatTokens(r.outputTokens)}`),
                 ),
               )
@@ -5836,6 +5931,15 @@ window.__ModuleLoader__.load({
 .ca-trigger-team .ca-trigger-effort::before{content:none}
 
 .ca-picker-panel{position:fixed;z-index:1200;box-sizing:border-box;display:flex;flex-direction:column;border:none;border-radius:var(--dsw-radius-lg,14px);background:var(--dsw-menu-surface-fill,var(--dsw-alias-bg-layer-1,#fff));backdrop-filter:var(--dsw-menu-backdrop-filter,none);color:var(--dsw-alias-label-primary);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent,0 8px 28px rgba(0,0,0,.12),0 0 0 1px var(--dsw-alias-border-l1));overflow:hidden;font-family:inherit;font-size:13px}
+.ca-source{display:flex;gap:2px;margin:3px 9px 5px;padding:3px;border-radius:10px;background:var(--dsw-alias-bg-module-platform,rgba(127,127,127,.11));flex:none}
+.ca-source button{flex:1;font:inherit;font-weight:500;font-size:12px;border:none;border-radius:7px;cursor:pointer;background:none;color:var(--dsw-alias-label-secondary);padding:5px 4px;min-height:28px}
+.ca-source button:hover{color:var(--dsw-alias-label-primary)}
+.ca-source button[aria-pressed=true]{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-1,#fff);box-shadow:0 1px 3px rgba(0,0,0,.1)}
+.ca-provider-filter{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;gap:10px;flex:none;font-size:12px;color:var(--dsw-alias-label-secondary);padding:3px 12px 6px}
+.ca-bottom-sheet .ca-source button{min-height:36px}
+.ca-dock-pill.ca-source-pill{cursor:default}
+.ca-picker-panel:has(.ca-source){overflow-y:auto}
+.ca-picker-panel:has(.ca-source) .ca-model-list{min-height:80px}
 .ca-picker-head{display:flex;align-items:center;gap:6px;padding:9px 12px 6px;flex:none}
 .ca-picker-head-title{font-size:12px;font-weight:500;color:var(--dsw-alias-label-secondary)}
 .ca-picker-head-count{margin-left:auto;font-size:11px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}

@@ -155,7 +155,7 @@ export const HUB_TOOL_DEFINITIONS = Object.freeze([
         },
         model: {
           type: 'string',
-          description: 'Optional model id from hub_list_agents (omit to use the target agent default).',
+          description: 'Exact model ID from hub_list_agents. A dsh: ID keeps the selected CLI and uses a DSH provider. Omit for the CLI default.',
         },
         reasoningEffort: {
           type: 'string',

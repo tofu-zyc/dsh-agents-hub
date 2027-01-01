@@ -39,7 +39,9 @@ function extractTextFromContent(content) {
 
 function labelForRuntime(runtimeId) {
   if (!runtimeId || runtimeId === 'native') return 'DSH 原生'
-  return RUNTIME_META[runtimeId]?.name ?? runtimeId
+  const [runtime, model] = runtimeId.split('|')
+  const label = RUNTIME_META[runtime]?.name ?? runtime
+  return model ? label + ' (' + model + ')' : label
 }
 
 /**

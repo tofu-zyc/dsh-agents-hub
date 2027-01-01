@@ -26,6 +26,8 @@ import {
   extractCandidatePathsFromText,
   extractCandidatePathsFromTool,
 } from './deliverables.js'
+import { parseRoute } from './model-routes.js'
+import { runWithModelGateway } from './model-gateway.js'
 import { buildCrossAgentHandoff } from './handoff.js'
 import { toolView, toolResultView } from './tool-view.js'
 import { CREDITS_RECORD_TYPE } from './usage.js'
@@ -34,6 +36,7 @@ export const BINDING_RECORD_TYPE = 'plugin:cli-agents/binding'
 
 function isValidBindingState(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  if (value.activeKey !== undefined && typeof value.activeKey !== 'string') return false
   if (value.activeRuntime !== null && typeof value.activeRuntime !== 'string') return false
   if (!value.sessions || typeof value.sessions !== 'object' || Array.isArray(value.sessions)) return false
   for (const [k, v] of Object.entries(value.sessions)) {
@@ -52,7 +55,7 @@ const bindingStateSchema = {
     if (isValidBindingState(value)) {
       return {
         success: true,
-        data: { activeRuntime: value.activeRuntime, sessions: { ...value.sessions } },
+        data: { activeRuntime: value.activeRuntime, ...(value.activeKey && { activeKey: value.activeKey }), sessions: { ...value.sessions } },
       }
     }
     return { success: false, error: new Error('invalid cliAgentsBinding state') }
@@ -87,7 +90,7 @@ const bindingViewSchema = {
  */
 export const bindingProjectionDefinition = {
   key: 'cliAgentsBinding',
-  stateVersion: 3,
+  stateVersion: 4,
   stateSchema: bindingStateSchema,
   init: () => ({ activeRuntime: null, sessions: {} }),
   apply: (state, event) => {
@@ -104,12 +107,11 @@ export const bindingProjectionDefinition = {
     const extId = typeof data.externalSessionId === 'string' && data.externalSessionId.length > 0
       ? data.externalSessionId
       : null
-    const prevExtId = runtime ? state.sessions[runtime] ?? null : null
-    if (runtime === state.activeRuntime && (!extId || extId === prevExtId)) return state
-    const sessions = extId && runtime
-      ? { ...state.sessions, [runtime]: extId }
-      : state.sessions
-    return { activeRuntime: runtime, sessions }
+    const key = data.modelRoute ? runtime + '|' + data.modelRoute : runtime
+    const prevExtId = key ? state.sessions[key] ?? null : null
+    if (key === (state.activeKey || state.activeRuntime) && (!extId || extId === prevExtId)) return state
+    const sessions = extId && key ? { ...state.sessions, [key]: extId } : state.sessions
+    return { activeRuntime: runtime, ...(data.modelRoute && { activeKey: key }), sessions }
   },
   wire: {
     viewSchema: bindingViewSchema,
@@ -126,38 +128,27 @@ export const bindingProjectionDefinition = {
  * Returns `{ activeRuntime, sessions, runtime, externalSessionId }`.
  */
 export function readSessionBinding(session, projectionHandle) {
-  const format = (activeRuntime, sessions) => ({
+  const format = (activeRuntime, sessions, activeKey = activeRuntime) => ({
     activeRuntime,
+    activeKey,
     sessions,
     runtime: activeRuntime,
-    externalSessionId: activeRuntime ? (sessions[activeRuntime] ?? null) : null,
+    externalSessionId: activeKey ? (sessions[activeKey] ?? null) : null,
   })
   if (projectionHandle) {
     try {
       const state = projectionHandle.stateOf(session)
       if (state && (state.activeRuntime || (state.sessions && Object.keys(state.sessions).length > 0))) {
-        return format(state.activeRuntime ?? null, state.sessions ?? {})
+        return format(state.activeRuntime ?? null, state.sessions ?? {}, state.activeKey)
       }
     } catch {
       // Fall through to legacy scan
     }
   }
   if (typeof session?.snapshotEvents === 'function') {
-    let activeRuntime = null
-    let sessions = {}
-    for (const ev of session.snapshotEvents()) {
-      if (ev.type === 'session/end-seed' && ev.data?.inherited === true) sessions = {}
-      const record = pluginRecordOf(ev)
-      if (record?.type === BINDING_RECORD_TYPE && record.data && typeof record.data === 'object') {
-        if (typeof record.data.runtime === 'string') {
-          activeRuntime = record.data.runtime
-          if (typeof record.data.externalSessionId === 'string' && record.data.externalSessionId.length > 0) {
-            sessions[activeRuntime] = record.data.externalSessionId
-          }
-        }
-      }
-    }
-    return format(activeRuntime, sessions)
+    let state = bindingProjectionDefinition.init()
+    for (const ev of session.snapshotEvents()) state = bindingProjectionDefinition.apply(state, ev)
+    return format(state.activeRuntime, state.sessions, state.activeKey)
   }
   return format(null, {})
 }
@@ -165,9 +156,10 @@ export function readSessionBinding(session, projectionHandle) {
 /**
  * Persist an updated external session binding into the DSH session log.
  */
-export function recordSessionBinding(session, runtime, externalSessionId) {
+export function recordSessionBinding(session, runtime, externalSessionId, modelRoute) {
   if (!runtime) return
   const payload = externalSessionId ? { runtime, externalSessionId } : { runtime }
+  if (modelRoute) payload.modelRoute = modelRoute
   appendPluginRecord(session, BINDING_RECORD_TYPE, payload)
 }
 
@@ -655,23 +647,25 @@ async function executePreparedTurn({
     ?? process.cwd()
 
   const savedBinding = readSessionBinding(agent.session, bindingProjectionHandle)
-  let currentExternalSessionId = savedBinding.sessions?.[runtime] ?? null
+  const modelRoute = parseRoute(selectedModel, runtime) ? selectedModel : undefined
+  const sessionKey = modelRoute ? runtime + '|' + modelRoute : runtime
+  let currentExternalSessionId = savedBinding.sessions?.[sessionKey] ?? null
 
   // P1-3: Cross-Agent Context Handoff — computed BEFORE appending current turn's
   // user/message so newly switched CLIs seamlessly inherit recent conversation history.
   const claimedIds = new Set(claimedMessages.map(m => m?.id).filter(Boolean))
   const handoffBlock = buildCrossAgentHandoff({
     session: agent.session,
-    targetRuntime: runtime,
-    previousRuntime: savedBinding.activeRuntime,
+    targetRuntime: sessionKey,
+    previousRuntime: savedBinding.activeKey,
     hasExternalSession: Boolean(currentExternalSessionId),
     claimedMessageIds: claimedIds,
   })
   const effectivePrompt = handoffBlock ? `${handoffBlock}\n\n${prompt}` : prompt
 
-  if (savedBinding.activeRuntime !== runtime) {
+  if (savedBinding.activeKey !== sessionKey) {
     try {
-      recordSessionBinding(agent.session, runtime, currentExternalSessionId)
+      recordSessionBinding(agent.session, runtime, currentExternalSessionId, modelRoute)
     } catch (err) {
       ctx.logger?.warn?.(`cli-agents: failed to record active runtime: ${String(err)}`)
     }
@@ -1272,7 +1266,7 @@ async function executePreparedTurn({
     const minimaxAdvisor = runtime === 'minimax'
       ? (permissionStore?.getEffectiveMinimaxAdvisor?.(agent.id) ?? 'follow-local')
       : undefined
-    await runTurnImpl({
+    await runWithModelGateway(ctx, {
       runtime,
       command,
       prompt: effectivePrompt,
@@ -1299,7 +1293,7 @@ async function executePreparedTurn({
           if (ev.externalSessionId !== currentExternalSessionId) {
             currentExternalSessionId = ev.externalSessionId
             try {
-              recordSessionBinding(agent.session, runtime, currentExternalSessionId)
+              recordSessionBinding(agent.session, runtime, currentExternalSessionId, modelRoute)
             } catch (err) {
               ctx.logger?.warn?.(`cli-agents: failed to record session binding: ${String(err)}`)
             }
@@ -1468,7 +1462,7 @@ async function executePreparedTurn({
           turnErrorMessage = ev.message || `${meta.name} failed`
         }
       },
-    })
+    }, runTurnImpl, agent.id)
 
     // Stop forwarding late inbox inserts to a finished CLI driver immediately.
     steerHandler = null
@@ -1550,7 +1544,7 @@ async function executePreparedTurn({
     }
 
     // Real-time credit delta measurement & live quota refresh right after turn completion
-    if (rpcService && typeof rpcService.quotas === 'function') {
+    if (!modelRoute && rpcService && typeof rpcService.quotas === 'function') {
       if ((runtime === 'minimax' || runtime === 'qoder') && turnCreditsUsed <= 0 && typeof preCreditsRemaining === 'number') {
         try {
           const fresh = await Promise.race([

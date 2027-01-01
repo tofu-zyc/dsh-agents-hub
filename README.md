@@ -16,13 +16,13 @@
 
 ## 快速安装
 
-在 DSH 的 **插件 → 添加插件** 中输入 `dsh-agents-hub`，安装后启用。若仍显示旧版，可指定 `dsh-agents-hub@0.8.0`。也可以在终端执行以下命令，把 `<your-profile>` 换成目标 profile。
+在 DSH 的 **插件 → 添加插件** 中输入 `dsh-agents-hub`，安装后启用。要安装指定版本，可输入 `dsh-agents-hub@0.9.0`，也可以在终端把 `<your-profile>` 换成目标 profile 后运行以下命令。
 
 ```sh
-dsh plugin --profile <your-profile> add dsh-agents-hub@0.8.0
+dsh plugin --profile <your-profile> add dsh-agents-hub@0.9.0
 ```
 
-1. **选择助手**　在设置页查看已识别的 CLI、版本和路径。只启用你需要的助手，在本机完成相应 CLI 的登录。
+1. **选择助手**　在设置页查看已识别的 CLI、版本和路径。只启用你需要的助手。使用 CLI 原生模型时按其要求登录。
 2. **开始会话**　在顶部选择助手，在输入框下方选择模型、思考深度和权限。点击额度数字可查看剩余量与重置时间。
 3. **分派任务**　可以让一个助手检查实现，另一个补测试。需要并行改代码时，选择独立 Git 工作树，然后在主会话查看进度、收集改动。
 
@@ -30,10 +30,11 @@ dsh plugin --profile <your-profile> add dsh-agents-hub@0.8.0
 
 | Agents Hub 插件 | 主要变化 | 设置入口 |
 | --- | --- | --- |
+| [`0.9.0`](https://www.npmjs.com/package/dsh-agents-hub/v/0.9.0) | Codex、Claude Code、Pi、OpenCode 可以选用 DSH 已配置的模型 | 输入框下方 → 模型 → DSH 模型 |
 | [`0.8.0`](https://www.npmjs.com/package/dsh-agents-hub/v/0.8.0) | 对话回退、插话排队、图片传递修复、CLI 版本提醒 | 插件 → dsh-agents-hub → 设置 |
 | `0.7.1` | 旧版，保留原设置入口 | 设置 → Agent 管理 |
 
-**Hub 0.8.0 的 DSH 宿主实测版本**为 RC `0.4.0-rc.2` 和 Alpha `0.4.1-alpha.1`。插件以其中较早的 RC 作为支持下限，允许同一 0.4 系列的后续版本加载。其他版本尚未逐一验证。
+**Hub 0.9.0 的 DSH 宿主实测版本**为 RC `0.4.0-rc.2` 和 Alpha `0.4.1-alpha.1`。插件以其中较早的 RC 作为支持下限，允许同一 0.4 系列的后续版本加载。其他版本尚未逐一验证。
 
 旧版 Hub 0.7.1 的 npm 清单将 DSH 下限写得过低。Hub 依赖 `@deepseek-ai/dsh-session-store`，DSH `0.2.0-rc.2` 缺少该包。建议使用上面实测过的宿主版本。
 
@@ -41,7 +42,7 @@ dsh plugin --profile <your-profile> add dsh-agents-hub@0.8.0
 | --- | --- |
 | Node.js | 使用独立 DSH CLI 时，以上两个宿主版本均要求 `^24.22.3 \|\| >=26.13.1`。桌面版使用自带运行时 |
 | 系统 | Windows 已实测。macOS 和 Linux 可配置 CLI 路径，部分安装渠道仅在特定系统提供 |
-| 账号 | 沿用各个 CLI 的登录和订阅。不同 CLI 的模型、计费和权限相互独立 |
+| 账号 | 默认沿用各个 CLI 的登录和订阅。选用 DSH 模型时，模型请求按所选供应商计费，工具和权限仍由 CLI 管理 |
 
 ## 支持的助手
 
@@ -129,6 +130,27 @@ Hub 启动后检查已识别的 CLI，页面可见时每六小时复查一次。
 ## 模型与文件交付
 
 新建会话时，右上角额度、Agent 菜单和权限菜单共用当前会话的模型目录。即使还没有发送第一条消息，默认模型也能决定显示哪个 Agent 的额度。
+
+### 让 CLI 使用 DSH 里的模型
+
+1. 在 DSH 的模型设置中添加供应商和模型，确认该模型能对话，并支持工具调用。
+2. 在会话顶部选择 **Codex**、**Claude Code**、**Pi** 或 **OpenCode**。打开输入框下方的模型菜单，点击 **DSH 模型**，按供应商筛选或搜索，再点具体模型。切换标签、筛选和搜索都不会发起模型请求。
+3. 选择后，输入框旁显示 `DSH · 供应商`，思考强度和上下文窗口取自该模型。在这四个助手之间切换时，Hub 会尝试保留当前 DSH 模型。若已不可用，请重新选择。要沿用 CLI 自己的账号，请切回 **CLI 原生** 并点选模型。
+
+例如，在 Codex 下选择 `lab` 的 `deepseek-v4.1-flash` 后，模型由实验室提供，文件编辑、命令审批和会话管理仍在 Codex 内完成。CLI 原生线程与各 DSH 供应商、模型组合分别保存。切换后会沿用 Hub 的近期对话摘要交接，可能将近期消息和文件路径发给新供应商。处理敏感项目时请先确认供应商可信，或新开会话。
+
+| 助手 | 本轮启动方式 | 发送给 Hub 的协议 |
+| --- | --- | --- |
+| Codex | app-server 进程专用的 provider 参数 | OpenAI Responses |
+| Claude Code | 子进程的 Anthropic 网关环境变量 | Anthropic Messages |
+| Pi | Hub 扩展临时注册 provider | OpenAI Chat Completions |
+| OpenCode | 进程内联配置，ACP 核对所选模型 | OpenAI Chat Completions |
+
+Hub 为每轮对话在 `127.0.0.1` 开一个随机端口，独立临时令牌只对应本轮选定的模型。请求通过宿主 `ctx.llm.stream()` 送到已配置的适配器。结束或取消时关闭端口。无需额外部署网关，也不改写 CLI 的全局配置或登录文件。Claude Code 在此模式下使用空的 `--setting-sources`，常规用户、项目和本地设置中的钩子与偏好也不会加载。原生模式不受影响。
+
+**兼容范围**　实测 CLI 为 Codex 0.180.0、Claude Code 2.1.301、Pi 1.11.0、OpenCode 2.6.7。旧版 OpenCode 的供应商配置格式可能不同。其他 7 个助手仍使用原生模型。网关支持文本流、普通函数工具、工具结果回传和用量统计。图片要求所选模型支持视觉且 CLI 提供内嵌图片。供应商托管的网页搜索、图片生成和服务端会话状态不在转换范围内。模型能力不足或供应商报错时不会改用 CLI 订阅。请在模型菜单中手动切换。
+
+**任务委派**　从 `hub_list_agents` 返回的目标助手列表中复制完整模型 ID。比如 `hub_delegate` 的 `agent` 为 `codex`、`model` 为 `dsh:lab/deepseek-v4.1-flash` 时，子会话沿用 Codex 和实验室模型。省略 `model` 仍走目标 CLI 的默认模型。模型名里的斜杠会编码成 `%2F`。
 
 ### 输入框的模型菜单
 

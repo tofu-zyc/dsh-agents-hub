@@ -35,6 +35,7 @@ import {
   createUsageProjection,
   defaultLedgerPath,
 } from './usage.js'
+import { GATEWAY_RUNTIMES, nativeModels, parseRoute, virtualModel } from './model-routes.js'
 import { HubMcpServer } from './hub-mcp.js'
 import { createHubOrchestrator } from './orchestrator.js'
 import { PermissionStore } from './permissions.js'
@@ -379,8 +380,9 @@ Object.defineProperty(CliAgentsService.prototype, '@deepseek-ai/dsh-typert-proto
  * Direct `stream()` calls are rejected because turns are driven through `agent/pre-step`.
  */
 export class CliVirtualLlmAdapter extends LlmAdapter {
-  constructor(runtime, getRuntimeConfig) {
+  constructor(runtime, getRuntimeConfig, llm) {
     super()
+    this.llm = llm
     this.runtime = runtime
     this.meta = RUNTIME_META[runtime]
     this.getRuntimeConfig = getRuntimeConfig
@@ -403,7 +405,16 @@ export class CliVirtualLlmAdapter extends LlmAdapter {
     return ['codex', 'pi', 'claude'].includes(this.runtime) ? ['text', 'image'] : undefined
   }
 
-  async listModels(_provider) {
+  async listModels(provider) {
+    if (!this.llm || !GATEWAY_RUNTIMES.has(this.runtime)) return this.listCliModels()
+    // Only the CLI's own discovery is cached. DSH settings can change while the host is running.
+    const [native, remote] = await Promise.all([
+      this.listCliModels(), nativeModels(this.llm).catch(() => []),
+    ])
+    return [...native, ...remote.map(entry => virtualModel(entry, provider))]
+  }
+
+  async listCliModels() {
     const now = Date.now()
     if (this.cache && now - this.cacheTime < 60_000) {
       return this.cache
@@ -436,7 +447,12 @@ export class CliVirtualLlmAdapter extends LlmAdapter {
     return this.inflight
   }
 
-  async resolveModel(provider, model) {
+  async resolveModel(provider, model, signal) {
+    const route = parseRoute(model, this.runtime)
+    if (route) {
+      const info = await this.llm.resolveModelInfo(route.provider, route.model, signal)
+      return virtualModel(info, provider)
+    }
     const found = this.discoveredById.get(model)
     const efforts = found?.efforts ?? this.meta.efforts ?? []
     const defaultEffort = found?.defaultEffort
@@ -538,13 +554,13 @@ export async function apply(ctx, config) {
         const adapter = new CliVirtualLlmAdapter(runtime, () => ({
           ...getRuntimeConfig(runtime),
           command: getCommand(runtime),
-        }))
+        }), ctx.llm)
         const handle = ctx.llm.registerAdapter([meta.providerId], adapter)
         adapterHandles.set(runtime, { handle, commandKey })
         adapterByRuntime.set(runtime, adapter)
         // Non-blocking pre-warm for newly enabled runtime
         setTimeout(() => {
-          void adapter.listModels(meta.providerId).catch(() => {})
+          void adapter.listCliModels().catch(() => {})
         }, 120).unref()
       } else if (existing) {
         try { existing.handle() } catch { /* ignore */ }
@@ -666,7 +682,7 @@ export async function apply(ctx, config) {
         agent: { type: 'string', required: true, description: `Target agent: ${RUNTIME_IDS.join(' | ')} | dsh` },
         task: { type: 'string', required: true, description: 'Clear task prompt for the worker agent.' },
         name: { type: 'string', description: 'Optional readable subagent name (lowercase letters/digits/hyphens, e.g. "kimi-ui").' },
-        model: { type: 'string', description: 'Optional model id from hub_list_agents.' },
+        model: { type: 'string', description: 'Exact model ID from hub_list_agents. A dsh: ID keeps the selected CLI and uses a DSH provider.' },
         reasoningEffort: { type: 'string', description: 'Optional reasoning effort (low, medium, high, max).' },
         cwd: { type: 'string', description: 'Optional working directory.' },
         workerId: { type: 'string', description: 'Optional workerId or subagent name to continue an existing worker.' },
