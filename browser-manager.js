@@ -1122,8 +1122,8 @@ export class AiBrowserManager {
       detected = detectBrowserExecutable(this.config.customExecutable)
       if (!detected) {
         const hint = process.platform === 'linux'
-          ? '未检测到 Chrome / Chromium / Edge。请在服务器执行 `sudo apt install -y chromium`（或 `chromium-browser`），或在「设置 → Agent 管理」中手动指定可执行文件路径。'
-          : '未检测到本地 Chrome / Edge / Chromium。请安装后重试，或在「设置 → Agent 管理」中指定可执行文件路径。'
+          ? '未检测到 Chrome / Chromium / Edge。请在服务器执行 `sudo apt install -y chromium`（或 `chromium-browser`），或在「插件 → dsh-agents-hub → 设置」中手动指定可执行文件路径。'
+          : '未检测到本地 Chrome / Edge / Chromium。请安装后重试，或在「插件 → dsh-agents-hub → 设置」中指定可执行文件路径。'
         throw browserError('BROWSER_LAUNCH_FAILED', hint)
       }
       const chromium = await loadPlaywrightChromium()

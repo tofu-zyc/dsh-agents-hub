@@ -139,7 +139,9 @@ export function buildCrossAgentHandoff({
   const toLabel = labelForRuntime(targetRuntime)
   const headerLines = [
     `<dsh-context-handoff from="${fromLabel}" to="${toLabel}">`,
-    'This DeepSeek Harness conversation previously ran with another agent/model. Below is the recent conversation context so you can continue seamlessly without asking the user to repeat themselves:',
+    session.inheritedEventCount > 0 && !hasExternalSession
+      ? 'This is a new thread from a retained conversation prefix. Use only this history and the current request. Later parent messages are outside this thread.'
+      : 'This DeepSeek Harness conversation previously ran with another agent/model. Below is the recent conversation context so you can continue seamlessly without asking the user to repeat themselves:',
     '',
     ...lines,
   ]

@@ -40,6 +40,7 @@ import { createHubOrchestrator } from './orchestrator.js'
 import { PermissionStore } from './permissions.js'
 import { describePackage, currentJob, globalPrefix, packageChoices, startChange } from './cli-manager.js'
 import { brewCommands } from './homebrew.js'
+import { createUpdateChecker } from './cli-updates.js'
 import { AiBrowserManager } from './browser-engine.js'
 
 export const name = 'dsh-agents-hub'
@@ -134,6 +135,7 @@ export class CliAgentsService extends TypertRemoteService {
     this.permissionStore = permissionStore
     this.syncRuntimes = syncRuntimes
     this.browserManager = browserManager
+    this.checkVersions = createUpdateChecker()
     this.quotaCache = null
     this.quotaCacheTime = 0
     this.quotaInflight = null
@@ -204,6 +206,11 @@ export class CliAgentsService extends TypertRemoteService {
       return [item.id, { ...info, alternatives }]
     }))
     return { packages: Object.fromEntries(entries), job: currentJob() }
+  }
+
+  async cliUpdates(force) {
+    const { packages } = await this.cliPackages()
+    return this.checkVersions(packages, force === true)
   }
 
   async manageCli(runtime, action, key) {
@@ -358,7 +365,7 @@ Object.defineProperty(CliAgentsService.prototype, '@deepseek-ai/dsh-typert-proto
     version: 1,
     methods: Object.freeze([
       'quotas', 'status', 'usage', 'resetUsage', 'mcpTools', 'permissions',
-      'setPermission', 'setMinimaxAdvisor', 'setModelOption', 'setRuntimeConfig', 'rescanRuntimes', 'cliPackages', 'manageCli',
+      'setPermission', 'setMinimaxAdvisor', 'setModelOption', 'setRuntimeConfig', 'rescanRuntimes', 'cliPackages', 'cliUpdates', 'manageCli',
       'browserStatus', 'browserPoll', 'browserAction', 'browserInput',
       'browserConfig', 'browserResolveHuman', 'browserClearProfile', 'browserClearSiteData',
     ].map(method =>
@@ -389,6 +396,13 @@ export class CliVirtualLlmAdapter extends LlmAdapter {
     return { id: provider, name: this.meta.providerName }
   }
 
+  inputModalities(model) {
+    if (model?.inputModalities?.length) return model.inputModalities
+    // The Codex app-server, Pi RPC and Claude stream-json transports all
+    // accept native images. Other adapters must opt in via their own catalog.
+    return ['codex', 'pi', 'claude'].includes(this.runtime) ? ['text', 'image'] : undefined
+  }
+
   async listModels(_provider) {
     const now = Date.now()
     if (this.cache && now - this.cacheTime < 60_000) {
@@ -406,6 +420,7 @@ export class CliVirtualLlmAdapter extends LlmAdapter {
         provider: this.meta.providerId,
         id: m.id,
         name: m.name,
+        inputModalities: this.inputModalities(m),
         ...(m.description ? { description: m.description } : {}),
       }))
       // Only cache when real models beyond `default` were discovered; never poison cache on timeout
@@ -450,6 +465,7 @@ export class CliVirtualLlmAdapter extends LlmAdapter {
       id: model,
       name: found?.name ?? (model === DEFAULT_MODEL_ID ? `${this.meta.name} 默认模型` : model),
       context: { contextWindow },
+      inputModalities: this.inputModalities(found),
       ...(efforts.length > 0 ? {
         reasoning: {
           efforts,
@@ -1159,7 +1175,7 @@ export async function apply(ctx, config) {
 
     const rtCfg = getRuntimeConfig(runtime)
     if (!isRuntimeEnabled(runtime)) {
-      throw new LlmError(`${RUNTIME_META[runtime].name} 当前未启用（可在「设置 → Agent 管理」中开启）。`, 'UNSUPPORTED_OPTION')
+      throw new LlmError(`${RUNTIME_META[runtime].name} 当前未启用（可在「插件 → dsh-agents-hub → 设置」中开启）。`, 'UNSUPPORTED_OPTION')
     }
 
     const command = getCommand(runtime)

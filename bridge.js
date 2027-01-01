@@ -6,6 +6,9 @@
  * @module dsh-plugin-cli-agents/bridge
  */
 import { existsSync } from 'node:fs'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { agentEvents } from '@deepseek-ai/dsh-agent'
 import {
@@ -84,10 +87,15 @@ const bindingViewSchema = {
  */
 export const bindingProjectionDefinition = {
   key: 'cliAgentsBinding',
-  stateVersion: 2,
+  stateVersion: 3,
   stateSchema: bindingStateSchema,
   init: () => ({ activeRuntime: null, sessions: {} }),
   apply: (state, event) => {
+    // A fork inherits the transcript, never its parent's mutable CLI threads.
+    // A normal session restore also has a marker, without the inherited flag.
+    if (event.type === 'session/end-seed' && event.data?.inherited === true) {
+      return { activeRuntime: state.activeRuntime, sessions: {} }
+    }
     const record = pluginRecordOf(event)
     if (!record || record.type !== BINDING_RECORD_TYPE) return state
     const data = record.data
@@ -136,8 +144,9 @@ export function readSessionBinding(session, projectionHandle) {
   }
   if (typeof session?.snapshotEvents === 'function') {
     let activeRuntime = null
-    const sessions = {}
+    let sessions = {}
     for (const ev of session.snapshotEvents()) {
+      if (ev.type === 'session/end-seed' && ev.data?.inherited === true) sessions = {}
       const record = pluginRecordOf(ev)
       if (record?.type === BINDING_RECORD_TYPE && record.data && typeof record.data === 'object') {
         if (typeof record.data.runtime === 'string') {
@@ -162,13 +171,6 @@ export function recordSessionBinding(session, runtime, externalSessionId) {
   appendPluginRecord(session, BINDING_RECORD_TYPE, payload)
 }
 
-/**
- * Build a plain-text prompt from claimed DSH UserMessages.
- * Preserves user-authored text and notes any attached file/image references.
- *
- * @param {readonly any[]} messages
- * @returns {{ prompt: string, imagePaths: string[] }}
- */
 const INTERNAL_DSH_NOTICE_KINDS = new Set([
   'user-approval',
   'sandbox-policy',
@@ -182,7 +184,17 @@ export function isSteerableMessage(msg) {
   return kind === 'user' || kind === 'agent-message' || kind === 'subagent-settled'
 }
 
-export function buildPromptFromMessages(messages) {
+// Uploaded names and IDs are not paths. Resolve them inside the host that runs
+// the CLI, never relative to the user's workspace or a guessed DSH home.
+function attachmentPath(store, type, ref) {
+  if (!ref) return
+  if (!ref.attachmentId) return typeof ref.path === 'string' ? ref.path : undefined
+  try {
+    return type === 'image' ? store?.imageHostPath?.(ref) : store?.fileHostPath?.(ref)
+  } catch { return undefined }
+}
+
+export function buildPromptFromMessages(messages, store, runtime) {
   const parts = []
   const imagePaths = []
   for (const msg of messages) {
@@ -200,10 +212,14 @@ export function buildPromptFromMessages(messages) {
         : text)
     }
     for (const block of msg.content) {
-      if (block?.type === 'image' && typeof block.attachment?.path === 'string') {
-        imagePaths.push(block.attachment.path)
-      } else if (block?.type === 'file' && typeof block.attachment?.path === 'string') {
-        parts.push(`[Attached file: ${block.attachment.path}]`)
+      if (block?.type !== 'image' && block?.type !== 'file') continue
+      const path = attachmentPath(store, block.type, block.attachment)
+      if (!path) {
+        parts.push('[Attachment unavailable: ' + block.type + '. Tell the user it could not be read.]')
+      } else if (block.type === 'image' && !block.offloaded && runtime !== 'qoder' && runtime !== 'zcode') {
+        imagePaths.push(path)
+      } else {
+        parts.push('[Attached ' + block.type + ': ' + path + ']')
       }
     }
   }
@@ -548,7 +564,59 @@ export function normalizeCliQuestions(rawQuestions) {
  * → `assistant/message` / `tool/call` / `tool/result` → `step/end` events, and
  * persists the external session id for multi-turn resume.
  */
-export async function executeCliTurnOnAgent({
+export async function executeCliTurnOnAgent(options) {
+  const store = options.ctx.get('attachments')
+  // A non-file-backed provider can return verified bytes only. Materialize
+  // those under generated names for this turn, including live follow-ups.
+  const paths = new Map()
+  const extensions = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif' }
+  let directory
+  let serial = 0
+  let pending = Promise.resolve()
+  const resolver = {
+    imageHostPath: ref => paths.get(ref.attachmentId) || store?.imageHostPath?.(ref),
+    fileHostPath: ref => store?.fileHostPath?.(ref),
+  }
+  function prepare(messages) {
+    if (!store?.readImage) return
+    const missing = []
+    for (const message of messages) {
+      if (INTERNAL_DSH_NOTICE_KINDS.has(message?.source?.kind) || !Array.isArray(message?.content)) continue
+      for (const part of message.content) {
+        const ref = part?.attachment
+        if (part?.type === 'image' && !part.offloaded && ref?.attachmentId && !attachmentPath(resolver, 'image', ref)) missing.push(ref)
+      }
+    }
+    if (!missing.length) return
+    pending = pending.then(async () => {
+      for (const ref of missing) {
+        if (paths.has(ref.attachmentId) || options.signal?.aborted) continue
+        try {
+          const { data, ref: verified } = await store.readImage(ref, options.signal)
+          const type = verified?.mediaType ?? ref.mediaType
+          if (!Object.hasOwn(extensions, type) || !data?.byteLength) continue
+          directory ??= await mkdtemp(join(tmpdir(), 'dsh-hub-image-'))
+          const file = join(directory, ++serial + extensions[type])
+          await writeFile(file, data, { flag: 'wx', mode: 0o600 })
+          paths.set(ref.attachmentId, file)
+        } catch { options.ctx.logger?.warn?.('Agents Hub: image attachment could not be loaded') }
+      }
+    })
+    return pending
+  }
+  try {
+    await prepare(options.claimedMessages)
+    options.signal?.throwIfAborted()
+    return await executePreparedTurn(options, messages => buildPromptFromMessages(messages, resolver, options.runtime), prepare)
+  } finally {
+    await pending
+    if (directory) await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {
+      options.ctx.logger?.warn?.('Agents Hub: temporary image cleanup failed')
+    })
+  }
+}
+
+async function executePreparedTurn({
   ctx,
   agent,
   turn,
@@ -568,8 +636,8 @@ export async function executeCliTurnOnAgent({
   bridgeDshTools = true,
   signal,
   runTurnImpl = runCliTurn,
-}) {
-  const { prompt, imagePaths } = buildPromptFromMessages(claimedMessages)
+}, build, prepare) {
+  const { prompt, imagePaths } = build(claimedMessages)
   if (!prompt.trim() && imagePaths.length === 0) return
 
   const meta = RUNTIME_META[runtime]
@@ -1103,7 +1171,13 @@ export async function executeCliTurnOnAgent({
   const nativeDispatchedSteerIds = new Set()
   let steerHandler = null
   const queuedBeforeSteerReady = []
+  let preparingSteer = null
   let pendingNativeSteerCommit = false
+
+  // DSH claims the whole inbox at once. Do not admit queued messages on
+  // the acknowledgement of an earlier native steer.
+  const allSteersAcknowledged = () => (agent?.inbox?.nextStep ?? [])
+    .every(m => !isSteerableMessage(m) || nativeDispatchedSteerIds.has(String(m.id)))
 
   const collectNewNextStepMessages = () => {
     const list = Array.isArray(agent?.inbox?.nextStep) ? agent.inbox.nextStep : []
@@ -1116,9 +1190,21 @@ export async function executeCliTurnOnAgent({
       fresh.push(m)
     }
     if (fresh.length === 0) return null
-    const built = buildPromptFromMessages(fresh)
-    if (!built.prompt.trim() && built.imagePaths.length === 0) return null
-    return { ...built, messages: fresh }
+    const deliver = () => {
+      const queued = agent.inbox?.nextStep ?? []
+      const remaining = fresh.filter(m => queued.some(item => item === m || (m.id && item.id === m.id)))
+      if (signal?.aborted || remaining.length === 0) return
+      const built = build(remaining)
+      if (!built.prompt.trim() && built.imagePaths.length === 0) return
+      dispatchSteerPayload({ ...built, messages: remaining })
+    }
+    const wait = prepare(fresh)
+    if (!wait && !preparingSteer) return deliver()
+    // A subsequent text-only message must not overtake a slow image read.
+    const ready = Promise.all([preparingSteer, wait]).then(deliver)
+      .catch(() => ctx.logger?.warn?.('Agents Hub: image follow-up failed'))
+      .finally(() => { if (preparingSteer === ready) preparingSteer = null })
+    preparingSteer = ready
   }
 
   const dispatchSteerPayload = (payload) => {
@@ -1132,7 +1218,7 @@ export async function executeCliTurnOnAgent({
         for (const m of payload.messages ?? []) {
           if (m?.id) nativeDispatchedSteerIds.add(String(m.id))
         }
-        if (!hasUnfinishedToolCalls() && (!live || live.ended || live.pendingToolCalls.length === 0)) {
+        if (allSteersAcknowledged() && !hasUnfinishedToolCalls() && (!live || live.ended || live.pendingToolCalls.length === 0)) {
           admitPendingSteerStep({ interruptActiveTools: false })
         } else {
           pendingNativeSteerCommit = true
@@ -1156,11 +1242,12 @@ export async function executeCliTurnOnAgent({
         dispatchSteerPayload(merged)
       }
     },
-    commitRepromptStep() {
+    commitRepromptStep({ interrupted = false } = {}) {
       pendingNativeSteerCommit = false
-      const claimed = admitPendingSteerStep({ interruptActiveTools: true })
+      const claimed = admitPendingSteerStep({ interruptActiveTools: interrupted })
+      if (!interrupted) resetPassUsage()
       const steerable = claimed.filter(isSteerableMessage)
-      const built = buildPromptFromMessages(steerable)
+      const built = build(steerable)
       return { ...built, messages: steerable }
     },
   }
@@ -1170,13 +1257,11 @@ export async function executeCliTurnOnAgent({
     try {
       offInboxInsert = ctx.on('agent/inbox/inserted', (ev) => {
         if (ev?.agent !== agent) return
-        const payload = collectNewNextStepMessages()
-        if (payload) dispatchSteerPayload(payload)
+        collectNewNextStepMessages()
       })
     } catch { /* mock ctx without event emitter */ }
   }
-  const initialSteer = collectNewNextStepMessages()
-  if (initialSteer) dispatchSteerPayload(initialSteer)
+  collectNewNextStepMessages()
 
   try {
     const permissionOverride = permissionStore?.getEffective?.(agent.id, runtime) ?? null
@@ -1329,7 +1414,7 @@ export async function executeCliTurnOnAgent({
           } else if (entry.committed) {
             appendToolResultRecord(result)
           }
-          if (pendingNativeSteerCommit && !hasUnfinishedToolCalls()) {
+          if (pendingNativeSteerCommit && allSteersAcknowledged() && !hasUnfinishedToolCalls()) {
             pendingNativeSteerCommit = false
             admitPendingSteerStep({ interruptActiveTools: false })
           }
@@ -1406,10 +1491,10 @@ export async function executeCliTurnOnAgent({
     // Flush any dispatched NATIVE mid-turn steer whose commit was deferred until tool/turn end.
     // Never swallow unprocessed `reprompt` steers that raced with turn completion — leave them
     // in `agent.inbox.nextStep` so `handleCliPreStep` wakes a fresh turn to answer them!
-    if (
+    if (allSteersAcknowledged() && (
       pendingNativeSteerCommit
       || (Array.isArray(agent?.inbox?.nextStep) && agent.inbox.nextStep.some(m => nativeDispatchedSteerIds.has(String(m?.id))))
-    ) {
+    )) {
       pendingNativeSteerCommit = false
       admitPendingSteerStep({ interruptActiveTools: false })
     }

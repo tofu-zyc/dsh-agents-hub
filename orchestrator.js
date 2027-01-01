@@ -200,7 +200,7 @@ function resolveRegisteredTool(toolsSvc, name, scope) {
   return undefined
 }
 
-function formatBatchOutcome(cleanName, first) {
+async function formatBatchOutcome(cleanName, first, ctx, signal) {
   const res = first?.result ?? first?.message ?? null
   const isError = Boolean(res?.isError || first?.error)
   const contentBlocks = res?.content ?? first?.message?.content
@@ -220,6 +220,20 @@ function formatBatchOutcome(cleanName, first) {
           images.push({ data: img.data, mimeType: img.mimeType || 'image/jpeg' })
         }
       }
+    }
+  }
+  // Native read_image and CUA return DSH image blocks. MCP expects the
+  // verified bytes, not the placeholder produced by extractTextFromBlocks.
+  if (!isError && !images.length && Array.isArray(contentBlocks)) {
+    for (const block of contentBlocks) {
+      if (block?.type !== 'image' || !block.attachment?.attachmentId || block.offloaded) continue
+      try {
+        const stored = await ctx?.get?.('attachments')?.readImage(block.attachment, signal)
+        if (stored?.data?.byteLength) images.push({
+          data: Buffer.from(stored.data).toString('base64'),
+          mimeType: stored.ref?.mediaType ?? block.attachment.mediaType,
+        })
+      } catch { signal?.throwIfAborted() }
     }
   }
   if (!text && res && !isError && rawVal !== undefined) {
@@ -1195,7 +1209,7 @@ export function createHubOrchestrator({
             } catch { /* ignore */ }
           }
           // Cold-boot fallback: when 0 sessions exist yet, inspect the default preset's scope
-          // so Settings -> Agent 管理 displays all bridged DSH plugin tools immediately.
+          // so the plugin settings panel displays all bridged DSH plugin tools immediately.
           if (probeAgent === undefined && defsByName.size === 0) {
             try {
               const presets = ctx.get('agentPresets')
@@ -1316,7 +1330,7 @@ export function createHubOrchestrator({
           agent: agentCtx.agent,
           signal,
         }, pipeline)
-        return formatBatchOutcome(cleanName, batch?.results?.[0])
+        return formatBatchOutcome(cleanName, batch?.results?.[0], ctx, signal)
       }
     }
 
@@ -1331,7 +1345,7 @@ export function createHubOrchestrator({
         const first = batch?.results?.[0]
         const errCode = first?.result?.error?.info?.code ?? first?.error?.code
         if (first && errCode !== 'UNKNOWN_TOOL') {
-          return formatBatchOutcome(cleanName, first)
+          return formatBatchOutcome(cleanName, first, ctx, signal)
         }
       } catch (err) {
         if (!def || typeof def.execute !== 'function') throw err
@@ -1347,34 +1361,9 @@ export function createHubOrchestrator({
         deferContext() {},
         concludeTurn() {},
       })
-      let output = ''
-      const images = []
-      if (raw && typeof raw === 'object' && raw._mcpImage?.data) {
-        images.push({ data: raw._mcpImage.data, mimeType: raw._mcpImage.mimeType || 'image/jpeg' })
-      }
-      if (typeof def.output?.render === 'function') {
-        try {
-          output = extractTextFromBlocks(def.output.render(safeArgs, raw))
-        } catch { /* fall back to JSON */ }
-      }
-      if (!output) {
-        try {
-          if (raw && typeof raw === 'object' && '_mcpImage' in raw) {
-            const { _mcpImage: _omit, ...rest } = raw
-            output = JSON.stringify(rest)
-          } else {
-            output = typeof raw === 'string' ? raw : JSON.stringify(raw)
-          }
-        } catch {
-          output = String(raw)
-        }
-      }
-      return {
-        tool: cleanName,
-        isError: false,
-        output: output || '(completed)',
-        ...(images.length > 0 ? { images } : {}),
-      }
+      let content
+      try { content = def.output?.render?.(safeArgs, raw) } catch { /* fall back to the raw value */ }
+      return formatBatchOutcome(cleanName, { result: { content, value: raw } }, ctx, signal)
     }
 
     throw new Error(`Tool "${cleanName}" is not registered in DSH (call dsh_list_tools to see available DSH plugin & MCP tools).`)

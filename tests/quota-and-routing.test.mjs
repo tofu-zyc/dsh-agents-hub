@@ -232,8 +232,7 @@ test('client.js registers UI slots and confirms CLI operations in settings', asy
     'conversation.hero.options',
     'conversation.composer.dock',
     'conversation.composer.dock',
-    'settings.section',
-    'settings.section.icon',
+    'plugins.bundle.config',
     'sidebar.session.row.leading',
     'conversation.session.panel.activity.item.status',
     'tool.call.toolview',
@@ -279,9 +278,8 @@ test('client.js registers UI slots and confirms CLI operations in settings', asy
   assert.equal(registered[5].opts.id, 'cli-agents-quota-hero')
   assert.equal(registered[6].opts.id, 'cli-agents-quota')
   assert.equal(registered[7].opts.id, 'cli-agents-cost')
-  assert.equal(registered[8].opts.id, 'cli-agents-quotas')
-  assert.equal(registered[9].opts.id, 'cli-agents-quotas')
-  assert.equal(registered[10].opts.id, 'cli-agents-row-icon')
+  assert.equal(registered[8].opts.key, 'dsh-agents-hub')
+  assert.equal(registered[9].opts.id, 'cli-agents-row-icon')
 
   // Verify hero OrcaAgentSwitcher handles sessionId=undefined (directory=null) with stable getSnapshot
   const heroEntry = registered[0]
@@ -546,6 +544,8 @@ test('dsh-agents-hub keeps global outermost agent/pre-step after same-id agent d
   }
   fakeCtx.root.reflect = { provide() {}, get() { return undefined } }
   fakeCtx.reflect = fakeCtx.root.reflect
+  // Cordis 4.3 registers services through Context.services instead of reflect.
+  fakeCtx[Symbol.for('cordis.services')] = fakeCtx.reflect
   await apply(fakeCtx, { codex: { enabled: false }, doubao: { enabled: false } })
 
   // Simulate preset child mounting a prepended pre-step hook right before agent/created
@@ -1284,6 +1284,7 @@ test('index.js ensureOutermostPreStep guards against Cordis 4.3 FiberError(NOT_L
     fiber: fakeFiber,
     root: { provide() {}, reflect },
     reflect,
+    [Symbol.for('cordis.services')]: reflect,
     provide() {},
     logger: { info() {}, warn() {}, error() {} },
     agents: { values: () => [], get: (id) => (id === 'sess-race' ? fakeAgent : undefined) },

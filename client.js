@@ -1,5 +1,5 @@
 /**
- * Browser half of `dsh-agents-hub` (v0.1.0).
+ * Browser half of `dsh-agents-hub`.
  *
  * Pure Orca-style Agent-first workflow aligned 1-to-1 with DSH's native design tokens:
  *   1. Top Agent Switcher (`conversation.hero.agentPreset` on new session &
@@ -10,7 +10,7 @@
  *   3. Current-Agent Quota / DSH Balance Pill (`conversation.hero.options` &
  *      `conversation.composer.dock`) — displays ONLY the active CLI Agent's quota card,
  *      or DSH's live account balance when on DSH 原生模式.
- *   4. Full Subscription Quota Overview in Settings (`settings.section` + `settings.section.icon`)
+ *   4. Agents Hub configuration in Plugins (`plugins.bundle.config`)
  *      — clean single-column DSH-native stacked cards for all CLI subscriptions & DSH balance.
  *   5. Sidebar Session Row Agent Icon (`sidebar.session.row.leading`).
  */
@@ -30,7 +30,6 @@ window.__ModuleLoader__.load({
     const TEAM_ICON_SLOT_KEY = 'conversation.input.model.teamIcon'
     const TEAM_PANE_SLOT_KEY = 'conversation.input.model.pane'
     const LAST_MODEL_STORAGE_KEY = 'dsh-cli-agents:last-model-by-agent:v1'
-    const SETTINGS_SECTION_ID = 'cli-agents-quotas'
 
     const PICKER_WIDTH = 368
     const AGENT_MENU_WIDTH = 316
@@ -1167,6 +1166,22 @@ window.__ModuleLoader__.load({
         }
       }
 
+      let checking
+      const checkUpdates = (force = false) => {
+        if (checking) return checking
+        if (!force && state.updates && Date.now() - state.updates.checkedAt < 5 * 60_000) return
+        const rpc = ctx.connection?.rpc
+        if (!rpc?.call) return
+        emit({ ...state, checking: true, checkError: null })
+        checking = Promise.resolve().then(async () => {
+          const response = await rpc.call('/api', 'cliAgents/cliUpdates', { args: { force } })
+          if (!response?.ok || !response.value?.items) throw new Error('暂时无法检查 CLI 版本')
+          emit({ ...state, updates: response.value, checking: false })
+        }).catch(() => emit({ ...state, checking: false, checkError: '暂时无法检查 CLI 版本，请稍后重试。' }))
+          .finally(() => { checking = null })
+        return checking
+      }
+
       const applyRuntimes = (list) => {
         const arr = Array.isArray(list) ? list : []
         const byId = {}
@@ -1174,6 +1189,7 @@ window.__ModuleLoader__.load({
           if (item && item.id) byId[item.id] = item
         }
         emit({
+          ...state,
           status: 'ready',
           runtimes: arr,
           byId,
@@ -1238,6 +1254,7 @@ window.__ModuleLoader__.load({
         load,
         setRuntimeConfig,
         rescan,
+        checkUpdates,
         async packages(args) {
           const method = args ? 'cliAgents/manageCli' : 'cliAgents/cliPackages'
           const resp = await ctx.connection.rpc.call('/api', method, { args: args || {} })
@@ -1830,9 +1847,97 @@ window.__ModuleLoader__.load({
     }
 
     // ------------------------------------------------------------------------
-    // Shared Quota Bars Renderer (used by both Single-Agent Popover & Settings)
+    // Conversation history and follow-up status
     // ------------------------------------------------------------------------
 
+    // Keep the original transcript. Fork at a completed boundary so no
+    // queued prompt, partial tool call or later response travels into the child.
+    async function rewindPoint(binding, messageId) {
+      const snapshot = binding.session.getSnapshot()
+      if (snapshot.running || snapshot.inbox?.hasUnsettled) throw new Error('请先等当前任务和待发消息处理完毕。')
+      const locate = () => {
+        const { entries, hasMore } = binding.eventSource.getSnapshot()
+        const events = entries.filter(row => row.type === 'event').map(row => row.event)
+        const at = events.findIndex(ev => ev.type === 'user/message' && ev.data.id === messageId)
+        if (at < 0) throw new Error('没有找到这条消息，请刷新后重试。')
+        const message = events[at].data
+        const cut = events.slice(0, at).findLast(ev => ev.type === 'turn/end' || ev.type === 'step/end'
+          || (ev.type === 'user/message' && ev.data.source?.kind === 'user'))
+        if (!cut && hasMore) return null
+        return {
+          atSeq: cut?.seq,
+          prompt: message.content.filter(block => block.type === 'text').map(block => block.text).join('\n'),
+          attachments: message.content.some(block => block.type === 'image' || block.type === 'file'),
+        }
+      }
+      const point = locate()
+      if (point) return point
+      await binding.session.loadThrough(0)
+      const loaded = locate()
+      if (!loaded) throw new Error('较早的对话尚未载入，无法确认回退位置。')
+      return loaded
+    }
+
+    async function rewind(scope, sessionId, messageId, canCreate) {
+      const { sessions, uiWorkspace, conversation } = scope
+      const binding = sessions.binding(sessionId)
+      if (!binding) return
+      const input = conversation.input.for(binding.ctx)
+      try {
+        const point = await rewindPoint(binding, messageId)
+        if (point.atSeq === undefined && !canCreate) throw new Error('回退第一条消息需要新建会话权限。')
+        const note = point.attachments ? '这条消息的附件需要重新添加。' : ''
+        if (!window.confirm('回退到这条消息之前？\n\n将在新会话里保留之前的对话，并将这条消息的文字放回输入框。原会话和工作区文件都会保留。' + note)) return
+        if (sessions.binding(sessionId) !== binding) return
+        const live = binding.session.getSnapshot()
+        if (live.running || live.inbox?.hasUnsettled) throw new Error('会话刚收到新任务，请稍后再回退。')
+        if (point.atSeq === undefined) {
+          uiWorkspace.startSession(undefined, { prompt: point.prompt, whenDraftExists: 'append' })
+          return
+        }
+        const child = await uiWorkspace.forkSession(sessionId, undefined, { atSeq: point.atSeq })
+        await sessions.using(child, { source: 'controllerOperation' }, async ref => {
+          const target = await ref.ready
+          const result = conversation.input.requestDraftInitialization(target, { prompt: point.prompt, whenDraftExists: 'keep' })
+          uiWorkspace.openSession(child)
+          if (result !== 'applied') conversation.input.for(target.ctx).notify('info', '已回退，已有草稿未被覆盖。')
+        })
+      } catch (error) {
+        input.notify('error', error?.message || '回退失败，原会话已保留。')
+      }
+    }
+
+    function RewindAction({ messageId, sessionId, scope, useAccess, useSession }) {
+      const [busy, setBusy] = React.useState(false)
+      const canFork = useAccess('session/fork')
+      const canCreate = useAccess('session/create')
+      const running = useSession(s => s.running || s.inbox?.hasUnsettled)
+      if (!canFork || !messageId || !sessionId) return null
+      return h('button', {
+        type: 'button', className: 'ca-rewind-btn', disabled: busy || running,
+        title: running ? '当前任务结束后可回退' : '回退到这条消息之前，保留原会话',
+        'aria-label': '回退到这里', 'data-action-ongoing': busy || undefined,
+        onClick: async e => {
+          e.stopPropagation()
+          if (busy || running) return
+          setBusy(true)
+          try { await rewind(scope, sessionId, messageId, canCreate) } finally { setBusy(false) }
+        },
+      }, h('svg', { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+        strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
+        h('path', { d: 'M3 11a9 9 0 1 1 2.6 7M3 5v6h6M12 7v5l3 2' })))
+    }
+
+    function SteerNotice({ useSession, useProjection }) {
+      const count = useSession(s => s.inbox?.steering?.length || 0)
+      const binding = useProjection(BINDING_PROJECTION_KEY)
+      const runtime = selectedRuntime(EMPTY_DIR_STATE, useProjection(MODEL_PROJECTION_KEY), binding)
+      if (!count || !runtime || !AGENTS[runtime]) return null
+      return h('div', { className: 'ca-steer-notice', role: 'status' },
+        count + ' 条插话已排队 · ' + (runtime === 'codex' || runtime === 'pi' ? '等待当前助手接收' : '当前回复结束后续答'))
+    }
+
+    // Shared quota bars in the popover and plugin settings.
     function QuotaCardBody({ card }) {
       if (!card) return h('div', { className: 'ca-qcard-note' }, '正在读取额度…')
       const hasWindows = Array.isArray(card.windows) && card.windows.length > 0
@@ -2799,7 +2904,7 @@ window.__ModuleLoader__.load({
     // (`conversation.hero.options` & `conversation.composer.dock`)
     // ------------------------------------------------------------------------
 
-    function ActiveAgentQuotaPill({ directory, loadModels, useProjection, quotaStore, balanceStore, align = 'left', prefer = 'top', useMediaQuery }) {
+    function ActiveAgentQuotaPill({ directory, loadModels, useProjection, quotaStore, balanceStore, runtimeStatusStore, align = 'left', prefer = 'top', useMediaQuery }) {
       const isSheet = useNarrowSheet(useMediaQuery)
       const quotas = useStore(quotaStore)
       const balance = useStore(balanceStore)
@@ -2860,6 +2965,9 @@ window.__ModuleLoader__.load({
         }
       }, [open])
 
+      const available = useStore(runtimeStatusStore).updates?.items?.[activeRuntime]
+      const reminder = available?.status === 'available'
+        ? 'CLI 可更新至 v' + available.latest + ' · 插件 → dsh-agents-hub → 设置' : null
       const primaryWindow = activeCard?.windows?.[0] ?? null
       const summaryText = compactQuotaSummary(activeCard)
       const pillTone = primaryWindow ? quotaTone(primaryWindow.remainingPercent) : 'neutral'
@@ -2903,6 +3011,7 @@ window.__ModuleLoader__.load({
             ),
           ),
 
+          reminder ? h('div', { className: 'ca-cli-reminder', title: available.via }, reminder) : null,
           isNative
             ? h('div', { className: 'ca-dsh-bal-body' },
                 balance.status === 'ready' && (balance.wallets.length > 0 || balance.bonusWallets.length > 0)
@@ -2930,7 +3039,7 @@ window.__ModuleLoader__.load({
               ),
 
           h('div', { className: 'ca-quota-foot' },
-            h('span', { className: 'ca-quota-foot-hint' }, '全部订阅档次、积分与统计可在「设置 → Agent 管理」查看'),
+            h('span', { className: 'ca-quota-foot-hint' }, '全部订阅档次、积分与统计可在「插件 → dsh-agents-hub → 设置」查看'),
             updatedAt ? h('span', { className: 'ca-quota-age' }, formatUpdatedAge(updatedAt)) : null,
           ),
         ],
@@ -2957,6 +3066,14 @@ window.__ModuleLoader__.load({
           : (activeCard?.name || AGENTS[activeRuntime]?.name || '订阅额度')
       }
 
+      // Keep the primary percentage readable even when adjacent dock items grow.
+      const percent = primaryWindow && !isNative ? primaryWindow.remainingPercent + '%' : ''
+      const split = percent ? pillLabel.indexOf(percent) : -1
+      const reading = split < 0 ? pillLabel : [
+        h('span', { key: 'label', className: 'ca-quota-prefix' }, pillLabel.slice(0, split).trimEnd()),
+        h('span', { key: 'value', className: 'ca-quota-value' }, percent),
+        h('span', { key: 'rest', className: 'ca-quota-rest' }, pillLabel.slice(split + percent.length)),
+      ]
       return h('span', { className: 'ca-dock-anchor', 'data-cli-agents-quota': prefer === 'bottom' ? 'hero' : 'dock' },
         h('button', {
           ref: pillRef,
@@ -2964,7 +3081,9 @@ window.__ModuleLoader__.load({
           className: 'ca-dock-pill',
           'aria-haspopup': 'dialog',
           'aria-expanded': open,
-          title: isNative ? '查看 DeepSeek 当前余额' : `查看 ${activeCard?.name || '当前 Agent'} 订阅额度`,
+          title: isNative ? '查看 DeepSeek 当前余额' : `查看 ${activeCard?.name || '当前 Agent'} 订阅额度 · ${pillLabel}`,
+          'aria-label': reminder ? pillLabel + ' · ' + reminder : pillLabel,
+          'data-cli-update': reminder ? 'available' : undefined,
           onClick: () => {
             const next = !open
             setOpen(next)
@@ -2976,9 +3095,9 @@ window.__ModuleLoader__.load({
         },
           h('span', { className: 'ca-dock-pill-main' },
             h(AgentIcon, { runtime: activeRuntime || 'native', size: 13 }),
-            h('span', { className: 'ca-dock-text' }, pillLabel),
+            h('span', { className: 'ca-dock-text' }, reading),
           ),
-          pillBar,
+          pillBar ? h('span', { className: 'ca-mini-space', 'aria-hidden': true }, pillBar) : null,
           isSheet && prefer === 'bottom'
             ? h('span', { className: 'ca-dock-hero-chev', 'aria-hidden': 'true' }, '›')
             : null,
@@ -3215,6 +3334,7 @@ window.__ModuleLoader__.load({
             if (next.job?.running) timer = setTimeout(scan, 1400)
             else if (job?.running) {
               void runtimeStatusStore.load()
+              void runtimeStatusStore.checkUpdates(true)
               void quotaStore.load(true)
             }
           } catch (err) {
@@ -3227,6 +3347,11 @@ window.__ModuleLoader__.load({
         return () => { disposed = true; clearTimeout(timer) }
       }, [runtimeStatus.updatedAt, job?.key, job?.running])
 
+      const updateItems = runtimeStatus.updates?.items ?? {}
+      const checks = Object.entries(updateItems).filter(([id, check]) => catalog.packages?.[id]?.key === check.key)
+      const newer = checks.filter(([, check]) => check.status === 'available').length
+      const failures = checks.filter(([, check]) => check.status === 'unavailable').length
+      const checked = checks.filter(([, check]) => check.status === 'current').length
       const confirmAction = async () => {
         if (!pending || busy) return
         setWorking(true)
@@ -3277,6 +3402,7 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         void runtimeStatusStore.load()
+        void runtimeStatusStore.checkUpdates()
         void quotaStore.load(false)
         void balanceStore.load(false)
         void usageStore.load()
@@ -3357,6 +3483,7 @@ window.__ModuleLoader__.load({
                 setPending(null)
                 setPackageError('')
                 await runtimeStatusStore.rescan()
+                void runtimeStatusStore.checkUpdates(true)
                 void quotaStore.load(true)
                 void balanceStore.load(true)
                 void usageStore.load()
@@ -3383,6 +3510,14 @@ window.__ModuleLoader__.load({
           ),
           h('div', { className: 'ca-qcard-note' },
             '安装、更新和卸载在运行 DSH 的主机上执行。右侧开关只控制接入。请先结束目标 CLI 的运行任务，再更新或卸载。'),
+          h('div', { className: 'ca-cli-check' },
+            h('span', { role: 'status' }, runtimeStatus.checkError || (runtimeStatus.checking
+              ? '正在检查 CLI 版本…'
+              : [newer ? newer + ' 个可更新' : '', checked ? checked + ' 个无需更新' : '',
+                failures ? failures + ' 个检查失败' : ''].filter(Boolean).join(' · ') || '仅检查可识别的安装来源')),
+            h('button', { type: 'button', className: 'ca-rt-path-btn', disabled: busy || runtimeStatus.checking,
+              onClick: () => void runtimeStatusStore.checkUpdates(true) }, '检查更新'),
+          ),
           packageError ? h('div', { className: 'ca-err-bar', role: 'alert' }, packageError) : null,
           runtimeStatus.error ? h('div', { className: 'ca-err-bar' }, runtimeStatus.error) : null,
           h('div', { className: 'ca-rt-list' },
@@ -3403,6 +3538,7 @@ window.__ModuleLoader__.load({
               const primary = catalog.packages?.[item.id]
               const choices = primary ? [primary, ...(primary.alternatives || [])] : []
               const pkg = choices.find(option => option.key === installKeys[item.id]) || primary
+              const check = pkg && updateItems[item.id]?.key === pkg.key ? updateItems[item.id] : null
               const confirm = pending?.runtime === item.id && pending?.key === pkg?.key && !busy
               const operation = job?.id === item.id ? job : null
               const isSaving = busy || runtimeStatus.savingId === item.id || runtimeStatus.savingId === '__all__'
@@ -3470,6 +3606,10 @@ window.__ModuleLoader__.load({
                       : h('span', null, sourceLabel(pkg)),
                     pkg.version ? h('span', { className: 'ca-cli-ver', title: pkg.version },
                       'v' + String(pkg.version).replace(/^v/, '').split(',')[0]) : null,
+                    check?.status === 'available' ? h('span', { className: 'ca-rt-badge ca-cli-new', title: check.via },
+                      '可更新至 v' + check.latest) : null,
+                    check?.status === 'unavailable' ? h('span', { className: 'ca-cli-note' }, '版本检查失败') : null,
+                    check?.status === 'unsupported' ? h('span', { className: 'ca-cli-note' }, '请从原渠道检查版本') : null,
                     pkg.community ? h('span', { className: 'ca-rt-badge ca-rt-badge-warn' }, '第三方') : null,
                     pkg.external ? h('span', { className: 'ca-rt-badge ca-rt-badge-muted' }, '当前使用其他来源') : null),
                   h('div', { className: 'ca-rt-actions' },
@@ -5269,8 +5409,8 @@ window.__ModuleLoader__.load({
                   state.installed
                     ? `复用本机 ${state.browserName || 'Chromium'} · 支持无桌面 Linux 与手机接管 · 虚拟鼠标 60 FPS 动画`
                     : (state.platform === 'linux'
-                        ? '请在服务器安装：sudo apt install -y chromium，或在「设置 → Agent 管理」指定路径。'
-                        : '请安装 Chrome / Edge，或在「设置 → Agent 管理」手动指定浏览器路径。')),
+                        ? '请在服务器安装：sudo apt install -y chromium，或在「插件 → dsh-agents-hub → 设置」指定路径。'
+                        : '请安装 Chrome / Edge，或在「插件 → dsh-agents-hub → 设置」手动指定浏览器路径。')),
                 state.installed ? h('button', {
                   type: 'button',
                   className: 'ca-ab-start-btn',
@@ -5742,9 +5882,9 @@ window.__ModuleLoader__.load({
 
 /* Current-Agent Single-Card Quota / Balance Pill & Popover */
 .ca-dock-anchor{display:inline-flex;min-width:0;max-width:100%;overflow:hidden;font-size:calc(var(--dsh-content-font-size-secondary,13px) - 1px);line-height:20px}
-.ca-dock-pill{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%;overflow:hidden;padding:2px 8px;border:none;border-radius:var(--dsw-radius-sm,7px);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-variant-numeric:tabular-nums;white-space:nowrap;cursor:pointer;transition:background .12s ease,color .12s ease}
+.ca-dock-pill{display:inline-flex;box-sizing:border-box;align-items:center;gap:6px;min-width:0;max-width:100%;overflow:hidden;padding:2px 8px;border:none;border-radius:var(--dsw-radius-sm,7px);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-variant-numeric:tabular-nums;white-space:nowrap;cursor:pointer;transition:background .12s ease,color .12s ease}
 .ca-dock-pill:hover,.ca-dock-pill[aria-expanded='true']{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
-.ca-dock-text{color:var(--dsw-alias-label-secondary);font-size:12px;font-weight:400}
+.ca-dock-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-secondary);font-size:12px;font-weight:400}
 .ca-dock-pill:hover .ca-dock-text,.ca-dock-pill[aria-expanded='true'] .ca-dock-text{color:var(--dsw-alias-label-primary)}
 .ca-mini-bar{width:26px;height:3.5px;border-radius:999px;background:var(--dsw-alias-border-l2,rgba(128,128,128,.2));overflow:hidden;display:inline-flex}
 .ca-mini-fill{height:100%;border-radius:999px}
@@ -5765,6 +5905,11 @@ window.__ModuleLoader__.load({
 .ca-quota-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;padding-top:8px;border-top:1px solid var(--dsw-alias-border-l1)}
 .ca-quota-foot-hint{font-size:11px;color:var(--dsw-alias-label-tertiary)}
 
+/* User-message history and steering */
+.ca-rewind-btn{display:inline-grid;place-items:center;width:24px;height:24px;padding:0;border:0;border-radius:6px;color:var(--dsw-alias-label-secondary);background:none;cursor:pointer}
+.ca-rewind-btn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+.ca-rewind-btn:disabled{opacity:.45;cursor:default}
+.ca-steer-notice{padding:5px 10px;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.45}
 /* Shared Quota Progress Bars */
 .ca-qcard-badges{display:flex;align-items:center;gap:5px;flex:none}
 .ca-qcard-plan{padding:1px 7px;border-radius:var(--dsw-radius-sm,6px);background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary);font-size:11px;font-weight:500}
@@ -5792,8 +5937,8 @@ window.__ModuleLoader__.load({
 .ca-qcard-ext-subtle{color:var(--dsw-alias-label-secondary);font-weight:400}
 
 /* Settings Page — Stacked Full-Width Native DSH Cards (matches 账号与余额) */
-.ca-set-page{display:flex;flex-direction:column;gap:14px;padding:2px 0 24px;color:var(--dsw-alias-label-primary)}
-.ca-set-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 2px}
+.ca-set-page{display:flex;flex-direction:column;gap:14px;container:ca-settings / inline-size;box-sizing:border-box;width:100%;min-width:0;padding:2px 0 24px;color:var(--dsw-alias-label-primary)}
+.ca-set-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:0 2px}
 .ca-set-head-copy{display:flex;flex-direction:column;gap:3px;min-width:0}
 .ca-set-title{font-size:15px;font-weight:600;color:var(--dsw-alias-label-primary)}
 .ca-set-sub{font-size:12px;color:var(--dsw-alias-label-tertiary)}
@@ -5802,7 +5947,7 @@ window.__ModuleLoader__.load({
 .ca-set-refresh:disabled{opacity:.5;cursor:default}
 
 .ca-set-card{display:flex;flex-direction:column;gap:12px;padding:16px 18px;border:1px solid var(--dsw-alias-border-l1);border-radius:14px;background:var(--dsw-alias-bg-layer-1,transparent)}
-.ca-set-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.ca-set-card-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
 .ca-set-card-id{display:flex;align-items:center;gap:8px;min-width:0}
 .ca-set-card-name{font-size:14px;font-weight:600;color:var(--dsw-alias-label-primary)}
 .ca-set-bal-hero{font-size:18px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-primary)}
@@ -5938,6 +6083,11 @@ window.__ModuleLoader__.load({
 .ca-rt-badge-muted{background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.1));color:var(--dsw-alias-label-tertiary)}
 .ca-rt-path{font-size:11px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 .ca-cli-pkg{display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;margin-left:25px;font-size:12px;color:var(--dsw-alias-label-secondary)}
+.ca-cli-check{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-top:10px;color:var(--dsw-alias-label-secondary);font-size:12px}
+.ca-cli-new,.ca-cli-reminder{color:var(--dsw-alias-brand-primary,#4d6bfe);background:rgba(77,107,254,.09)}
+.ca-cli-reminder{padding:7px 10px;border-radius:8px;margin-bottom:10px;line-height:1.5}
+.ca-dock-pill[data-cli-update]{position:relative}
+.ca-dock-pill[data-cli-update]::after{content:'';position:absolute;top:2px;left:2px;border-radius:50%;width:5px;height:5px;background:var(--dsw-alias-brand-primary,#4d6bfe)}
 .ca-cli-source,.ca-cli-running{display:flex;align-items:center;flex-wrap:wrap;gap:5px}
 .ca-cli-source{flex:1 1 155px;min-width:0;overflow-wrap:anywhere}
 .ca-cli-ver{font-size:11px;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-tertiary)}
@@ -5972,7 +6122,14 @@ window.__ModuleLoader__.load({
 /* Desktop-neutral helper wrappers for redesigned mobile UI */
 .ca-agent-menu-scroll{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain}
 .ca-agent-opt-ico{display:contents}
-.ca-dock-pill-main{display:inline-flex;align-items:center;gap:6px;min-width:0;flex:0 1 auto}
+.ca-dock-pill-main{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%;overflow:hidden;flex:0 0 auto}
+.ca-dock-pill-main>:first-child{flex:none}
+.ca-dock-text:has(.ca-quota-value){display:inline-flex;align-items:baseline}
+.ca-quota-prefix,.ca-quota-rest{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:pre}
+.ca-quota-value{flex:none;margin-inline-start:.3em}
+.ca-quota-rest{flex-shrink:12}
+.ca-mini-space{display:flex;width:26px;flex:0 1 26px;min-width:0;overflow:hidden;container:ca-mini / inline-size}
+@container ca-mini (width < 26px){.ca-mini-bar{display:none}}
 .ca-dock-hero-chev{display:none;flex:none;color:var(--dsw-alias-label-tertiary);font-size:15px;line-height:1;margin-left:4px}
 .ca-quota-head-actions{display:inline-flex;align-items:center;gap:6px;flex:none}
 .ca-perm-head-right{display:inline-flex;align-items:center;gap:6px;flex:none}
@@ -6257,7 +6414,7 @@ window.__ModuleLoader__.load({
   .ca-tool-right{margin-left:auto}
   .ca-tool-open-btn{height:28px;padding:0 10px;font-size:12px;border-radius:8px}
 
-  /* Settings -> Agent 管理 mobile polish */
+  /* Compact settings controls for touch input. */
   .ca-set-head{flex-direction:column;align-items:stretch;gap:10px}
   .ca-set-head-actions{display:flex;width:100%}
   .ca-set-refresh{width:100%;height:38px;border-radius:10px;justify-content:center;font-size:13px;font-weight:500}
@@ -6281,8 +6438,18 @@ window.__ModuleLoader__.load({
   .ca-perm-foot{flex-wrap:wrap;gap:6px}
 }
 
+/* The plugin detail column can be narrow even on a desktop monitor. */
+@container ca-settings (max-width: 580px){
+  .ca-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .ca-set-card{padding:12px}
+  .ca-set-head-copy,.ca-set-head-actions,.ca-set-card-id,.ca-qcard-badges{min-width:0;max-width:100%;flex-wrap:wrap}
+  .ca-rt-editor,.ca-rt-subrow,.ca-rt-actions,.ca-agent-usage-row,.ca-set-perm-head,.ca-set-advisor-row,.ca-perm-foot{flex-wrap:wrap;padding-left:0}
+  .ca-rt-path,.ca-rt-input{min-width:0;flex:1 1 140px}
+  .ca-cli-pkg{margin-left:0}
+  .ca-advisor-select{max-width:100%;box-sizing:border-box}
+}
 @media (max-width: 420px){
-  .ca-mini-bar{display:none}
+  .ca-mini-space{display:none}
 }
 
 /* Built-in AI Browser Right-Sidebar Panel & 60 FPS Virtual Cursor Viewport */
@@ -6377,6 +6544,7 @@ window.__ModuleLoader__.load({
 
         const warmTimer = setTimeout(() => {
           void runtimeStatusStore.load()
+          void runtimeStatusStore.checkUpdates()
           void quotaStore.load(false)
           void balanceStore.load(false)
           void usageStore.load()
@@ -6388,8 +6556,12 @@ window.__ModuleLoader__.load({
         const interval = setInterval(() => {
           if (document.visibilityState === 'visible') void quotaStore.load(false)
         }, 120_000)
+        const updateInterval = setInterval(() => {
+          if (document.visibilityState === 'visible') void runtimeStatusStore.checkUpdates()
+        }, 6 * 3600_000)
         const onReset = ctx.on('connection/reset', () => {
           void runtimeStatusStore.load()
+          void runtimeStatusStore.checkUpdates()
           void quotaStore.load(false)
           void balanceStore.load(false)
           void usageStore.load()
@@ -6403,6 +6575,7 @@ window.__ModuleLoader__.load({
         ctx.effect(() => () => {
           clearTimeout(warmTimer)
           clearInterval(interval)
+          clearInterval(updateInterval)
           if (typeof onReset === 'function') onReset()
           if (typeof onAccountChange === 'function') onAccountChange()
         })
@@ -6512,7 +6685,7 @@ window.__ModuleLoader__.load({
           ]) {
             scope.slots.inject(name, () => scope.slots.register(
               { name, id, order, inject: directoryPropsFor },
-              props => h(ActiveAgentQuotaPill, { ...props, quotaStore, balanceStore, align, prefer }),
+              props => h(ActiveAgentQuotaPill, { ...props, quotaStore, balanceStore, runtimeStatusStore, align, prefer }),
             ))
           }
         })
@@ -6526,23 +6699,10 @@ window.__ModuleLoader__.load({
           props => h(SessionCostPill, { ...props, quotaStore, usageStore }),
         ))
 
-        // 5. Settings Section — Full Overview of Agent Integration, Subscriptions, Token Usage, USD Cost, Permissions & MCP Bridge
-        ctx.slots.inject('settings.section', () => ctx.slots.register(
-          {
-            name: 'settings.section',
-            id: SETTINGS_SECTION_ID,
-            order: 2,
-            label: () => 'Agent 管理',
-          },
+        // The configuration belongs to this package's Settings tab.
+        ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register(
+          { name: 'plugins.bundle.config', key: 'dsh-agents-hub' },
           () => h(QuotasSettingsPage, { quotaStore, balanceStore, usageStore, mcpToolsStore, permissionStore, runtimeStatusStore, aiBrowserStore }),
-        ))
-
-        ctx.slots.inject('settings.section.icon', () => ctx.slots.register(
-          {
-            name: 'settings.section.icon',
-            id: SETTINGS_SECTION_ID,
-          },
-          ({ size }) => h(GaugeNavIcon, { size: size || 16 }),
         ))
 
         // 6. Sidebar Session Row Brand Icon + Subagent Panel Brand Status Icon
@@ -6596,6 +6756,19 @@ window.__ModuleLoader__.load({
               try { d() } catch { /* ignore */ }
             }
           }
+        })
+
+        ctx.inject(['uiWorkspace', 'conversation'], scope => {
+          if (!scope.uiWorkspace?.forkSession || !scope.conversation?.input) return
+          scope.slots.inject('conversation.chat.user-actions', () => scope.slots.register(
+            { name: 'conversation.chat.user-actions', id: 'agents-hub-rewind', order: 40,
+              inject: sessionId => ({ scope, sessionId }) },
+            RewindAction,
+          ))
+          scope.slots.inject('conversation.input.dock', () => scope.slots.register(
+            { name: 'conversation.input.dock', id: 'agents-hub-steering', order: 21 },
+            SteerNotice,
+          ))
         })
 
         // 8. Soft-optional Right-Sidebar AI Browser Tab (interactive live Screencast + 60 FPS virtual cursor)

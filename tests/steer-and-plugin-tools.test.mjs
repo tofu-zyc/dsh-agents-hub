@@ -429,7 +429,7 @@ test('executeCliTurnOnAgent handles Tier-1 native steer (deferred during active 
       bus2.emit('agent/inbox/inserted', { agent: agent2, message: steerMsg })
       await new Promise(r => setImmediate(r))
       // Driver cancels pass 1 and commits reprompt step before starting pass 2
-      const committed = steerChannel.commitRepromptStep()
+      const committed = steerChannel.commitRepromptStep({ interrupted: true })
       assert.match(committed.prompt, /\[来自协同 Agent 的实时消息\]/)
       assert.match(committed.prompt, /换方向/)
       onEvent({ type: 'text-delta', text: '已按新方向继续' })
@@ -682,7 +682,7 @@ test('executeCliTurnOnAgent preserves disjoint inputTokens, accumulates non-cumu
   assert.equal(msg2.data.usage.outputTokens, 200)
 })
 
-test('ACP (agy) mid-turn steer clears prior cancel timer so slower steered pass is not killed prematurely', async (t) => {
+test('ACP (agy) queues regular messages without cancelling the initial response', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'cli-agents-agy-steer-'))
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
   const mockAcp = join(dir, 'mock-agy-acp.cjs')
@@ -715,9 +715,9 @@ test('ACP (agy) mid-turn steer clears prior cancel timer so slower steered pass 
           send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'agy-sess-1', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking pass 1...' } } } })
           const timer = setTimeout(() => {
             activePrompt = null
-            send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'agy-sess-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'PASS1_SHOULD_BE_CANCELLED' } } } })
+            send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'agy-sess-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'PASS1_FINISHED' } } } })
             send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
-          }, 5000)
+          }, 90)
           activePrompt = { id: msg.id, timer }
         } else if (promptSeq === 2) {
           // Take LONGER than steerCancelTimeoutMs (120ms) — with the old uncanceled timer bug,
@@ -814,6 +814,8 @@ test('ACP (agy) mid-turn steer clears prior cancel timer so slower steered pass 
   const assistantTexts = session.events
     .filter(e => e.type === 'assistant/message')
     .flatMap(e => e.data.message.content.filter(b => b.type === 'text').map(b => b.text))
+  assert.ok(assistantTexts.some(t => t.includes('PASS1_FINISHED')))
+  assert.ok(assistantTexts.some(t => t.includes('STEER_REPLY:改方案一')))
   assert.ok(assistantTexts.some(t => t.includes('STEER2_REPLY:再改方案二')), `expected final steer reply, got ${JSON.stringify(assistantTexts)}`)
   assert.equal(nextStepQueue.length, 0)
 
@@ -892,7 +894,7 @@ test('ACP (agy) steer retries when previous cancel is still finishing and merges
       events.push(ev)
       if (!triggeredRetrySteer && ev.type === 'thinking-delta') {
         triggeredRetrySteer = true
-        void registered?.({ prompt: 'follow-up after slow cancel' })
+        void registered?.({ prompt: 'follow-up after slow cancel', interrupt: true })
       }
     },
   })
@@ -911,7 +913,7 @@ test('ACP (agy) steer retries when previous cancel is still finishing and merges
   assert.equal(committedSteps, 2)
 })
 
-test('ACP (agy) steer cancels pending approval dialog cleanly and bridge preserves late reprompt steer', async (t) => {
+test('ACP keeps approval open on regular steering, cancels on explicit interrupt and preserves late steers', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'cli-agents-agy-perm-'))
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
   const mockAcp = join(dir, 'mock-agy-perm.cjs')
@@ -975,7 +977,7 @@ test('ACP (agy) steer cancels pending approval dialog cleanly and bridge preserv
         resolve('cancel')
       }, { once: true })
       setTimeout(() => {
-        void registered?.({ prompt: 'skip command, answer directly' })
+        void registered?.({ prompt: 'skip command, answer directly', interrupt: true })
       }, 30)
     }),
     signal: AbortSignal.timeout(10000),
@@ -985,6 +987,26 @@ test('ACP (agy) steer cancels pending approval dialog cleanly and bridge preserv
   assert.equal(approvalSignalAborted, true)
   const text = events.filter(e => e.type === 'text-delta').map(e => e.text).join('')
   assert.equal(text, 'PERM_CANCELLED:cancelled:skip command, answer directly')
+
+  // Ordinary steering must keep the approval open. Merge the two messages
+  // only once the user has separately answered the existing approval.
+  let sawAbort = false
+  const softEvents = []
+  await runKimiStreamTurn({
+    runtime: 'agy', command: { command: process.execPath, prefixArgs: [mockAcp], shell: false },
+    prompt: 'ask approval', cwd: dir, signal: AbortSignal.timeout(7000),
+    steerChannel: { registerHandler(fn) { registered = fn } },
+    async onApprovalRequest({ signal }) {
+      await registered({ prompt: 'first' })
+      await registered({ prompt: 'second' })
+      await new Promise(resolve => setTimeout(resolve, 80))
+      sawAbort = signal.aborted
+      return 'reject'
+    },
+    onEvent: ev => softEvents.push(ev),
+  })
+  assert.equal(sawAbort, false)
+  assert.match(softEvents.filter(e => e.type === 'text-delta').map(e => e.text).join(''), /selected:first\n\nsecond$/)
 
   // Verify bridge does NOT swallow a late `reprompt` steer that was never committed by the driver
   const bus = createEventBus()
@@ -1130,6 +1152,7 @@ test('Codex app-server folds boot-time steers, merges fallback steers, and ignor
         send({ id: msg.id, result: { turn: { id: tid } } })
         if (turnNum === 1) {
           send({ method: 'item/agentMessage/delta', params: { itemId: 'm1', delta: 'BOOT:' + text } })
+          setTimeout(() => send({ method: 'turn/completed', params: { turn: { id: tid, status: 'completed' } } }), 180)
           send({ method: 'thread/tokenUsage/updated', params: { tokenUsage: {
             modelContextWindow: 258400,
             total: { inputTokens: 12000, cachedInputTokens: 8000, outputTokens: 100 },
@@ -1146,13 +1169,10 @@ test('Codex app-server folds boot-time steers, merges fallback steers, and ignor
           }, 80)
         }
       } else if (msg.method === 'turn/steer') {
-        // Force fallback to turn/interrupt + reprompt
+        // A rejected native steer must queue until the current turn completes.
         send({ id: msg.id, error: { code: -32000, message: 'steer unsupported' } })
       } else if (msg.method === 'turn/interrupt') {
-        send({ id: msg.id, result: {} })
-        setTimeout(() => {
-          send({ method: 'turn/completed', params: { turn: { id: msg.params.turnId, status: 'interrupted' } } })
-        }, 25)
+        process.exit(93)
       }
     })
   `)
@@ -1244,7 +1264,7 @@ test('Claude/Qoder stream-json steer preserves pre-session prompt and executes n
       events.push(ev)
       if (!steered && ev.type === 'text-delta' && ev.text === 'STALLED') {
         steered = true
-        void registered?.({ prompt: 'redirected task' })
+        void registered?.({ prompt: 'redirected task', interrupt: true })
       }
     },
   })
@@ -1313,7 +1333,7 @@ test('ZCode app-server ignores delayed Pass-0 completion after stop timeout so P
       events.push(ev)
       if (!steered && ev.type === 'text-delta' && ev.text === 'ZPASS1') {
         steered = true
-        void registered?.({ prompt: 'zcode steered' })
+        void registered?.({ prompt: 'zcode steered', interrupt: true })
       }
     },
   })

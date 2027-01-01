@@ -311,13 +311,16 @@ export async function extractCli(archive, exe, member, run = execute) {
   await run([tar, '-xOf', archive, entries[0]], 60000, exe)
 }
 
+export function releaseManifest(id) {
+  if (id === 'qoder') return 'https://static.qoder.com.cn/qoder-cli-cn/channels/manifest.json'
+  if (id === 'agy') return 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/' + platform + '_' + arch + '.json'
+}
+
 async function installStandalone(id, info) {
   const path = info.path
   const nativeDir = dirname(path)
   const qoder = id === 'qoder'
-  const base = qoder ? 'https://static.qoder.com.cn/qoder-cli-cn/channels/manifest.json'
-    : 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/' + platform + '_' + arch + '.json'
-  const data = await (await download(base)).json()
+  const data = await (await download(releaseManifest(id))).json()
   const file = qoder ? data.files.find(f => f.os === platform && f.arch === arch && !f.url.includes('-legacy.')) : data
   const algorithm = qoder ? 'sha256' : 'sha512'
   const origin = qoder ? 'https://static.qoder.com.cn' : 'https://storage.googleapis.com'

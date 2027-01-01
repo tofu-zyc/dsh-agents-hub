@@ -1,14 +1,49 @@
-# dsh-agents-hub
+<div align="center">
 
-**DSH Agents Hub** 是 [DeepSeek Harness (DSH)](https://www.npmjs.com/package/@deepseek-ai/dsh) 的独立多 Agent 聚合与编排插件。
+<img src="./icon.svg" width="72" height="72" alt="">
 
-它可以将你本机已安装的 **11 款本地 CLI Agent** 无缝接入 DSH 原生界面与编排底座，让你在一个轻量的界面里按需接入、一键切换不同厂商的 Agent 与模型、实时查看订阅额度与积分消耗，并支持跨 Agent 子代理编排与 DSH MCP / 插件工具双向共享。
+# DSH Agents Hub
 
-> 支持 **Windows**、**macOS** 与 **Linux**（Windows 已完整实测；macOS / Linux 已适配进程组管理、常见用户目录与桌面 App 内置路径探测，并支持在设置页手填任意 CLI 路径）。
+在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 里切换 11 款本地 CLI 助手，分派任务，跟进结果。
 
----
+[![npm](https://img.shields.io/npm/v/dsh-agents-hub?label=npm&color=2563eb)](https://www.npmjs.com/package/dsh-agents-hub)
+[![DSH](https://img.shields.io/badge/DSH-RC%20%7C%20Alpha-15803d)](#版本与兼容性)
+[![MIT](https://img.shields.io/badge/license-MIT-475569)](./LICENSE)
 
-## 支持的 CLI Agent
+[快速安装](#快速安装) · [支持的助手](#支持的助手) · [会话操作](#会话操作) · [版本提醒](#版本提醒) · [AI 浏览器](#ai-浏览器) · [反馈](https://github.com/tofu-zyc/dsh-agents-hub/issues)
+
+</div>
+
+## 快速安装
+
+在 DSH 的 **插件 → 添加插件** 中输入 `dsh-agents-hub`，安装后启用。若仍显示旧版，可指定 `dsh-agents-hub@0.8.0`。也可以在终端执行以下命令，把 `<your-profile>` 换成目标 profile。
+
+```sh
+dsh plugin --profile <your-profile> add dsh-agents-hub@0.8.0
+```
+
+1. **选择助手**　在设置页查看已识别的 CLI、版本和路径。只启用你需要的助手，在本机完成相应 CLI 的登录。
+2. **开始会话**　在顶部选择助手，在输入框下方选择模型、思考深度和权限。点击额度数字可查看剩余量与重置时间。
+3. **分派任务**　可以让一个助手检查实现，另一个补测试。需要并行改代码时，选择独立 Git 工作树，然后在主会话查看进度、收集改动。
+
+## 版本与兼容性
+
+| Agents Hub 插件 | 主要变化 | 设置入口 |
+| --- | --- | --- |
+| [`0.8.0`](https://www.npmjs.com/package/dsh-agents-hub/v/0.8.0) | 对话回退、插话排队、图片传递修复、CLI 版本提醒 | 插件 → dsh-agents-hub → 设置 |
+| `0.7.1` | 旧版，保留原设置入口 | 设置 → Agent 管理 |
+
+**Hub 0.8.0 的 DSH 宿主实测版本**为 RC `0.4.0-rc.2` 和 Alpha `0.4.1-alpha.1`。插件以其中较早的 RC 作为支持下限，允许同一 0.4 系列的后续版本加载。其他版本尚未逐一验证。
+
+旧版 Hub 0.7.1 的 npm 清单将 DSH 下限写得过低。Hub 依赖 `@deepseek-ai/dsh-session-store`，DSH `0.2.0-rc.2` 缺少该包。建议使用上面实测过的宿主版本。
+
+| 使用条件 | 说明 |
+| --- | --- |
+| Node.js | 使用独立 DSH CLI 时，以上两个宿主版本均要求 `^24.22.3 \|\| >=26.13.1`。桌面版使用自带运行时 |
+| 系统 | Windows 已实测。macOS 和 Linux 可配置 CLI 路径，部分安装渠道仅在特定系统提供 |
+| 账号 | 沿用各个 CLI 的登录和订阅。不同 CLI 的模型、计费和权限相互独立 |
+
+## 支持的助手
 
 | Agent | 默认命令 | 驱动协议 | 模型发现 | 额度 / 计费展示 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -26,9 +61,44 @@
 
 ---
 
-## CLI 安装与管理（0.7.0）
+## 会话操作
 
-在 **设置 → Agent 管理** 查看生效路径、安装来源和版本。操作在运行 DSH 的主机上执行。每行的开关只控制接入，安装、更新和卸载都需要单独确认。请先结束对应 CLI 的任务，再核对命令和目标路径。操作完成后列表会自动刷新。
+| 我想做什么 | 操作与结果 |
+| --- | --- |
+| 补充要求 | 直接发送插话。Codex 和 Pi 优先实时接收，其他助手等当前回复结束后续答。连续补充会按顺序送达 |
+| 立即停止 | 点击 **停止**。普通插话不会取消工具或关闭审批，紧急制止操作时请直接停止 |
+| 换个问法 | 在已发送的用户消息旁点击 **回退到这里**，确认后在新会话中编辑草稿。第一条消息会回到空白对话 |
+| 看图排查 | 直接发图或附图提问。Codex、Pi 和 Claude Code 可接收原生图片，ACP 按实际声明的图片能力传递。其余助手收到本机附件路径 |
+| 交接任务 | 在同一会话切换助手，Hub 会提取近期对话和交付路径，供新助手接续 |
+| 并行协作 | 在主会话调用 `hub_delegate` 分派任务，使用 `hub_message` 补充说明、`hub_wait` 收集结果，或通过 `hub_team_tasks` 管理任务 |
+
+**回退的范围**　回退保留原会话和工作区文件。新分支只继承选中消息之前的历史，并建立新的 CLI 线程。Hub 会向新线程提供有长度限制的近期文字摘要。原消息的附件需要重新添加。进行中的任务请先完成或停止。
+
+**图片的范围**　模型本身仍需支持视觉输入。对于只支持路径的 CLI，能否读取文件取决于工具和访问权限。请只发送可以交给所选助手处理的图片。
+
+### 权限与工具
+
+- 在输入框的权限菜单为当前会话单独选择模式，或在插件设置里修改默认值。各 CLI 可用的选项取决于其原生协议。
+- 外部助手可通过 Hub 使用 DSH 插件工具和已配置的 MCP 服务。使用 `dsh_list_tools` 查询，使用 `dsh_call_tool` 调用。可通过 `bridgeDshTools` 关闭共享。
+- 额度卡片展示各助手支持的订阅窗口或积分。费用按公开 API 参考价估算，实际扣费请以供应商账单为准。
+
+## 版本提醒
+
+Hub 启动后检查已识别的 CLI，页面可见时每六小时复查一次。发现新版本后，当前助手的额度按钮会出现小圆点，点开可看版本号。也可以在 **插件 → dsh-agents-hub → 设置 → CLI 安装与管理** 中点击 **检查更新**。
+
+| 安装来源 | 版本信息 |
+| --- | --- |
+| npm | 核对实际安装包的 `latest`，区分新旧包名 |
+| Homebrew | 查询官方 Formula 或 Cask。第三方 tap 请到原渠道核对 |
+| 独立安装 | Antigravity 与 Qoder CN 读取厂商清单，部分其他 CLI 参考对应 npm 发行版，实际更新仍走原渠道 |
+| 自定义路径或来源不明 | 保留手动管理。无法确认版本时不提示升级 |
+
+检查只读取公开版本信息，不发送本地路径或登录凭据。网络失败时单独提示。安装、更新、卸载均需确认。
+
+<details>
+<summary><strong>各平台安装来源、路径与更新命令</strong></summary>
+
+在 **插件 → dsh-agents-hub → 设置** 查看生效路径、安装来源和版本。操作在运行 DSH 的主机上执行。每行的开关只控制接入，安装、更新和卸载都需要单独确认。请先结束对应 CLI 的任务，再核对命令和目标路径。操作完成后列表会自动刷新。
 
 在装有 Homebrew 的 Mac 上，尚未安装的 CLI 如果有多个可选来源，会显示安装来源下拉框，默认选中 Homebrew。已安装的 CLI 沿用当前生效的来源。例如，从 Homebrew 安装的 Codex 会显示 `brew upgrade --cask codex`，独立版 Antigravity 会显示 `agy update`。如果同一命令有多个副本，可以通过「配置路径」指定目标，再检查来源。
 
@@ -54,22 +124,9 @@
 - 首次使用豆包请在同一主机的终端执行 `doubao login`，然后重新扫描。Hub 使用 `doubao acp serve`，通过本地 stdio 转接共享 MCP 工具。账号可用模型及推理强度来自 `doubao model list --json`。额度卡仅显示登录状态。
 - 更新使用非交互方式。若厂商要求退出正在运行的实例或在终端确认，请先处理提示后重新扫描。管理入口仅接受预设目标，不允许从页面传入任意命令。
 
-## 核心特性
+</details>
 
-- **按需接入与自定义路径（设置 → Agent 管理）**：默认仅自动接入本机已检测到的 CLI，不强迫安装全套工具；可在设置页随时热开关任意 Agent（免重启），或为未在 `PATH` 中的 CLI 填写可执行文件路径。
-- **Agent-First 统一交互**：顶部一键切换 Agent，底部模型选择器自动聚焦当前 Agent 的实时模型与思考深度（支持 MiniMax 顾问模型切换）。
-- **原生权限策略**：输入框左下角权限菜单按当前 Agent 动态切换原生模式（Codex 沙箱×审批矩阵、ACP modes、CLI `--permission-mode` 等），支持单会话覆盖与全局默认。
-- **实时「插话」（Mid-Turn Steering）**：支持在 Agent 执行途中直接发送消息插话（以及通过 `hub_message` 向运行中的子智能体实时插话）；Codex 与 Pi 走原生热插话通道（`turn/steer` / `pi --mode rpc`），ACP / ZCode / Claude / Qoder 走同会话热中断续发。
-- **DSH 原生活动子代理编排**：内置 `dsh-hub` 本地 HTTP MCP 服务，提供 `hub_list_agents`、`hub_delegate`（同步 / 异步并行 / Git Worktree 隔离）、`hub_wait`、`hub_message`、`hub_team_tasks`，委派出的子任务直接以 DSH 活动子会话展示。
-- **内置 AI 浏览器 0.5.0（Playwright Core 精确操作 + Chromium CDP 投屏）**：仍复用本机已有 Chrome / Edge / Chromium，不要求 `playwright install` 或额外浏览器；新增永不回收常驻、随 DSH 启动、异常退避自动恢复、持久化标签页恢复、任务级保活、稳定元素引用、自动等待、iframe / Shadow DOM / 受控表单 / 上传下载 / 原生对话框 / 拖拽 / 悬停 / 下拉选择，以及清理指定站点或全部浏览器数据。CDP 继续承担进程连接、60 FPS 实时投屏、虚拟鼠标动效、截图与诊断；Playwright 负责定位、自动等待、精准交互与结果验证。右侧栏保留实时投屏、弧线光标、聚焦框、点击波纹、扫描光束、手机端操作和人工接管，并新增运行状态、固定标签页、取消接管与停止任务。
-- **DSH 插件工具与 MCP 双向共享**：所有接入的外部 CLI Agent 可直接调用 DSH 内置/第三方插件工具与 MCP Manager 工具（直接暴露为 `dsh__*` 并支持 `dsh_list_tools` / `dsh_call_tool`，经 DSH `ToolExecutionPipeline` 执行）。
-- **移动端与窄屏适配**：窄屏（`<= 640px`）下 Agent/模型/权限/额度/计费弹层自动切换为底部抽屉，Hero 区升级为统一上下文卡片，活动会话底栏为单行横向胶囊条。
-- **实时额度、实扣积分与 API 等效费用**：会话底栏展示当前会话 Token、缓存命中率、API 等效美元与实扣积分；设置页汇总今日与累计明细。
-- **多轮持久续聊与交付产物**：跨轮次绑定外部会话 ID，跨 Agent 切换自动注入上下文交接，完成文件产出后自动呈递 DSH 交付产物卡片。
-
----
-
-## 新会话、模型与交付（0.6.0）
+## 模型与文件交付
 
 新建会话时，右上角额度、Agent 菜单和权限菜单共用当前会话的模型目录。即使还没有发送第一条消息，默认模型也能决定显示哪个 Agent 的额度。
 
@@ -89,7 +146,7 @@
 
 Hub 的 `ask_user_question` 直接等待 DSH 用户提问服务。Codex 优先使用 `request_user_input`，其 `dsh_hub` MCP 调用上限为 1 小时。Hub 每 15 秒为等待中的 HTTP 工具请求发送一次保活。取消调用、断开连接或结束会话轮次会通知等待中的提问。各 CLI、插件工具和 `hub_wait` 的独立超时仍然有效。
 
-## 并发使用说明（0.3.2）
+## 并发使用说明
 
 - 同名子任务按父会话区分。用 `hub_wait` 等待指定任务时，`mode: "any"` 会立即返回已有的完成结果。运行中需要补充指令时请用 `hub_message`。
 - 每个会话的浏览器工具只操作自己的标签页（含该会话打开的弹出页/iframe 目标）；侧栏供用户查看和切换所有标签页。等待人工接管时，Host 先停止接收新的 AI 操作并等待已在执行的操作结束，用户接管结束后重新获取页面状态、使旧 ref 全部失效；敏感接管不把页面快照返回给模型。
@@ -97,7 +154,21 @@ Hub 的 `ask_user_question` 直接等待 DSH 用户提问服务。Codex 优先�
 - 更改浏览器路径、代理或持久化开关会正常关闭当前浏览器，下次使用时按新配置启动。关闭持久化会改用临时 Profile（退出即删除），但不会删除原持久化目录；重新开启后继续使用原登录数据。清除数据必须经过二次确认，属于不可恢复操作。
 - 工作树摘要以创建时的提交为基准，包含子任务已提交和未提交的改动。未跟踪的文件单独列在 `changedFiles` 中。
 
-## 内置 AI 浏览器（0.5.0）
+## AI 浏览器
+
+在右侧栏打开浏览器面板，查看助手正在操作的页面。登录、验证码或支付步骤请使用人工接管。浏览器运行在 DSH 主机上，需要 Chrome、Edge 或 Chromium。默认使用独立的浏览器数据目录，同一 Hub 的多个会话可能共享网站登录状态。
+
+### 常驻与恢复
+
+1. 启用 Agents Hub，保留现有 `$DSH_HOME/ai-browser-profile`。无需执行 `playwright install`。
+2. 打开 **插件 → dsh-agents-hub → 设置 → 内置 AI 浏览器**，保持“持久化登录态”开启，确认数据目录为原目录。
+3. 将“空闲自动回收策略”设为 **永不回收（常驻）**；状态徽标显示“常驻运行”后，关闭网页/侧栏或断开远程客户端不会停止服务器上的 Chromium。
+4. 按需开启“随 DSH 启动浏览器”“异常退出后自动重启”“重启后恢复上次打开的标签页”。
+5. 推荐将权限模式设为“日常使用模式”，敏感登录在侧栏点触接管后继续；长任务使用 `browser_task acquire` 并在结束/取消后 `release`，下载/等待本身也受保护。
+6. 用户主动点击停止/休息按钮后不会自动重启；下一次浏览器工具调用或手动“启动预热”会重新启动。只有 DSH 重启后的自动启动依赖“随 DSH 启动浏览器”。
+
+<details>
+<summary><strong>展开浏览器参考手册 · 权限、标签页、工具、配置与限制</strong></summary>
 
 ### 架构与部署
 
@@ -113,7 +184,7 @@ AiBrowserManager
 ```
 
 - **Node.js `>=22`**；依赖 `playwright-core`（运行时连接现有 Chromium，不下载浏览器）。无需 Docker、Xvfb、VNC、虚拟机、独立远程桌面或云浏览器服务。
-- **Playwright 按需加载（0.5.5）**：只有实际启动内置 AI 浏览器时才加载 `playwright-core`；依赖加载失败会作为浏览器启动错误返回并在下次启动时重试，不再阻断 `dsh-agents-hub` 插件本身在 DSH 中激活。
+- **Playwright 按需加载**　启动内置 AI 浏览器时才加载 `playwright-core`。如果依赖加载失败，浏览器会报告错误并在下次启动时重试，Hub 的其他功能仍可使用。
 - 自动探测 Windows / macOS / Linux 的 Chrome、Edge、Chromium；可在设置中填写完整可执行文件路径。Linux 服务器可安装 `chromium` / `chromium-browser` 或 Google Chrome；检测不到中文字体时 UI 会提示安装 `fonts-noto-cjk`（Alpine：`font-noto-cjk`）。
 - 继续使用 `--headless=new --remote-debugging-port=0`。调试 WebSocket 由 Chromium 随机绑定本机回环端口，不经 DSH 公网/局域网服务暴露，也没有新增未经认证的远程控制接口。
 - 保留危险协议拦截（`file:`、`javascript:`、`data:`、`blob:`、`chrome:` 等）、URL 内嵌凭据拒绝与 DSH 自身管理页面保护；localhost / 127.0.0.1 仍可用于前端开发（DSH 自身端口除外）。
@@ -213,54 +284,23 @@ AiBrowserManager
 - 页面原生对话框会阻塞页面 JavaScript；若网站持续弹窗，需要先 `browser_dialog` 处理。单标签页最大 8 个，自动淘汰只选同会话最旧的未固定标签页。
 - Linux 无桌面/Docker 使用 headless 与必要容器参数（root/容器时 `--no-sandbox` 等，沿用旧行为）；Windows 强制终止使用 `taskkill /T /F`，如系统策略禁止 taskkill 或浏览器被外部挂起，最坏情况可能需要重启 DSH 才能回收资源，日志会记录失败。
 
-### 升级后开启长期常驻
+</details>
 
-1. 更新并启用 `dsh-agents-hub >=0.5.0`（无需 `playwright install`，保留现有 `$DSH_HOME/ai-browser-profile`）。
-2. 打开 **设置 → Agent 管理 → 内置 AI 浏览器**，保持“持久化登录态”开启，确认数据目录为原目录。
-3. 将“空闲自动回收策略”设为 **永不回收（常驻）**；状态徽标显示“常驻运行”后，关闭网页/侧栏或断开远程客户端不会停止服务器上的 Chromium。
-4. 按需开启“随 DSH 启动浏览器”“异常退出后自动重启”“重启后恢复上次打开的标签页”。
-5. 推荐将权限模式设为“日常使用模式”，敏感登录在侧栏点触接管后继续；长任务使用 `browser_task acquire` 并在结束/取消后 `release`，下载/等待本身也受保护。
-6. 用户主动点击停止/休息按钮后不会自动重启；下一次浏览器工具调用或手动“启动预热”会重新启动。只有 DSH 重启后的自动启动依赖“随 DSH 启动浏览器”。
+## 安装与维护
 
-## 安装方式
+如需跟踪 GitHub 主分支，可在插件管理器中填写 `github:tofu-zyc/dsh-agents-hub`。推荐用 npm 包名安装，便于在「已安装」页面检查 Hub 本身的更新。
 
-### 方式一：在 DSH 桌面端 / Web 界面中直接安装（推荐）
-
-无需命令行，直接在 DSH 界面内粘贴 GitHub 地址即可完成安装：
-
-1. 打开 DeepSeek Harness，在左侧栏点击 **插件**（或进入 **设置 → 插件管理**）。
-2. 点击右上角 **添加插件**（或在下拉箭头中选择 **安装第三方插件**）。
-3. 在包名输入框中粘贴下面任意一种地址，点击 **安装**：
-   - `github:tofu-zyc/dsh-agents-hub`
-   - 或完整仓库链接：`https://github.com/tofu-zyc/dsh-agents-hub.git`
-4. 等待安装完成后，点击 **立即启用**（如提示需要重启，重启一次 DSH 即可生效）。
-5. 进入 **设置 → Agent 管理**，即可看到本机已自动检测到的 CLI Agent，按需开启、停用或配置自定义命令路径。
-
-> **本地离线安装**：如果网络无法直连 GitHub，也可以先 `git clone` 或下载源码解压到本地，在 **添加插件** 输入框中直接填入**本地绝对路径**（例如 `D:\plugins\dsh-agents-hub` 或 `/Users/you/plugins/dsh-agents-hub`）安装。
->
-> **升级 / 卸载**：在插件详情页卸载后重新安装即可获取最新提交；或直接点击开关停用 / 卸载。
-
-### 方式二：通过 DSH CLI 安装
-
-`dsh plugin` 底层通过 pnpm 管理 profile 插件，可直接拉取 GitHub 仓库：
+### 更新与卸载
 
 ```bash
-dsh plugin --profile <your-profile> add github:tofu-zyc/dsh-agents-hub
-```
-
-> 常见 profile 名称为 `desktop`（桌面端）或 `web`（网页端）。
-
-更新与卸载：
-
-```bash
-# 更新到最新提交
-dsh plugin --profile <your-profile> add github:tofu-zyc/dsh-agents-hub
+# 更新到 npm 的 latest 版本
+dsh plugin --profile <your-profile> add dsh-agents-hub@latest
 
 # 卸载插件
 dsh plugin --profile <your-profile> remove dsh-agents-hub
 ```
 
-### 方式三：克隆源码本地链接安装（适合开发调试）
+### 链接本地源码
 
 macOS / Linux：
 
@@ -281,7 +321,7 @@ dsh plugin --profile <your-profile> add "link:$((Resolve-Path .\dsh-agents-hub).
 
 ## 可选静态配置（`cordis.patch.yml`）
 
-绝大多数配置（开关 Agent、自定义 CLI 路径、原生权限、MiniMax 顾问模型）都可以直接在网页端 **设置 → Agent 管理** 中可视化修改并即时生效，无需手改 YAML。
+绝大多数配置（开关 Agent、自定义 CLI 路径、原生权限、MiniMax 顾问模型）都可以直接在网页端 **插件 → dsh-agents-hub → 设置** 中可视化修改并即时生效，无需手改 YAML。
 
 如需在 profile 的 `cordis.patch.yml` 中做静态覆写，可参考：
 
@@ -310,7 +350,7 @@ npm install
 npm test
 ```
 
-要求 Node.js >= 22（内置 AI 浏览器使用 Node 原生 `WebSocket` 与 `fetch`）与 DeepSeek Harness `>=0.2.0-rc.2 <0.5.0-0`。真实 Chromium 测试使用本地 HTTP 测试页与临时隔离 Profile，不读取用户日常浏览器数据；未检测到本机 Chrome/Edge/Chromium 时相关用例会显式跳过。`npm test` 全量测试不依赖真实登录凭据，也不会自动发布或提交 Git。
+开发环境见[版本与兼容性](#版本与兼容性)。Chromium 测试使用本地 HTTP 页面和临时隔离的浏览器配置。未检测到 Chrome、Edge 或 Chromium 时会跳过相关用例。`npm test` 无需真实登录凭据，也不会发布包或提交 Git。
 
 ---
 

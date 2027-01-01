@@ -1233,12 +1233,8 @@ export function runKimiStreamTurn(options) {
 
     steerChannel?.registerHandler?.(async (steerPayload) => {
       if (settled || loopFinished) return 'ignored'
-      const steerText = steerPayload?.prompt
-        || (Array.isArray(steerPayload?.imagePaths) && steerPayload.imagePaths.length > 0
-          ? steerPayload.imagePaths.map(p => `[Attached image: ${p}]`).join('\n')
-          : '')
-      if (steerText) pendingSteerPrompts.push(steerText)
-      if (activePass && activeSessionId) {
+      if (steerPayload?.prompt || steerPayload?.imagePaths?.length) pendingSteerPrompts.push(steerPayload)
+      if (steerPayload?.interrupt === true && activePass && activeSessionId) {
         triggerCancelActivePass({ timeoutMs: steerCancelTimeoutMs })
       }
       return 'reprompt'
@@ -1745,12 +1741,13 @@ export function runKimiStreamTurn(options) {
           abortSignal?.addEventListener('abort', onAbort, { once: true })
         })
 
-        const sendPromptWithCancelRetry = async (text, passState) => {
+        const sendPromptWithCancelRetry = async (text, paths, passState) => {
+          const blocks = imagePrompt(text, paths, init?.agentCapabilities?.promptCapabilities?.image === true)
           for (let attempt = 0; attempt < 3; attempt += 1) {
             try {
               return await sendRequest('session/prompt', {
                 sessionId: activeSessionId,
-                prompt: [{ type: 'text', text }],
+                prompt: blocks,
               })
             } catch (err) {
               const errMsg = String(err?.message || err || '')
@@ -1787,12 +1784,13 @@ export function runKimiStreamTurn(options) {
             cumulative: true,
           })
         }
+        let currentImages = options.imagePaths ?? []
         let currentPromptText = planning
           ? `[Hub Orchestrator · 规划阶段] 只分析并给出简短计划，不执行修改。后续由执行者接续。保留用户的所有限制和待确认事项。\n\n${prompt}`
           : prompt
         let promptResult = null
         // Allow seamless follow-up loops for BOTH:
-        //   1. Real-time mid-turn steering (`steerChannel` -> warm `session/cancel` + immediate reprompt)
+        //   1. Queued follow-up messages on the current session, after outstanding approvals and tools settle
         //   2. Custom free-text answers to ACP `AskUserQuestion` prompts
         for (let pass = 0; pass < 20; pass += 1) {
           if (signal?.aborted) {
@@ -1801,9 +1799,9 @@ export function runKimiStreamTurn(options) {
           // If the user steered while ACP was still booting (`initialize`/`session/new`/`session/resume`),
           // admit it immediately and fold it into Pass 0 so we don't waste a whole turn on the stale prompt.
           if (pass === 0 && pendingSteerPrompts.length > 0) {
-            const earlySteer = pendingSteerPrompts.splice(0).join('\n\n')
-            const committed = steerChannel?.commitRepromptStep?.()
-            const steerText = committed?.prompt || earlySteer
+            const next = drainPrompts(pendingSteerPrompts, steerChannel)
+            currentImages = [...currentImages, ...next.imagePaths]
+            const steerText = next.prompt
             if (steerText) {
               currentPromptText = currentPromptText
                 ? `${currentPromptText}\n\n${steerText}`
@@ -1826,7 +1824,7 @@ export function runKimiStreamTurn(options) {
           activePass = passState
           let promptPromise = null
           try {
-            promptPromise = sendPromptWithCancelRetry(currentPromptText, passState)
+            promptPromise = sendPromptWithCancelRetry(currentPromptText, currentImages, passState)
             promptResult = await Promise.race([promptPromise, cancelWait])
             if (promptResult?.__steerCancelTimeout) {
               // Suppress unhandled rejection if original prompt later errors on cancel,
@@ -1852,13 +1850,15 @@ export function runKimiStreamTurn(options) {
           if (signal?.aborted) {
             throw signal.reason ?? new DOMException('Aborted', 'AbortError')
           }
-          if (pendingSteerPrompts.length > 0) {
-            const nextSteer = pendingSteerPrompts.splice(0).join('\n\n')
+          if (pendingSteerPrompts.length > 0 && pass < 19) {
+            emitPassUsage(promptResult?.usage)
+            const next = drainPrompts(pendingSteerPrompts, steerChannel)
             suppressUpdatesForCancel = false
-            steerChannel?.commitRepromptStep?.()
-            currentPromptText = nextSteer
+            currentPromptText = next.prompt
+            currentImages = next.imagePaths
             continue
           }
+          currentImages = []
           if (planning && pendingCustomAnswers.length === 0 && promptResult?.stopReason === 'end_turn'
             && !promptResult?._meta?.errorMessage && pass < 19) {
             await configure(modelOpt, executor.executor)
@@ -2057,26 +2057,45 @@ export function buildPiArgs(options) {
   return args
 }
 
-function buildPiImagePayloads(imagePaths = []) {
+function drainPrompts(queue, channel) {
+  const batch = queue.splice(0)
+  const committed = channel?.commitRepromptStep?.({ interrupted: batch.some(p => p.interrupt === true) })
+  return {
+    prompt: committed?.prompt || batch.map(p => p.prompt).filter(Boolean).join('\n\n'),
+    imagePaths: committed?.imagePaths?.length ? committed.imagePaths : batch.flatMap(p => p.imagePaths || []),
+  }
+}
+
+// For text-only transports keep every image reference alongside the prompt.
+export function imagePrompt(prompt, paths, supportsImages) {
+  const { images, unsupported } = supportsImages
+    ? buildImagePayloads(paths)
+    : { images: [], unsupported: paths }
+  const text = [prompt, ...unsupported.map(path => '[Attached image: ' + path + ']')].filter(Boolean).join('\n')
+  return text ? [{ type: 'text', text }, ...images] : images
+}
+
+// DSH's content-addressed image objects have no extension. Read the format
+// from the bytes and never send an arbitrary text file as a PNG.
+export function buildImagePayloads(imagePaths = []) {
   const images = []
   const unsupported = []
   for (const p of imagePaths) {
     try {
-      if (!p || !existsSync(p)) continue
+      if (!p) continue
       const st = statSync(p)
       if (!st.isFile() || st.size > 15 * 1024 * 1024) {
         unsupported.push(p)
         continue
       }
-      const lower = p.toLowerCase()
-      const mimeType = lower.endsWith('.jpg') || lower.endsWith('.jpeg')
-        ? 'image/jpeg'
-        : (lower.endsWith('.webp') ? 'image/webp' : (lower.endsWith('.gif') ? 'image/gif' : 'image/png'))
-      images.push({
-        type: 'image',
-        data: readFileSync(p).toString('base64'),
-        mimeType,
-      })
+      const bytes = readFileSync(p)
+      const signature = bytes.toString('hex', 0, 8)
+      const mimeType = signature === '89504e470d0a1a0a' ? 'image/png'
+        : signature.startsWith('ffd8ff') ? 'image/jpeg'
+        : /^47494638(37|39)61/.test(signature) ? 'image/gif'
+        : signature.startsWith('52494646') && bytes.toString('ascii', 8, 12) === 'WEBP' ? 'image/webp' : null
+      if (!mimeType) { unsupported.push(p); continue }
+      images.push({ type: 'image', data: bytes.toString('base64'), mimeType })
     } catch {
       unsupported.push(p)
     }
@@ -2162,11 +2181,26 @@ export async function runPiRpcTurn({
     let agentRunning = true
     let sawError = false
     let sawEnd = false
-    const inflightSteerCmds = new Map() // cmdId -> { message, images }
+    const inflightSteerCmds = new Map()
+    const queuedPrompts = []
+    const sendFollowUps = () => {
+      if (settled || agentRunning || !sawEnd || inflightSteerCmds.size || !queuedPrompts.length) return
+      const batch = queuedPrompts.splice(0).sort((a, b) => a.seq - b.seq)
+      const images = batch.flatMap(entry => entry.images)
+      agentRunning = true
+      sawEnd = false
+      steerChannel?.commitRepromptStep?.({ interrupted: false })
+      sendCmd({
+        id: 'prompt-' + cmdSeq++, type: 'prompt',
+        message: batch.map(item => item.message).filter(Boolean).join('\n\n'),
+        ...(images.length ? { images } : {}),
+      })
+    }
     let settleTimer = null
 
     const armSettleTimer = () => {
       if (settleTimer) clearTimeout(settleTimer)
+      sendFollowUps()
       if (settled || agentRunning || !sawEnd || inflightSteerCmds.size > 0) return
       // Brief grace window so a steer racing right against `agent_end` isn't cut off
       settleTimer = setTimeout(() => {
@@ -2188,6 +2222,10 @@ export async function runPiRpcTurn({
 
     const cleanup = () => {
       if (settleTimer) { clearTimeout(settleTimer); settleTimer = null }
+      for (const entry of inflightSteerCmds.values()) {
+        clearTimeout(entry.timeout)
+        entry.resolve('ignored')
+      }
       inflightSteerCmds.clear()
       signal?.removeEventListener('abort', onAbort)
     }
@@ -2216,33 +2254,31 @@ export async function runPiRpcTurn({
 
     steerChannel?.registerHandler?.(async (steerPayload) => {
       if (settled) return 'ignored'
-      const { images, unsupported } = buildPiImagePayloads(steerPayload?.imagePaths ?? [])
+      const { images, unsupported } = buildImagePayloads(steerPayload?.imagePaths ?? [])
       const msgText = [
         steerPayload?.prompt || '',
         ...unsupported.map(p => `@${p}`),
       ].filter(Boolean).join('\n')
       if (!msgText && images.length === 0) return 'native'
       if (settleTimer) { clearTimeout(settleTimer); settleTimer = null }
-      if (agentRunning && !sawEnd) {
-        const id = `steer-${cmdSeq++}`
-        inflightSteerCmds.set(id, { message: msgText, images })
-        sendCmd({
-          id,
-          type: 'steer',
-          message: msgText,
-          ...(images.length > 0 ? { images } : {}),
-        })
-      } else {
-        agentRunning = true
-        sawEnd = false
-        sendCmd({
-          id: `prompt-${cmdSeq++}`,
-          type: 'prompt',
-          message: msgText,
-          ...(images.length > 0 ? { images } : {}),
-        })
+      const entry = { seq: cmdSeq++, message: msgText, images }
+      if (!agentRunning || sawEnd || queuedPrompts.length) {
+        queuedPrompts.push(entry)
+        sendFollowUps()
+        return 'reprompt'
       }
-      return 'native'
+      const id = 'steer-' + entry.seq
+      return new Promise(resolve => {
+        const timeout = setTimeout(() => {
+          if (!inflightSteerCmds.delete(id)) return
+          onEvent({ type: 'text-delta', text: '\n[Agents Hub] Pi 未确认插话，为避免重复执行，未自动重发。\n' })
+          resolve('native')
+          armSettleTimer()
+        }, 10_000)
+        timeout.unref?.()
+        inflightSteerCmds.set(id, { ...entry, resolve, timeout })
+        sendCmd({ id, type: 'steer', message: msgText, ...(images.length ? { images } : {}) })
+      })
     })
 
     child.stdin?.on('error', () => { /* ignore EPIPE */ })
@@ -2267,19 +2303,10 @@ export async function runPiRpcTurn({
           if (obj.command === 'steer') {
             const saved = obj.id !== undefined ? inflightSteerCmds.get(obj.id) : undefined
             if (obj.id !== undefined) inflightSteerCmds.delete(obj.id)
-            if (obj.success === false && saved) {
-              // `steer` rejected because agent just ended or wasn't streaming yet:
-              // immediately resend as a follow-up `prompt` on the same warm Pi RPC process!
-              if (settleTimer) { clearTimeout(settleTimer); settleTimer = null }
-              agentRunning = true
-              sawEnd = false
-              sendCmd({
-                id: `prompt-${cmdSeq++}`,
-                type: 'prompt',
-                message: saved.message,
-                ...(saved.images.length > 0 ? { images: saved.images } : {}),
-              })
-              continue
+            if (saved) {
+              clearTimeout(saved.timeout)
+              if (obj.success === false) queuedPrompts.push(saved)
+              saved.resolve(obj.success === false ? 'reprompt' : 'native')
             }
             if (!agentRunning && sawEnd) armSettleTimer()
             continue
@@ -2331,7 +2358,7 @@ export async function runPiRpcTurn({
       finishOk()
     })
 
-    const { images: initImages, unsupported: initUnsupported } = buildPiImagePayloads(imagePaths)
+    const { images: initImages, unsupported: initUnsupported } = buildImagePayloads(imagePaths)
     const initMessage = [
       prompt || '',
       ...initUnsupported.map(p => `@${p}`),
@@ -2573,72 +2600,51 @@ export function runCodexAppServerTurn(options) {
     let dshHubReady = false
     let resolveDshHubReady = null
     const pendingFallbackSteers = []
-    const cancelledTurnIds = new Set()
-    let cancellingForSteer = false
-    let steerInterruptTimer = null
+    // A late duplicate completion must never close the following pass.
+    const completedTurns = new Set()
+    let turnReady = null
+    let steering = Promise.resolve()
     const pending = new Map()
     const streamedItems = new Set()
     const startedTools = new Map() // itemId -> { name, args }
     let prevThreadTotal = null
     let turnAccumulated = null
 
-    const interruptActiveTurnForSteer = () => {
-      if (!inTurnCall || !activeThreadId || !activeTurnId || cancellingForSteer) return
-      cancellingForSteer = true
-      cancelledTurnIds.add(activeTurnId)
-      try {
-        sendRaw({
-          jsonrpc: '2.0',
-          id: nextId++,
-          method: 'turn/interrupt',
-          params: { threadId: activeThreadId, turnId: activeTurnId },
-        })
-      } catch { /* ignore */ }
-      if (steerInterruptTimer) clearTimeout(steerInterruptTimer)
-      const targetResolve = resolveTurnDone
-      steerInterruptTimer = setTimeout(() => {
-        if (resolveTurnDone && resolveTurnDone === targetResolve) {
-          const r = resolveTurnDone
-          resolveTurnDone = null
-          rejectTurnDone = null
-          activeTurnId = null
-          r({ status: 'interrupted' })
-        }
-      }, 2500)
-      steerInterruptTimer.unref?.()
-    }
-
-    steerChannel?.registerHandler?.(async (steerPayload) => {
+    // Serialize inserts so a rejected steer cannot be overtaken by a later
+    // one. Never cancel live tools just because turn/start is still in flight.
+    steerChannel?.registerHandler?.(payload => {
       if (settled || loopFinished) return 'ignored'
-      const steerInput = [{ type: 'text', text: steerPayload.prompt || '', text_elements: [] }]
-      for (const imgPath of steerPayload.imagePaths ?? []) {
-        steerInput.push({ type: 'localImage', path: imgPath })
+      if (!inTurnCall) {
+        pendingFallbackSteers.push(payload)
+        return 'reprompt'
       }
-      if (inTurnCall && activeThreadId && activeTurnId && !cancellingForSteer) {
-        try {
-          await sendRequest('turn/steer', {
-            threadId: activeThreadId,
-            expectedTurnId: activeTurnId,
-            input: steerInput,
-          })
-          return 'native'
-        } catch {
-          // Fall through to warm interrupt + immediate turn/start on the same thread
+      const ready = turnReady
+      const deliver = async () => {
+        await ready
+        if (settled || signal?.aborted) return 'ignored'
+        if (activeThreadId && activeTurnId && !pendingFallbackSteers.length) {
+          const input = payload.prompt ? [{ type: 'text', text: payload.prompt, text_elements: [] }] : []
+          for (const path of payload.imagePaths ?? []) input.push({ type: 'localImage', path })
+          try {
+            await sendRequest('turn/steer', { threadId: activeThreadId, expectedTurnId: activeTurnId, input })
+            return 'native'
+          } catch (error) {
+            if (settled || signal?.aborted) return 'ignored'
+            if (error.code === 'STEER_UNCONFIRMED') {
+              onEvent({ type: 'text-delta', text: '\n[Agents Hub] Codex 未确认插话，为避免重复执行，未自动重发。\n' })
+              return 'native'
+            }
+          }
         }
+        pendingFallbackSteers.push(payload)
+        return 'reprompt'
       }
-      pendingFallbackSteers.push(steerPayload)
-      // If Codex is still booting or `turn/start` hasn't returned its turnId yet,
-      // keep the steer queued; once `activeTurnId` is assigned we interrupt immediately.
-      interruptActiveTurnForSteer()
-      return 'reprompt'
+      steering = steering.then(deliver, deliver)
+      return steering
     })
 
     const cleanup = () => {
       signal?.removeEventListener('abort', onAbort)
-      if (steerInterruptTimer) {
-        clearTimeout(steerInterruptTimer)
-        steerInterruptTimer = null
-      }
     }
 
     const sendRaw = (obj) => {
@@ -2650,7 +2656,16 @@ export function runCodexAppServerTurn(options) {
     const sendRequest = (method, params) => {
       const id = nextId++
       return new Promise((res, rej) => {
-        pending.set(id, { res, rej })
+        if (method === 'turn/steer') {
+          const timer = setTimeout(() => {
+            if (pending.delete(id)) rej(Object.assign(new Error('No steer receipt'), { code: 'STEER_UNCONFIRMED' }))
+          }, 10_000)
+          timer.unref?.()
+          pending.set(id, {
+            res(value) { clearTimeout(timer); res(value) },
+            rej(error) { clearTimeout(timer); rej(error) },
+          })
+        } else pending.set(id, { res, rej })
         sendRaw({ jsonrpc: '2.0', id, method, params })
       })
     }
@@ -3101,11 +3116,10 @@ export function runCodexAppServerTurn(options) {
 
       if (method === 'turn/completed' && params.turn) {
         const turnObj = params.turn
-        if (turnObj.id && cancelledTurnIds.has(turnObj.id) && turnObj.id !== activeTurnId) return
-        if (activeTurnId && turnObj.id && turnObj.id !== activeTurnId) return
-        if (steerInterruptTimer) { clearTimeout(steerInterruptTimer); steerInterruptTimer = null }
+        if (completedTurns.has(turnObj.id) || (activeTurnId && turnObj.id && turnObj.id !== activeTurnId)) return
+        if (turnObj.id) completedTurns.add(turnObj.id)
         activeTurnId = null
-        if (turnObj.status === 'failed' && !cancellingForSteer) {
+        if (turnObj.status === 'failed') {
           const msg = turnObj.error?.message || turnObj.error?.codexErrorInfo || 'Codex turn failed'
           onEvent({ type: 'error', message: String(msg) })
         }
@@ -3232,7 +3246,7 @@ export function runCodexAppServerTurn(options) {
           // Fold any steer that arrived during Codex startup (`initialize`/`thread/start`/`dsh_hub` wait)
           if (pass === 0 && pendingFallbackSteers.length > 0) {
             const early = drainFallbackSteers()
-            const committed = steerChannel?.commitRepromptStep?.()
+            const committed = steerChannel?.commitRepromptStep?.({ interrupted: false })
             const extraPrompt = committed?.prompt || early.prompt
             const extraImages = committed?.imagePaths?.length ? committed.imagePaths : early.imagePaths
             if (extraPrompt) {
@@ -3244,17 +3258,18 @@ export function runCodexAppServerTurn(options) {
           }
 
           turnAccumulated = null
-          cancellingForSteer = false
           const turnDonePromise = new Promise((res, rej) => {
             resolveTurnDone = res
             rejectTurnDone = rej
           })
 
-          const input = [{ type: 'text', text: currentPrompt, text_elements: [] }]
+          const input = currentPrompt ? [{ type: 'text', text: currentPrompt, text_elements: [] }] : []
           for (const imgPath of currentImagePaths) {
             input.push({ type: 'localImage', path: imgPath })
           }
 
+          let started
+          turnReady = new Promise(resolve => { started = resolve })
           inTurnCall = true
           try {
             let turnStartRes = null
@@ -3275,25 +3290,23 @@ export function runCodexAppServerTurn(options) {
                 await new Promise(r => setTimeout(r, 300 * (attempt + 1)))
               }
             }
-            activeTurnId = turnStartRes?.turn?.id ?? null
-            if (pendingFallbackSteers.length > 0 && activeTurnId && !cancellingForSteer) {
-              interruptActiveTurnForSteer()
-            }
+            // A completion can be delivered in the same stdout chunk as the start receipt.
+            if (resolveTurnDone) activeTurnId = turnStartRes?.turn?.id ?? null
+            started()
             await turnDonePromise
+            // A rejection arriving after completion still belongs to this pass.
+            let waiting
+            do { waiting = steering; await waiting } while (waiting !== steering)
           } finally {
+            started()
             inTurnCall = false
             activeTurnId = null
             resolveTurnDone = null
             rejectTurnDone = null
-            if (steerInterruptTimer) {
-              clearTimeout(steerInterruptTimer)
-              steerInterruptTimer = null
-            }
           }
-          if (pendingFallbackSteers.length > 0 && !signal?.aborted) {
+          if (pendingFallbackSteers.length > 0 && !signal?.aborted && pass < 19) {
             const next = drainFallbackSteers()
-            cancellingForSteer = false
-            steerChannel?.commitRepromptStep?.()
+            steerChannel?.commitRepromptStep?.({ interrupted: false })
             currentPrompt = next.prompt || ''
             currentImagePaths = next.imagePaths ?? []
             continue
@@ -3387,6 +3400,7 @@ export async function runCliTurn(options) {
 
     case 'kimi':
       await runKimiStreamTurn({
+        imagePaths,
         runtime: 'kimi',
         command,
         prompt,
@@ -3430,6 +3444,7 @@ export async function runCliTurn(options) {
 
     case 'agy':
       await runKimiStreamTurn({
+        imagePaths,
         runtime: 'agy',
         agyExecutor: options.agyExecutor,
         command,
@@ -3457,6 +3472,7 @@ export async function runCliTurn(options) {
       if (reasoningEffort) acpArgs.push('--effort', reasoningEffort)
       if (mappedPerm.mode) acpArgs.push('--permission-mode', mappedPerm.mode)
       await runKimiStreamTurn({
+        imagePaths,
         runtime: 'workbuddy',
         command: resolved,
         acpArgs,
@@ -3479,11 +3495,12 @@ export async function runCliTurn(options) {
 
     case 'minimax': {
       const resolved = resolveRuntimeCommand('minimax', command)
-      if (!resolved) throw new Error('MiniMax Code CLI (mcode) 未找到，请在「Agent 管理」中安装或配置路径。')
+      if (!resolved) throw new Error('MiniMax Code CLI (mcode) 未找到，请在「插件 → dsh-agents-hub → 设置」中安装或配置路径。')
       const overlayPath = buildMinimaxConfigOverlay(options.minimaxAdvisor)
       const acpArgs = overlayPath ? ['acp', '--config', overlayPath] : ['acp']
       try {
         await runKimiStreamTurn({
+          imagePaths,
           runtime: 'minimax',
           command: resolved,
           acpArgs,
@@ -3516,6 +3533,7 @@ export async function runCliTurn(options) {
         throw new Error(`${RUNTIME_META[runtime].name} CLI 未找到。`)
       }
       await runStreamJsonCliTurn({
+        imagePaths,
         runtime,
         resolved,
         prompt,
@@ -3556,12 +3574,13 @@ export async function runCliTurn(options) {
 
     case 'doubao': {
       const resolved = resolveRuntimeCommand(runtime, command)
-      if (!resolved) throw new Error('未找到豆包 CLI，请先在 Agent 管理中安装。')
+      if (!resolved) throw new Error('未找到豆包 CLI，请先在「插件 → dsh-agents-hub → 设置」中安装。')
       const mode = mappedPerm.mode || 'default'
       const acpArgs = ['acp', 'serve', '--permission-mode', mode]
       if (model && model !== DEFAULT_MODEL_ID) acpArgs.push('--model', model)
       if (reasoningEffort) acpArgs.push('--effort', reasoningEffort)
       await runKimiStreamTurn({
+        imagePaths,
         runtime, command: resolved, acpArgs, prompt, cwd, externalSessionId, model, reasoningEffort,
         mode, autoApproveAll: mappedPerm.autoApproveAll, hubMcp, steerChannel,
         onApprovalRequest, onUserQuestion, signal, onEvent,
@@ -3572,6 +3591,7 @@ export async function runCliTurn(options) {
       const resolved = resolveRuntimeCommand('opencode', command)
       if (!resolved) throw new Error('OpenCode CLI (opencode) 未找到。请在设置中配置 opencode 路径或安装 OpenCode。')
       await runKimiStreamTurn({
+        imagePaths,
         runtime: 'opencode',
         command: resolved,
         acpArgs: ['acp'],
@@ -3663,7 +3683,7 @@ export function parsePiModelsOutput(stdout) {
     if (!line || /^provider\s+model\b/i.test(line) || /^[-=]+$/.test(line)) continue
     const cols = line.split(/\s+/)
     if (cols.length < 2) continue
-    const [provider, model, context, , thinking] = cols
+    const [provider, model, context, , thinking, images] = cols
     const id = `${provider}/${model}`
     if (seen.has(id)) continue
     seen.add(id)
@@ -3675,6 +3695,7 @@ export function parsePiModelsOutput(stdout) {
       description: context ? `context ${context}${supportsThinking ? ' · thinking' : ''}` : undefined,
       ...(contextWindow ? { contextWindow } : {}),
       supportsThinking,
+      ...(images === 'yes' || images === 'no' ? { inputModalities: images === 'yes' ? ['text', 'image'] : ['text'] } : {}),
       efforts: supportsThinking ? RUNTIME_META.pi.efforts : [],
     })
   }
@@ -3774,6 +3795,7 @@ export function parseCodexModelsList(list) {
     const efforts = normalizeEfforts(item.supportedReasoningEfforts ?? item.supported_reasoning_levels)
     const defaultEffort = item.defaultReasoningEffort ?? item.default_reasoning_level
     const contextWindow = positiveInt(item.context_window ?? item.contextWindow ?? item.max_context_window)
+    const input = item.inputModalities ?? item.input_modalities
     const tiers = item.serviceTiers ?? item.service_tiers
     const legacy = item.additionalSpeedTiers ?? item.additional_speed_tiers
     const fastTier = (Array.isArray(tiers) && tiers.find(t => t?.id === 'priority' || t?.id === 'fast')?.id)
@@ -3786,6 +3808,7 @@ export function parseCodexModelsList(list) {
       name: String(name),
       ...(desc ? { description: desc } : {}),
       ...(fastTier ? { fastTier } : {}),
+      ...(Array.isArray(input) && input.length ? { inputModalities: input.filter(v => v === 'text' || v === 'image') } : {}),
       ...(contextWindow ? { contextWindow } : {}),
       efforts,
       ...(typeof defaultEffort === 'string' ? { defaultEffort } : {}),
@@ -4111,7 +4134,7 @@ export async function discoverModels(runtime, command, configuredModels = []) {
     if (!seen.has(m.id)) {
       seen.add(m.id)
       extras.push(m)
-    } else if (runtime === 'codex' && m.fastTier) {
+    } else if ((runtime === 'codex' && m.fastTier) || m.inputModalities) {
       const configured = extras.find(item => item.id === m.id)
       if (configured) Object.assign(configured, m)
     }
@@ -4332,6 +4355,7 @@ export async function runStreamJsonCliTurn({
   runtime,
   resolved,
   prompt,
+  imagePaths = [],
   cwd,
   externalSessionId,
   model,
@@ -4348,15 +4372,12 @@ export async function runStreamJsonCliTurn({
   let loopFinished = false
   let latestSessionId = externalSessionId || null
   let currentPrompt = prompt
+  let currentImages = imagePaths
 
   steerChannel?.registerHandler?.(async (steerPayload) => {
     if (loopFinished) return 'ignored'
-    const steerText = steerPayload?.prompt
-      || (Array.isArray(steerPayload?.imagePaths) && steerPayload.imagePaths.length > 0
-        ? steerPayload.imagePaths.map(p => `[Attached image: ${p}]`).join('\n')
-        : '')
-    if (steerText) pendingSteerPrompts.push(steerText)
-    if (!abortedForSteer && attemptController) {
+    if (steerPayload?.prompt || steerPayload?.imagePaths?.length) pendingSteerPrompts.push(steerPayload)
+    if (steerPayload?.interrupt === true && !abortedForSteer && attemptController) {
       abortedForSteer = true
       try { attemptController.abort(new DOMException('Interrupted for steer', 'AbortError')) } catch { /* ignore */ }
     }
@@ -4368,9 +4389,9 @@ export async function runStreamJsonCliTurn({
       throw signal.reason ?? new DOMException('Aborted', 'AbortError')
     }
     if (pass === 0 && pendingSteerPrompts.length > 0) {
-      const earlySteer = pendingSteerPrompts.splice(0).join('\n\n')
-      const committed = steerChannel?.commitRepromptStep?.()
-      const steerText = committed?.prompt || earlySteer
+      const next = drainPrompts(pendingSteerPrompts, steerChannel)
+      currentImages = [...currentImages, ...next.imagePaths]
+      const steerText = next.prompt
       if (steerText) {
         currentPrompt = currentPrompt ? `${currentPrompt}\n\n${steerText}` : steerText
       }
@@ -4397,7 +4418,16 @@ export async function runStreamJsonCliTurn({
       })
       args.push('--mcp-config', mcpInline)
     }
-    args.push('--', currentPrompt)
+    let stdinText
+    if (currentImages.length && runtime === 'claude') {
+      args.push('--input-format', 'stream-json')
+      const content = imagePrompt(currentPrompt, currentImages, true).map(block => block.type === 'text' ? block : {
+        type: 'image', source: { type: 'base64', data: block.data, media_type: block.mimeType },
+      })
+      stdinText = JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n'
+    } else {
+      args.push('--', imagePrompt(currentPrompt, currentImages, false)[0]?.text || '')
+    }
 
     const passController = new AbortController()
     attemptController = passController
@@ -4412,6 +4442,7 @@ export async function runStreamJsonCliTurn({
     try {
       const res = await runJsonLinesProcess({
         command: resolved.command,
+        stdinText,
         args,
         cwd,
         env: process.env,
@@ -4427,14 +4458,14 @@ export async function runStreamJsonCliTurn({
       if (attemptController === passController) attemptController = null
     }
 
-    if (!signal?.aborted && pendingSteerPrompts.length > 0) {
-      const nextPrompt = pendingSteerPrompts.splice(0).join('\n\n')
+    if (!signal?.aborted && pendingSteerPrompts.length > 0 && pass < 19 && (exitCode === 0 || abortedForSteer)) {
+      const next = drainPrompts(pendingSteerPrompts, steerChannel)
+      const nextPrompt = next.prompt
+      // Only replay an unfinished prompt on an explicit pre-session interrupt.
+      const replay = abortedForSteer && !latestSessionId
+      currentImages = replay ? [...currentImages, ...next.imagePaths] : next.imagePaths
+      currentPrompt = replay && currentPrompt ? currentPrompt + '\n\n' + nextPrompt : nextPrompt
       abortedForSteer = false
-      steerChannel?.commitRepromptStep?.()
-      // If Pass 0 was cancelled before emitting a session_id, preserve the initial prompt context!
-      currentPrompt = !latestSessionId && currentPrompt
-        ? `${currentPrompt}\n\n${nextPrompt}`
-        : nextPrompt
       continue
     }
 
@@ -4457,12 +4488,13 @@ export async function runStreamJsonCliTurn({
 async function queryAcpSessionModels(resolved, acpArgs = ['acp'], { timeoutMs = 12000 } = {}) {
   return new Promise((resolve) => {
     let settled = false
+    let supportsImages = false
     const finish = (list) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
       killProcessTree(child)
-      resolve(list)
+      resolve(supportsImages ? list.map(model => ({ ...model, inputModalities: ['text', 'image'] })) : list)
     }
 
     const child = spawnCli(resolved.command, [...resolved.prefixArgs, ...acpArgs], {
@@ -4485,6 +4517,7 @@ async function queryAcpSessionModels(resolved, acpArgs = ['acp'], { timeoutMs = 
         let msg
         try { msg = JSON.parse(line) } catch { continue }
         if (msg.id === 1 && msg.result) {
+          supportsImages = msg.result.agentCapabilities?.promptCapabilities?.image === true
           try {
             child.stdin.write(JSON.stringify({
               jsonrpc: '2.0',
@@ -5029,7 +5062,7 @@ export async function runZcodeAppServerTurn({
           ? steerPayload.imagePaths.map(p => `[Attached image: ${p}]`).join('\n')
           : '')
       if (steerText) pendingSteerPrompts.push(steerText)
-      if (activePass && activeSessionId) {
+      if (steerPayload?.interrupt === true && activePass && activeSessionId) {
         triggerStopActivePass()
       }
       return 'reprompt'
@@ -5449,7 +5482,7 @@ export async function runZcodeAppServerTurn({
           }
           if (pass === 0 && pendingSteerPrompts.length > 0) {
             const earlySteer = pendingSteerPrompts.splice(0).join('\n\n')
-            const committed = steerChannel?.commitRepromptStep?.()
+            const committed = steerChannel?.commitRepromptStep?.({ interrupted: false })
             const steerText = committed?.prompt || earlySteer
             if (steerText) {
               currentPrompt = currentPrompt ? `${currentPrompt}\n\n${steerText}` : steerText
@@ -5497,12 +5530,12 @@ export async function runZcodeAppServerTurn({
             if (passState.stopTimer) { clearTimeout(passState.stopTimer); passState.stopTimer = null }
             if (activePass === passState) activePass = null
           }
-          if (pendingSteerPrompts.length > 0 && !signal?.aborted) {
+          if (pendingSteerPrompts.length > 0 && !signal?.aborted && pass < 19) {
             const nextPrompt = pendingSteerPrompts.splice(0).join('\n\n')
             suppressUpdatesForCancel = false
             streamedText = false
             toolStates.clear()
-            steerChannel?.commitRepromptStep?.()
+            steerChannel?.commitRepromptStep?.({ interrupted: passState.cancelling })
             currentPrompt = nextPrompt
             continue
           }
