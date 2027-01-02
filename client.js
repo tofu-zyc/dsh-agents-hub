@@ -1508,8 +1508,9 @@ window.__ModuleLoader__.load({
         ? `${agentInfo.name} 实际生效权限：${cliSummary.flagsText}（点击修改 ${agentInfo.name} 权限策略）`
         : `DSH 当前会话权限：${dshLabel}`
 
-      const popover = renderResponsivePopover({
-        open: Boolean(open && (isSheet || panelStyle)),
+      const popoverOpen = Boolean(open && (isSheet || panelStyle))
+      const popover = popoverOpen ? renderResponsivePopover({
+        open: popoverOpen,
         isSheet,
         onClose: () => setOpen(false),
         panelRef,
@@ -1658,7 +1659,7 @@ window.__ModuleLoader__.load({
               ),
           permState.error ? h('div', { className: 'ca-err-bar' }, permState.error) : null,
         ],
-      })
+      }) : null
 
       return h('span', { className: 'ca-perm-anchor', 'data-cli-agents-permission': '' },
         h('button', {
@@ -2069,17 +2070,18 @@ window.__ModuleLoader__.load({
 
       const groups = Array.isArray(dirState.groups) ? dirState.groups : []
       const cliAgents = React.useMemo(() => {
+        if (!open) return []
         const list = []
         for (const rt of CLI_RUNTIME_ORDER) {
           const g = groups.find(item => item.id === AGENTS[rt].providerId)
           if (g && g.models.length > 0) list.push({ runtime: rt, agent: AGENTS[rt], group: g })
         }
         return list
-      }, [groups])
+      }, [open, groups])
 
       const hasNativeModels = React.useMemo(
-        () => groups.some(g => runtimeFromProvider(g.id) === null && g.models.length > 0),
-        [groups],
+        () => open && groups.some(g => runtimeFromProvider(g.id) === null && g.models.length > 0),
+        [open, groups],
       )
 
       const currentRuntime = selectedRuntime(dirState, modelProj, bindingProj)
@@ -2189,7 +2191,7 @@ window.__ModuleLoader__.load({
       // form is ready (0.4.1+) and neither `isDefault` nor `chatEnabled === true` holds.
       const hideBuiltInChat = chatSettingsSnap?.status === 'ready'
         && chatSettingsSnap?.value?.chatEnabled !== true
-      const visiblePresets = (presetState.presets.length > 0
+      const visiblePresets = !open ? [] : (presetState.presets.length > 0
         ? presetState.presets
         : [{ id: 'ptc' }, { id: 'chat' }]).filter((p) => {
         if (runtimeFromProvider(p.id)) return false
@@ -2197,7 +2199,7 @@ window.__ModuleLoader__.load({
         return true
       })
 
-      const menu = renderResponsivePopover({
+      const menu = open ? renderResponsivePopover({
         open,
         isSheet,
         onClose: () => setOpen(false),
@@ -2298,7 +2300,7 @@ window.__ModuleLoader__.load({
             ) : null,
           ),
         ],
-      })
+      }) : null
 
       const cls = variant === 'hero'
         ? `ca-hero-agent-btn ${open ? 'ca-hero-agent-open' : ''}`
@@ -2349,14 +2351,15 @@ window.__ModuleLoader__.load({
       const agentTeam = typeof useProjection === 'function' ? useProjection(TEAM_PROJECTION_KEY) : undefined
       const modelSelection = typeof useProjection === 'function' ? useProjection(MODEL_PROJECTION_KEY) : undefined
       const teamEnabled = agentTeam?.enabled === true
-      const sessionsSnap = React.useSyncExternalStore(
+      const isListedSubagent = React.useSyncExternalStore(
         React.useCallback(
           fn => (sessions?.list && typeof sessions.list.subscribe === 'function' ? sessions.list.subscribe(fn) : NOOP_SUBSCRIBE()),
           [sessions],
         ),
         React.useCallback(
-          () => (sessions?.list && typeof sessions.list.getSnapshot === 'function' ? sessions.list.getSnapshot() : null),
-          [sessions],
+          () => Boolean(sessionId && sessions?.list && typeof sessions.list.getSnapshot === 'function'
+            && sessions.list.getSnapshot()?.byId?.[sessionId]?.origin === 'subagent'),
+          [sessions, sessionId],
         ),
       )
       const teamIconEntries = React.useSyncExternalStore(
@@ -2408,26 +2411,19 @@ window.__ModuleLoader__.load({
         if (available && state.status === 'idle') load()
       }, [available, state.status, load])
 
-      const allGroups = React.useMemo(() => {
-        const raw = Array.isArray(state.groups) ? state.groups : []
-        return raw.map((g) => {
-          const rt = runtimeFromProvider(g.id)
-          return {
-            ...g,
-            agentKey: rt ?? 'native',
-            agent: rt ? AGENTS[rt] : AGENTS.native,
-          }
-        })
-      }, [state.groups])
-
+      // Session switches need the trigger label, not the entire menu. Keep
+      // directory snapshots shared and defer expanding routes until open.
+      const allGroups = Array.isArray(state.groups) ? state.groups : EMPTY_DIR_STATE.groups
       const currentRuntime = runtimeFromProvider(state.current?.provider)
       const activeAgentKey = currentRuntime ?? 'native'
       const currentAgent = AGENTS[activeAgentKey]
 
       // Scope strictly to the currently selected Agent's provider group(s)
       const scopedGroups = React.useMemo(() => {
-        return allGroups.filter(g => g.agentKey === activeAgentKey)
-      }, [allGroups, activeAgentKey])
+        if (!open || !available) return []
+        return allGroups.filter(g => (runtimeFromProvider(g.id) ?? 'native') === activeAgentKey)
+          .map(g => ({ ...g, agentKey: activeAgentKey, agent: currentAgent }))
+      }, [open, available, allGroups, activeAgentKey, currentAgent])
 
       const currentChoice = React.useMemo(() => {
         if (!state.current) return null
@@ -2437,7 +2433,7 @@ window.__ModuleLoader__.load({
           if (m) return { group: g, model: m }
         }
         return null
-      }, [allGroups, state.current])
+      }, [allGroups, state.current?.provider, state.current?.model])
 
       const supportsGateway = MODEL_GATEWAY_AGENTS.has(currentRuntime)
       const activeRoute = React.useMemo(() => supportsGateway && dshRoute(state.current?.model), [supportsGateway, state.current?.model])
@@ -2461,12 +2457,13 @@ window.__ModuleLoader__.load({
         return Array.from(groups.values())
       }, [scopedGroups, allGroups, supportsGateway, source])
       const selectedProvider = providerGroups.some(g => g.key === providerFilter) ? providerFilter : ''
-      const visibleGroups = source === 'dsh' && selectedProvider
-        ? providerGroups.filter(g => g.key === selectedProvider) : providerGroups
+      const visibleGroups = React.useMemo(() => source === 'dsh' && selectedProvider
+        ? providerGroups.filter(g => g.key === selectedProvider) : providerGroups,
+      [source, selectedProvider, providerGroups])
       const reasoning = currentChoice?.model?.reasoning
       const effectiveEffort = state.current?.reasoningEffort ?? reasoning?.defaultEffort
       const effortOptions = React.useMemo(() => {
-        if (!reasoning || !Array.isArray(reasoning.efforts) || reasoning.efforts.length === 0) return []
+        if (!open || !reasoning || !Array.isArray(reasoning.efforts) || reasoning.efforts.length === 0) return []
         const list = []
         if (reasoning.defaultEffort === undefined) {
           list.push({ id: undefined, label: '默认' })
@@ -2475,7 +2472,7 @@ window.__ModuleLoader__.load({
           list.push({ id: e.id, label: e.name || e.id })
         }
         return list
-      }, [reasoning])
+      }, [open, reasoning])
 
       const effortDisplay = React.useMemo(() => {
         if (!currentChoice) return null
@@ -2489,9 +2486,8 @@ window.__ModuleLoader__.load({
         return visibleGroups
           .map(g => ({
             group: g,
-            models: g.models.filter(m =>
-              !q
-              || String(m.name || '').toLowerCase().includes(q)
+            models: !q ? g.models : g.models.filter(m =>
+              String(m.name || '').toLowerCase().includes(q)
               || String(m.id || '').toLowerCase().includes(q)
               || String(m.description || '').toLowerCase().includes(q)
               || String(g.name || '').toLowerCase().includes(q),
@@ -2637,7 +2633,6 @@ window.__ModuleLoader__.load({
 
       const waiting = !currentChoice && state.status === 'loading'
       const showTeam = teamEnabled && !waiting
-      const isListedSubagent = Boolean(sessionId && sessionsSnap?.byId?.[sessionId]?.origin === 'subagent')
       const hasTeamControl = Boolean(sessionId && !isListedSubagent && agentTeam !== undefined && agentTeam !== null)
       const triggerName = waiting
         ? '加载中…'
@@ -2690,11 +2685,15 @@ window.__ModuleLoader__.load({
 
       const saved = permState?.modelOptions?.[sessionId]?.[currentRuntime]
       const option = saved?.model === state.current?.model ? saved : undefined
-      const fastAvailable = currentRuntime === 'codex' && /支持 Fast 加速/.test(currentChoice?.model.description || '')
+      const fastAvailable = open && currentRuntime === 'codex' && /支持 Fast 加速/.test(currentChoice?.model.description || '')
       const isAgy = currentRuntime === 'agy'
       const nativeOrchestrator = isAgy && /orchestrat/i.test(state.current?.model || '')
-      const executors = isAgy ? scopedGroups.flatMap(g => g.models.filter(m => m.id !== 'default' && !/orchestrat/i.test(m.id))) : []
-      const executor = executors.find(m => m.id === option?.executor)
+      const executors = React.useMemo(() => isAgy
+        ? scopedGroups.flatMap(g => g.models.filter(m => m.id !== 'default' && !/orchestrat/i.test(m.id)))
+        : [], [isAgy, scopedGroups])
+      const executor = React.useMemo(() => isAgy && option?.executor
+        ? currentChoice?.group.models.find(m => m.id === option.executor) : undefined,
+      [isAgy, currentChoice, option?.executor])
       const saveOption = async (value, effort = '') => {
         if (!sessionId || !state.current || busy || locked || permState?.saving) return
         const result = await permissionStore.setModelOption({
@@ -2727,7 +2726,7 @@ window.__ModuleLoader__.load({
         return parts[parts.length - 1]
       }
       const advisorOptions = React.useMemo(() => {
-        if (!isMinimax) return []
+        if (!open || !isMinimax) return []
         const localLabel = localAdv.enabled && localAdv.model
           ? `跟随本地 (${shortModelName(localAdv.model)})`
           : '跟随本地 (未启用)'
@@ -2744,7 +2743,7 @@ window.__ModuleLoader__.load({
           }
         }
         return opts
-      }, [isMinimax, scopedGroups, localAdv.enabled, localAdv.model])
+      }, [open, isMinimax, scopedGroups, localAdv.enabled, localAdv.model])
       const advisorBadgeText = React.useMemo(() => {
         if (!isMinimax) return null
         if (effectiveAdvisor === 'off') return null
@@ -2757,7 +2756,7 @@ window.__ModuleLoader__.load({
       if (!available) return null
       let rowCounter = 0
 
-      const popover = renderResponsivePopover({
+      const popover = open ? renderResponsivePopover({
         open,
         isSheet,
         onClose: () => setOpen(false),
@@ -2951,7 +2950,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'ca-team-desc' }, '通过共享任务板协调多个智能体的分工与进度，复杂任务表现更佳，token 开销也相应更高。'),
           ) : null,
         ],
-      })
+      }) : null
 
       return h('div', { className: 'ca-picker-root', 'data-cli-agent-picker': '' },
         h('button', {
@@ -3069,7 +3068,7 @@ window.__ModuleLoader__.load({
       const isRefreshing = isNative ? balance.status === 'loading' : quotas.status === 'loading'
       const updatedAt = isNative ? balance.updatedAt : (activeCard?.updatedAt || quotas.updatedAt)
 
-      const popover = renderResponsivePopover({
+      const popover = open ? renderResponsivePopover({
         open,
         isSheet,
         onClose: () => setOpen(false),
@@ -3137,7 +3136,7 @@ window.__ModuleLoader__.load({
             updatedAt ? h('span', { className: 'ca-quota-age' }, formatUpdatedAge(updatedAt)) : null,
           ),
         ],
-      })
+      }) : null
 
       // Collapsed pill label for current agent only
       let pillLabel
@@ -3283,7 +3282,7 @@ window.__ModuleLoader__.load({
       const hasContext = typeof ctxUsed === 'number' && typeof ctxWindow === 'number' && ctxWindow > 0
       const ctxPct = hasContext ? Math.min(100, Math.round((ctxUsed / ctxWindow) * 100)) : null
 
-      const popover = renderResponsivePopover({
+      const popover = open ? renderResponsivePopover({
         open,
         isSheet,
         onClose: () => setOpen(false),
@@ -3369,7 +3368,7 @@ window.__ModuleLoader__.load({
             h('span', { className: 'ca-quota-foot-hint' }, '按公开 API 参考价折算（订阅套餐内不额外扣费）'),
           ),
         ],
-      })
+      }) : null
 
       return h('span', { className: 'ca-dock-anchor', 'data-cli-agents-cost': '' },
         h('button', {

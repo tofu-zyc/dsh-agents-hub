@@ -875,6 +875,190 @@ test('AgentScopedModelPicker renders conversation.input.model.teamIcon when agen
   for (const d of disposers) if (typeof d === 'function') d()
 })
 
+test('AgentScopedModelPicker keeps list subscriptions primitive and skips closed popover children', () => {
+  const src = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  let openState = false
+  let falseStateCalls = 0
+  const storeValues = []
+  const ReactMock = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    Fragment: Symbol('Fragment'),
+    useState: (v) => {
+      if (v !== false) return [v, () => {}]
+      falseStateCalls += 1
+      return [falseStateCalls === 1 ? openState : false, () => {}]
+    },
+    useMemo: (fn) => fn(),
+    useCallback: (fn) => fn,
+    useEffect() {},
+    useLayoutEffect() {},
+    useRef: (v) => ({ current: v }),
+    useSyncExternalStore: (_sub, get) => {
+      const value = get()
+      storeValues.push(value)
+      return value
+    },
+  }
+
+  let loadedDef = null
+  const sandbox = {
+    window: {
+      __ModuleLoader__: { load(def) { loadedDef = def } },
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+      localStorage: { getItem: () => null, setItem() {} },
+    },
+    navigator: { userAgent: '', maxTouchPoints: 0 },
+    document: {
+      visibilityState: 'hidden',
+      head: { appendChild() {} },
+      body: {},
+      createElement: (tag) => ({ tag, dataset: {}, textContent: '', remove() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: () => 2,
+    clearInterval() {},
+    requestAnimationFrame(fn) { fn() },
+    Date, Math, Array, Object, Set, String, Number, Boolean, Promise, Error,
+  }
+  vm.runInNewContext(src, sandbox, { filename: 'client.js' })
+  const plugin = loadedDef.factory((mod) => {
+    if (mod === 'react') return ReactMock
+    if (mod === 'react-dom') return { createPortal: (node) => node }
+    throw new Error(`unexpected require: ${mod}`)
+  })
+
+  let listTicks = 0
+  let listedOrigin = null
+  const sessionsList = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({
+      listTick: ++listTicks,
+      byId: listedOrigin ? { s1: { origin: listedOrigin } } : {},
+      projectionsBySession: {},
+    }),
+  }
+  let descriptionReads = 0
+  const currentModel = {
+    id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash',
+    reasoning: { efforts: [{ id: 'high', name: 'High' }], defaultEffort: 'high' },
+  }
+  const otherModel = {
+    id: 'deepseek-v4.1-pro', name: 'DeepSeek-V4.1-Pro',
+    get description() { descriptionReads += 1; return 'Another model' },
+  }
+  const dirSnapshot = {
+    status: 'ready',
+    groups: [{ id: 'lab', name: 'Lab', models: [currentModel, otherModel] }],
+    current: { provider: 'lab', model: currentModel.id, reasoningEffort: 'high' },
+    pending: null,
+    error: null,
+  }
+  const registered = []
+  const disposers = []
+  const slotsMock = {
+    inject(_name, fn) { return fn() },
+    register(opts, comp) { registered.push({ opts, comp }); return () => {} },
+    subscribe: () => () => {},
+    entries: () => [],
+    entriesOfSlot: () => [],
+  }
+  const mockCtx = {
+    get: () => undefined,
+    slots: slotsMock,
+    sessions: {
+      list: sessionsList,
+      subagentAddress: () => undefined,
+    },
+    modelDirectories: {
+      directoryFor: () => ({
+        store: { getSnapshot: () => dirSnapshot, subscribe: () => () => {} },
+        load: async () => {},
+        select: async () => ({ ok: true }),
+      }),
+    },
+    connection: { rpc: { call: async () => ({ ok: true, value: {} }) } },
+    effect(fn) { disposers.push(fn()) },
+    on() { return () => {} },
+    inject(_deps, fn) { fn(mockCtx) },
+  }
+
+  plugin.apply(mockCtx)
+  const modelEntry = registered.find(r => r.opts.name === 'conversation.input.model')
+  assert.ok(modelEntry, 'conversation.input.model should be registered')
+  const injected = modelEntry.opts.inject('s1')
+  const renderPicker = () => {
+    falseStateCalls = 0
+    storeValues.length = 0
+    return modelEntry.comp({
+      ...injected,
+      locked: false,
+      useProjection: () => null,
+      useMediaQuery: () => false,
+      useMobile: () => false,
+    })
+  }
+  const storeBooleans = () => storeValues.filter((value) => typeof value === 'boolean')
+  const collectNodes = (node, out = []) => {
+    if (!node || typeof node !== 'object') return out
+    if (Array.isArray(node)) {
+      for (const item of node) collectNodes(item, out)
+      return out
+    }
+    out.push(node)
+    if (Array.isArray(node.children)) collectNodes(node.children, out)
+    return out
+  }
+
+  listedOrigin = null
+  const closedTree = renderPicker()
+  assert.deepEqual(storeBooleans(), [false, false], 'model picker should only expose primitive booleans to React')
+  assert.equal(storeValues.some((value) => value && typeof value === 'object' && 'projectionsBySession' in value), false)
+  assert.equal(descriptionReads, 0, 'closed popover must not build model rows')
+  assert.equal(collectNodes(closedTree).some((node) => node.props?.className === 'ca-picker-panel'), false)
+
+  listedOrigin = 'subagent'
+  renderPicker()
+  assert.deepEqual(storeBooleans(), [false, true])
+
+  listedOrigin = null
+  const beforeTicks = listTicks
+  renderPicker()
+  const firstFlag = storeBooleans()[1]
+  renderPicker()
+  const secondFlag = storeBooleans()[1]
+  assert.equal(listTicks, beforeTicks + 2, 'snapshot is rebuilt for unrelated list updates')
+  assert.equal(firstFlag, false)
+  assert.equal(Object.is(firstFlag, secondFlag), true, 'unrelated snapshot rebuilds must not change the selected value')
+
+  openState = true
+  const openTree = renderPicker()
+  assert.ok(descriptionReads > 0, 'open popover should build model rows')
+  assert.ok(collectNodes(openTree).some((node) => node.props?.className === 'ca-picker-panel'))
+
+  for (const runtime of ['claude', 'agy', 'minimax']) {
+    let reads = 0
+    const prefix = runtime === 'claude' ? 'dsh:lab/' : ''
+    const models = [{ id: prefix + 'current', name: 'Current' }, ...Array.from({ length: 400 }, (_, i) => ({
+      name: 'Model ' + i,
+      get id() { reads++; return prefix + 'other-' + i },
+    }))]
+    dirSnapshot.groups = [{ id: 'cli-' + runtime, name: runtime, models }]
+    dirSnapshot.current = { provider: 'cli-' + runtime, model: models[0].id }
+    openState = false
+    assert.ok(collectNodes(renderPicker()).some(n => n.props?.className === 'ca-trigger-model' && n.children.includes('Current')))
+    assert.equal(reads, 0, runtime + ' should not enumerate unselected models for a closed menu')
+    openState = true
+    assert.equal(collectNodes(renderPicker()).filter(n => n.props?.role === 'option').length, 401)
+  }
+
+  for (const d of disposers) if (typeof d === 'function') d()
+})
+
 test('AgentScopedModelPicker exposes Agent Teams switch in popover with native confirmation and fallback', async () => {
   const src = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
   const ReactMock = {

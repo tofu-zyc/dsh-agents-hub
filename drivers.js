@@ -1117,33 +1117,63 @@ export function createKimiAcpUpdateHandler(emit, options = {}) {
   }
 }
 
+// ACP may have an empty/stale in-process catalog. Only a rejected RPC,
+// never assistant text or a child exit, can authorize a fresh attempt.
+const AGY_PLACEHOLDER = /\bunknown model key\s+(MODEL_PLACEHOLDER_[A-Z0-9_]+)\s*:\s*model not found\b/i
+const AGY_EXECUTOR_REJECTED = /^\s*(?:⚠️?\s*)?failed to construct executor:\s*unknown model key\s+MODEL_PLACEHOLDER_[A-Z0-9_]+\s*:\s*model not found\s*$/i
+
+export class AgyModelError extends Error {
+  constructor(message, code = 'UNKNOWN_MODEL') {
+    super(message)
+    this.code = code
+  }
+}
+
+function agyCatalogError(message) {
+  const key = typeof message === 'string' && AGY_PLACEHOLDER.exec(message)?.[1]
+  if (key) return new AgyModelError(`Antigravity 暂时无法解析模型（${key}）。请稍后重试，或重新选择可用模型。`)
+}
+
 /**
  * Drive Kimi CLI via its built-in stdio JSON-RPC server (`kimi acp`), which
  * provides real-time streaming thinking (`agent_thought_chunk`), streaming text
  * (`agent_message_chunk`), structured tool updates, model/effort config, and
  * native session resume (`session/resume`).
  */
-export function runKimiStreamTurn(options) {
-    const {
-      runtime = 'kimi',
-      command,
-      acpArgs = ['acp'],
-      prompt,
-      cwd,
-      externalSessionId,
-      model,
-      reasoningEffort,
-      mode = 'auto',
-      autoApproveAll = false,
-      hubMcp = null,
-      steerChannel = null,
-      steerCancelTimeoutMs = 5000,
-      onApprovalRequest,
-      onUserQuestion,
-      env = process.env,
-      signal,
-      onEvent,
-    } = options
+export async function runKimiStreamTurn(options) {
+  try {
+    return await runAcpAttempt(options, false)
+  } catch (err) {
+    if (!(err instanceof AgyModelError) || !err.retry) throw err
+    options.signal?.throwIfAborted()
+    // A fresh process clears the CLI's model cache. Reuse the same session,
+    // model and permission policy. Never loop or substitute another thread.
+    return runAcpAttempt({ ...options, externalSessionId: err.retry.sessionId }, true)
+  }
+}
+
+function runAcpAttempt(options, recovering) {
+  const {
+    runtime = 'kimi',
+    command,
+    acpArgs = ['acp'],
+    prompt,
+    cwd,
+    externalSessionId,
+    model,
+    reasoningEffort,
+    mode = 'auto',
+    autoApproveAll = false,
+    hubMcp = null,
+    steerChannel = null,
+    steerCancelTimeoutMs = 5000,
+    onApprovalRequest,
+    onUserQuestion,
+    env = process.env,
+    signal,
+    onEvent,
+  } = options
+  const agy = runtime === 'agy'
 
   const target = typeof command === 'object' && command?.command
     ? command
@@ -1181,6 +1211,9 @@ export function runKimiStreamTurn(options) {
     let loopFinished = false
     let suppressUpdatesForCancel = false
     let replaying = false
+    let promptRequests = 0
+    let sawActivity = false
+    let agyWarning = ''
     const executor = runtime === 'agy' && mode !== 'plan' ? options.agyExecutor : undefined
     const nativeOrchestrator = runtime === 'agy' && /orchestrat/i.test(model ?? '')
     let planning = Boolean(executor && !nativeOrchestrator && (executor.executor !== model
@@ -1196,7 +1229,8 @@ export function runKimiStreamTurn(options) {
     const sendRequest = (method, params) => {
       const id = nextId++
       return new Promise((res, rej) => {
-        pending.set(id, { res, rej })
+        if (method === 'session/prompt') promptRequests++
+        pending.set(id, { res, rej, method })
         sendRaw({ jsonrpc: '2.0', id, method, params })
       })
     }
@@ -1234,6 +1268,7 @@ export function runKimiStreamTurn(options) {
 
     steerChannel?.registerHandler?.(async (steerPayload) => {
       if (settled || loopFinished) return 'ignored'
+      sawActivity = true
       if (steerPayload?.prompt || steerPayload?.imagePaths?.length) pendingSteerPrompts.push(steerPayload)
       if (steerPayload?.interrupt === true && activePass && activeSessionId) {
         triggerCancelActivePass({ timeoutMs: steerCancelTimeoutMs })
@@ -1264,6 +1299,7 @@ export function runKimiStreamTurn(options) {
     const finishErr = (err) => {
       if (settled) return
       settled = true
+      if (err instanceof AgyModelError && sawActivity) delete err.retry
       cleanup()
       for (const { rej } of pending.values()) rej(err)
       pending.clear()
@@ -1289,6 +1325,7 @@ export function runKimiStreamTurn(options) {
 
     child.stdout?.setEncoding('utf8')
     child.stdout?.on('data', (chunk) => {
+      if (settled) return
       buffer += chunk
       let idx
       while ((idx = buffer.indexOf('\n')) !== -1) {
@@ -1302,10 +1339,16 @@ export function runKimiStreamTurn(options) {
           continue
         }
         if (!msg.method && msg.id !== undefined && pending.has(msg.id)) {
-          const { res, rej } = pending.get(msg.id)
+          const { res, rej, method } = pending.get(msg.id)
           pending.delete(msg.id)
           if (msg.error) {
-            rej(new Error(msg.error.message || JSON.stringify(msg.error)))
+            const detail = msg.error.message || JSON.stringify(msg.error)
+            const stale = agy && (agyCatalogError(detail) || agyCatalogError(msg.error.data?.details))
+            if (stale && !recovering && !sawActivity && (promptRequests === 0 ||
+              (method === 'session/prompt' && promptRequests === 1 && AGY_EXECUTOR_REJECTED.test(detail)))) {
+              stale.retry = { sessionId: activeSessionId }
+            }
+            rej(stale || new Error(detail))
           } else {
             res(msg.result)
           }
@@ -1313,10 +1356,23 @@ export function runKimiStreamTurn(options) {
         }
         if (msg.method === 'session/update') {
           if (!suppressUpdatesForCancel && !replaying) {
-            updateHandler.handle(msg.params?.update)
+            const update = msg.params?.update
+            if (agy) {
+              if (promptRequests || ['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update'].includes(update?.sessionUpdate)) {
+                sawActivity = true
+              }
+              // Some versions only report an executor failure as a warning
+              // chunk. Match the entire warning at pass end, not quoted prose.
+              if (update?.sessionUpdate === 'agent_message_chunk' && agyWarning !== null) {
+                const text = update.content?.text
+                agyWarning = typeof text === 'string' && agyWarning.length + text.length <= 512 ? agyWarning + text : null
+              }
+            }
+            updateHandler.handle(update)
           }
           continue
         }
+        if (msg.method && msg.id !== undefined) sawActivity = true
         if (msg.method === 'session/request_permission' && msg.id !== undefined) {
           const opts = Array.isArray(msg.params?.options) ? msg.params.options : []
           const allowOnce = opts.find(o => o.kind === 'allow_once') ?? opts.find(o => o.kind === 'allow_always') ?? opts[0]
@@ -1600,7 +1656,8 @@ export function runKimiStreamTurn(options) {
             configOptions = resumed?.configOptions ?? []
             availableModels = resumed?.models?.availableModels ?? []
             availableModes = resumed?.modes?.availableModes ?? []
-          } catch {
+          } catch (resumeError) {
+            if (resumeError instanceof AgyModelError) throw resumeError
             try {
               replaying = true
               const loaded = await sendRequest('session/load', {
@@ -1611,7 +1668,9 @@ export function runKimiStreamTurn(options) {
               configOptions = loaded?.configOptions ?? []
               availableModels = loaded?.models?.availableModels ?? []
               availableModes = loaded?.modes?.availableModes ?? []
-            } catch {
+            } catch (loadError) {
+              if (loadError instanceof AgyModelError) throw loadError
+              if (recovering) throw new AgyModelError('Antigravity 重连后无法恢复原会话，已停止发送。请检查会话后重试。', 'INVALID_CONFIG')
               // If old external session is missing/expired, start a fresh session transparently
               activeSessionId = null
             } finally {
@@ -1640,6 +1699,7 @@ export function runKimiStreamTurn(options) {
           }
           const created = await sendRequest('session/new', newParams)
           activeSessionId = created?.sessionId
+          if (runtime === 'agy' && !activeSessionId) throw new Error('Antigravity 未返回会话 ID，已停止发送。')
           configOptions = created?.configOptions ?? []
           availableModels = created?.models?.availableModels ?? []
           availableModes = created?.modes?.availableModes ?? []
@@ -1649,26 +1709,46 @@ export function runKimiStreamTurn(options) {
         }
 
         const findOption = (pred) => Array.isArray(configOptions) ? configOptions.find(pred) : undefined
-        const modelOpt = findOption(o => o.id === 'model') ?? findOption(o => o.category === 'model')
+        const modelOpt = findOption(o => o.id === 'model')
+          ?? findOption(o => o.category === 'model' && (runtime !== 'agy' || !/executor/i.test(o.id)))
         const effortOpt = findOption(o => o.id === 'thinking' || o.id === 'thought_level' || o.id === 'effort')
           ?? findOption(o => o.category === 'thought_level' && !/executor/i.test(o.id))
         const modeOpt = findOption(o => o.category === 'mode' || o.id === 'mode')
 
         // Only enable the two-pass path on an explicit user selection. Never
         // silently execute with a different model or a more permissive mode.
+        const expectedModels = new Map()
+        const modelFailure = value => new AgyModelError(`Antigravity 无法应用模型「${value}」，已停止发送。请重新选择可用模型。`)
         const configure = async (option, value) => {
           if (!option) throw new Error(`AgY ACP 未提供所需选项（${value}）`)
-          const response = await sendRequest('session/set_config_option', {
-            sessionId: activeSessionId, configId: option.id, value,
-          })
+          const selectsModel = agy && (option === modelOpt || /^(?:orchestrator[._-])?executor(?:[._-]model)?$/i.test(option.id))
+          let response
+          try {
+            response = await sendRequest('session/set_config_option', {
+              sessionId: activeSessionId, configId: option.id, value,
+            })
+          } catch (err) {
+            if (!selectsModel || err instanceof AgyModelError || signal?.aborted) throw err
+            throw modelFailure(value)
+          }
+          if (selectsModel) expectedModels.set(option.id, value)
           if (Array.isArray(response?.configOptions)) configOptions = response.configOptions
           const actual = findOption(o => o.id === option.id)?.currentValue
+          // A mode/effort change can also reset the model. Only compare
+          // fresh state returned by the server, never a pre-selection snapshot.
+          if (agy && response?.configOptions) {
+            if (selectsModel && actual == null) throw modelFailure(value)
+            for (const [id, expected] of expectedModels) {
+              const current = findOption(o => o.id === id)?.currentValue
+              if (current != null && current !== expected) throw modelFailure(expected)
+            }
+          }
           if (response?.configOptions && actual != null && actual !== value) {
             throw new Error(`${RUNTIME_META[runtime]?.name || runtime} 未应用 ${option.name || option.id} = ${value}`)
           }
         }
         const onConfigError = err => {
-          if (options.requireModel || executor || nativeOrchestrator || (runtime === 'agy' && mode === 'plan')) throw err
+          if (err instanceof AgyModelError || options.requireModel || executor || nativeOrchestrator || (agy && mode === 'plan')) throw err
         }
 
         if (options.requireModel) {
@@ -1680,20 +1760,39 @@ export function runKimiStreamTurn(options) {
         let resolvedEffort = reasoningEffort
         if (resolvedModel && resolvedModel !== DEFAULT_MODEL_ID) {
           if (modelOpt) {
-            const validValues = new Set((modelOpt.options ?? []).map(o => o.value))
+            const validValues = new Set((modelOpt.options ?? []).flatMap(o =>
+              Array.isArray(o.options) ? o.options.map(item => item.value) : [o.value]))
             if (validValues.size > 0 && !validValues.has(resolvedModel)) {
               const match = /^(.+)-(none|minimal|low|medium|high|xhigh|max)$/.exec(resolvedModel)
               if (match && validValues.has(match[1])) {
                 resolvedModel = match[1]
                 if (!resolvedEffort) resolvedEffort = match[2]
+              } else if (agy && resolvedEffort && validValues.has(`${resolvedModel}-${resolvedEffort}`)) {
+                resolvedModel = `${resolvedModel}-${resolvedEffort}`
+                resolvedEffort = undefined
+              } else if (agy) {
+                throw modelFailure(resolvedModel)
               }
             }
             await configure(modelOpt, resolvedModel).catch(onConfigError)
           } else if (availableModels.length > 0) {
-            await sendRequest('session/set_model', {
+            if (agy && !availableModels.some(m => m.modelId === resolvedModel)) {
+              const combined = resolvedEffort && `${resolvedModel}-${resolvedEffort}`
+              if (!combined || !availableModels.some(m => m.modelId === combined)) throw modelFailure(resolvedModel)
+              resolvedModel = combined
+              resolvedEffort = undefined
+            }
+            const result = await sendRequest('session/set_model', {
               sessionId: activeSessionId,
               modelId: resolvedModel,
-            }).catch(onConfigError)
+            }).catch(err => {
+              if (agy && !(err instanceof AgyModelError) && !signal?.aborted) throw modelFailure(resolvedModel)
+              onConfigError(err)
+            })
+            const actual = result?.models?.currentModelId ?? result?.currentModelId ?? result?.modelId
+            if (agy && actual != null && actual !== resolvedModel) throw modelFailure(resolvedModel)
+          } else if (agy) {
+            throw modelFailure(resolvedModel)
           }
         }
 
@@ -1731,7 +1830,7 @@ export function runKimiStreamTurn(options) {
               await sendRequest('session/set_mode', {
                 sessionId: activeSessionId,
                 modeId: effectiveMode,
-              }).catch(() => {})
+              }).catch(err => { if (agy) onConfigError(err) })
             }
           }
         }
@@ -1815,6 +1914,7 @@ export function runKimiStreamTurn(options) {
             }
           }
 
+          agyWarning = ''
           suppressUpdatesForCancel = false
           let resolveCancelWait = null
           const cancelWait = new Promise((res) => {
@@ -1855,6 +1955,11 @@ export function runKimiStreamTurn(options) {
           }
           if (signal?.aborted) {
             throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+          }
+          if (agy && !passState.cancelling) {
+            const detail = promptResult?._meta?.errorMessage
+            const stale = agyCatalogError(detail) || (AGY_EXECUTOR_REJECTED.test(agyWarning) && agyCatalogError(agyWarning))
+            if (stale) throw stale
           }
           if (pendingSteerPrompts.length > 0 && pass < 19) {
             emitPassUsage(promptResult?.usage)
@@ -4358,9 +4463,10 @@ export function createStreamJsonEventHandler(onEvent, { onSession } = {}) {
         return
       }
       if (obj.type === 'result') {
-        if (obj.is_error && obj.result) {
+        if (obj.is_error) {
           sawError = true
-          onEvent({ type: 'error', message: String(obj.result) })
+          const detail = obj.result || (Array.isArray(obj.errors) && obj.errors.join('\n')) || obj.subtype || 'CLI 请求失败'
+          onEvent({ type: 'error', message: String(detail) })
         }
         let resultCtxWindow = positiveInt(obj.context_window ?? obj.contextWindow)
         if (!resultCtxWindow && obj.modelUsage && typeof obj.modelUsage === 'object') {

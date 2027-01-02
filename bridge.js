@@ -19,7 +19,7 @@ import {
   createToolResultMessage,
 } from '@deepseek-ai/dsh-llm'
 import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store'
-import { DEFAULT_MODEL_ID, RUNTIME_META, runCliTurn } from './drivers.js'
+import { AgyModelError, DEFAULT_MODEL_ID, RUNTIME_META, runCliTurn } from './drivers.js'
 import {
   collectTurnDeliverables,
   createWorkspaceLinkStream,
@@ -33,6 +33,24 @@ import { toolView, toolResultView } from './tool-view.js'
 import { CREDITS_RECORD_TYPE } from './usage.js'
 
 export const BINDING_RECORD_TYPE = 'plugin:cli-agents/binding'
+
+// The chat UI uses these DSH codes to select its headline. Keep diagnostics
+// specific to the CLI and don't mistake an output cap for a full input window.
+function cliFailure(runtime, error, routed) {
+  if (error instanceof LlmError) return error
+  if (error instanceof AgyModelError) return new LlmError(error.message, error.code)
+  const message = String(error?.message || error || 'CLI 执行失败')
+  if (runtime === 'claude') {
+    const limit = /Claude['’]s response exceeded the ([\d,]+) output token maximum/i.exec(message)?.[1]
+    if (limit) {
+      const advice = routed
+        ? '请分段继续输出，或检查 CLAUDE_CODE_MAX_OUTPUT_TOKENS 和所选 DSH 模型的输出上限。'
+        : '请分段继续输出，或检查 CLAUDE_CODE_MAX_OUTPUT_TOKENS。'
+      return new LlmError(`Claude Code 单次回复达到 ${limit} 个输出 token 的上限。${advice}`, 'INVALID_REQUEST')
+    }
+  }
+  return new LlmError(message, 'UNKNOWN', { cause: error })
+}
 
 function isValidBindingState(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
@@ -1493,9 +1511,9 @@ async function executePreparedTurn({
       admitPendingSteerStep({ interruptActiveTools: false })
     }
 
-    if (turnErrorMessage && (!live || !live.started)) {
-      throw new LlmError(turnErrorMessage, 'UNKNOWN')
-    }
+    // Preserve partial output as interrupted when a CLI reports a terminal
+    // error after streaming, rather than committing the attempt as a success.
+    if (turnErrorMessage) throw new Error(turnErrorMessage)
 
     const finalUsageForLive = () => {
       const delta = takeUncommittedUsage()
@@ -1510,8 +1528,6 @@ async function executePreparedTurn({
       const finalUsage = finalUsageForLive()
       if (finalUsage) live.pushUsage(finalUsage)
       live.commit(agent.session, 'stop')
-    } else if (turnErrorMessage) {
-      throw new LlmError(turnErrorMessage, 'UNKNOWN')
     } else if (!emittedToolResults && (!live || !live.started)) {
       // Ensure at least a brief acknowledgement if CLI exited 0 silently
       const fallback = ensureLive()
@@ -1587,12 +1603,7 @@ async function executePreparedTurn({
       else live.abandon()
     }
     closeStep()
-    if (error instanceof LlmError) throw error
-    throw new LlmError(
-      error instanceof Error ? error.message : String(error),
-      'UNKNOWN',
-      { cause: error },
-    )
+    throw cliFailure(runtime, error, modelRoute)
   } finally {
     if (offInboxInsert) {
       try { offInboxInsert() } catch { /* ignore */ }

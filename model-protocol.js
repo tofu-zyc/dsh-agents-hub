@@ -130,7 +130,9 @@ export async function translateRequest(body, protocol, scope, signal) {
   flush()
   if (!messages.length) throw new ProtocolError('模型请求没有可用的对话内容')
   const requested = body.max_tokens ?? body.max_output_tokens ?? body.max_completion_tokens
-  const cap = Number.isSafeInteger(requested) && requested > 0 ? Math.min(requested, scope.maxTokens || requested) : undefined
+  const cap = Number.isSafeInteger(requested) && requested > 0
+    ? Math.min(requested, scope.maxTokens || requested)
+    : protocol === 'messages' ? scope.maxTokens : undefined
   return {
     names, options: {
       ...route, sessionId, messages, signal,

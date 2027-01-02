@@ -16,10 +16,10 @@
 
 ## 快速安装
 
-在 DSH 的 **插件 → 添加插件** 中输入 `dsh-agents-hub`，安装后启用。要安装指定版本，可输入 `dsh-agents-hub@0.9.0`，也可以在终端把 `<your-profile>` 换成目标 profile 后运行以下命令。
+在 DSH 的 **插件 → 添加插件** 中输入 `dsh-agents-hub`，安装后启用。需要指定版本时，在包名后附加 `@版本号`。也可以在终端把 `<your-profile>` 换成目标 profile 后安装 npm 最新公开版。
 
 ```sh
-dsh plugin --profile <your-profile> add dsh-agents-hub@0.9.0
+dsh plugin --profile <your-profile> add dsh-agents-hub
 ```
 
 1. **选择助手**　在设置页查看已识别的 CLI、版本和路径。只启用你需要的助手。使用 CLI 原生模型时按其要求登录。
@@ -30,11 +30,12 @@ dsh plugin --profile <your-profile> add dsh-agents-hub@0.9.0
 
 | Agents Hub 插件 | 主要变化 | 设置入口 |
 | --- | --- | --- |
+| `0.9.1` | 修复 AgY 选模失败后的误投，调整 Claude Code 输出上限，减少切换会话时的菜单渲染 | 输入框下方 → 模型 |
 | [`0.9.0`](https://www.npmjs.com/package/dsh-agents-hub/v/0.9.0) | Codex、Claude Code、Pi、OpenCode 可以选用 DSH 已配置的模型 | 输入框下方 → 模型 → DSH 模型 |
 | [`0.8.0`](https://www.npmjs.com/package/dsh-agents-hub/v/0.8.0) | 对话回退、插话排队、图片传递修复、CLI 版本提醒 | 插件 → dsh-agents-hub → 设置 |
 | `0.7.1` | 旧版，保留原设置入口 | 设置 → Agent 管理 |
 
-**Hub 0.9.0 的 DSH 宿主实测版本**为 RC `0.4.0-rc.2` 和 Alpha `0.4.1-alpha.1`。插件以其中较早的 RC 作为支持下限，允许同一 0.4 系列的后续版本加载。其他版本尚未逐一验证。
+**Hub 0.9.1 的 DSH 宿主实测版本**为 RC `0.4.0-rc.2` 和 Alpha `0.4.1-alpha.2`。插件以其中较早的 RC 作为支持下限，允许同一 0.4 系列的后续版本加载。其他版本尚未逐一验证。
 
 旧版 Hub 0.7.1 的 npm 清单将 DSH 下限写得过低。Hub 依赖 `@deepseek-ai/dsh-session-store`，DSH `0.2.0-rc.2` 缺少该包。建议使用上面实测过的宿主版本。
 
@@ -150,6 +151,8 @@ Hub 为每轮对话在 `127.0.0.1` 开一个随机端口，独立临时令牌只
 
 **兼容范围**　实测 CLI 为 Codex 0.180.0、Claude Code 2.1.301、Pi 1.11.0、OpenCode 2.6.7。旧版 OpenCode 的供应商配置格式可能不同。其他 7 个助手仍使用原生模型。网关支持文本流、普通函数工具、工具结果回传和用量统计。图片要求所选模型支持视觉且 CLI 提供内嵌图片。供应商托管的网页搜索、图片生成和服务端会话状态不在转换范围内。模型能力不足或供应商报错时不会改用 CLI 订阅。请在模型菜单中手动切换。
 
+**Claude Code 输出限制**　使用 DSH 模型时，Hub 会取宿主进程环境变量 `CLAUDE_CODE_MAX_OUTPUT_TOKENS`、模型声明的单次输出上限中较小的有效正整数，最高 128,000。两者都没有有效设置时沿用 CLI 默认值。模型服务仍可能提前截断回复。遇到上限提示时，可请助手分段继续，或检查这两处配置。Hub 不会修改全局环境变量。
+
 **任务委派**　从 `hub_list_agents` 返回的目标助手列表中复制完整模型 ID。比如 `hub_delegate` 的 `agent` 为 `codex`、`model` 为 `dsh:lab/deepseek-v4.1-flash` 时，子会话沿用 Codex 和实验室模型。省略 `model` 仍走目标 CLI 的默认模型。模型名里的斜杠会编码成 `%2F`。
 
 ### 输入框的模型菜单
@@ -157,6 +160,7 @@ Hub 为每轮对话在 `127.0.0.1` 开一个随机端口，独立临时令牌只
 - **Codex**　选中明确支持 Fast 的模型，在「响应速度」里选择「跟随 Codex」「标准」或「Fast · 更高用量」。速度和思考深度独立。Hub 使用 app-server 的 `turn/start.serviceTierForTurn`，要求 CLI 支持该字段。切回「跟随 Codex」后由 CLI 决定速度。
 - **AgY**　先选一个具体的普通模型作为规划者，再用「Hub 执行者」选择第二个模型和执行深度。默认关闭。两个阶段共用一个 ACP 会话，先用 Plan 模式规划，正常结束后按原权限切换执行者。相同模型和深度只运行一次。只读或 Plan 模式下不会进入执行阶段。两阶段会多发起一轮模型请求。
 - **AgY 原生 Orchestrator**　只有 CLI 列出该模型且 ACP 开放执行者配置时，才能直接指定「原生执行者」。如果 ACP 缺少所需选项，Hub 会说明原因。可以选普通模型作为规划者，使用上面的两阶段方式。
+- **AgY 选模失败**　明确选定模型后，若 ACP 拒绝选择或返回其他模型，Hub 会停止发送。遇到 `MODEL_PLACEHOLDER_…` 时，仅在发送前或首条请求被明确拒绝创建执行器、且没有输出、工具活动或插话时，Hub 才会重新启动一次 ACP 并恢复原会话。已开始执行的任务不会自动重发。若仍失败，请先核对已执行的操作，再重试或重新选模。
 
 速度和执行者设置只作用于当前会话中对应的主模型，存放在宿主内存中。重启宿主后需要重新选择。插件不会改写 CLI 的全局配置。
 

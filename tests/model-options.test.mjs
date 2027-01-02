@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseCodexModelsList, runCliTurn } from '../drivers.js'
@@ -22,7 +22,8 @@ function mockCli(t, body) {
   `)
   const events = []
   return {
-    events, async run(opts) {
+    events, calls: () => readFileSync(join(cwd, 'calls'), 'utf8').trim().split('\n').map(line => JSON.parse(line)),
+    async run(opts) {
       events.length = 0
       const target = opts.runtime === 'agy' ? { command: process.execPath, prefixArgs: [command], shell: false } : command
       await runCliTurn({ command: target, cwd, prompt: 'hi', signal: AbortSignal.timeout(8000), onEvent: e => events.push(e), ...opts })
@@ -96,6 +97,102 @@ test('AgY switches models after end_turn, respects Plan and checks native role s
   await assert.rejects(cli.run(native), /未开放原生执行者/)
   const [config] = await cli.run({ ...native, externalSessionId: 'native' })
   assert.deepEqual(config.slice(2, 4), [['executor_model', 'worker'], ['executor_effort', 'low']])
+})
+
+function agyFixture(t, scenario) {
+  return mockCli(t, `
+    const fs = require('node:fs')
+    const scenario = ${JSON.stringify(scenario)}
+    const stale = 'failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found'
+    const fail = message => send({id,error:{code:-32603,message}})
+    const update = text => send({method:'session/update',params:{update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text}}}})
+    fs.appendFileSync('calls',JSON.stringify({method,session:params.sessionId,value:params.value,model:params.modelId})+'\\n')
+    if (method === 'session/new' || method === 'session/resume' || method === 'session/load') {
+      if (scenario === 'resumeFailed' && method !== 'session/new') return fail('missing')
+      if (scenario === 'noOption') return reply({sessionId:'same',configOptions:[]})
+      if (scenario.startsWith('legacy')) return reply({sessionId:'same',models:{availableModels:[{modelId:'wanted'}]}})
+      const options = [{value:'other'}]
+      if (scenario !== 'missing') options.push({value:'wanted'})
+      return reply({sessionId:'same',configOptions:[{id:'model',currentValue:'other',options},{id:'mode'}]})
+    }
+    if (method === 'session/set_model') return scenario === 'legacyMismatch' ? reply({currentModelId:'other'}) : fail('not allowed')
+    if (method === 'session/set_config_option') {
+      if (params.configId === 'model') {
+        if (scenario === 'rejected') return fail('unknown model')
+        if (scenario === 'emptySnapshot') return reply({configOptions:[]})
+        if (scenario === 'mismatch') return reply({configOptions:[{id:'model',currentValue:'other'}]})
+        if (scenario === 'staleConfig' && !fs.existsSync('stale')) {
+          fs.writeFileSync('stale','yes')
+          return fail(stale)
+        }
+        return reply({configOptions:[{id:'model',currentValue:params.value},{id:'mode'}]})
+      }
+      if (scenario === 'reset') return reply({configOptions:[{id:'model',currentValue:'other'},{id:'mode',currentValue:params.value}]})
+      return reply({})
+    }
+    if (method === 'session/prompt') {
+      if (scenario === 'partial') { update('partial'); return fail(stale) }
+      if (scenario === 'tool') {
+        send({method:'session/update',params:{update:{sessionUpdate:'tool_call',toolCallId:'call1',title:'read'}}})
+        return fail(stale)
+      }
+      if (scenario === 'warning') { update('⚠ ' + stale); return reply({stopReason:'end_turn'}) }
+      if (scenario === 'meta') return reply({stopReason:'end_turn',_meta:{errorMessage:stale}})
+      if (scenario === 'quoted') { update(JSON.stringify('quote: ' + stale)); return reply({stopReason:'end_turn'}) }
+      if (scenario === 'twice') return fail(stale)
+      if (!fs.existsSync('stale')) {
+        fs.writeFileSync('stale','yes')
+        return fail(stale)
+      }
+      update(JSON.stringify(params.prompt[0].text))
+      reply({stopReason:'end_turn'})
+    }
+  `)
+}
+
+const agyOpts = { runtime: 'agy', model: 'wanted' }
+test('AgY fails closed on denied, unavailable, mismatched and silently reset models', async t => {
+  for (const scenario of ['rejected', 'missing', 'mismatch', 'noOption', 'legacy', 'legacyMismatch', 'reset', 'emptySnapshot']) {
+    const cli = agyFixture(t, scenario)
+    await assert.rejects(cli.run({ ...agyOpts, externalSessionId: scenario === 'rejected' ? undefined : 'same' }),
+      { code: 'UNKNOWN_MODEL', message: /wanted/ }, scenario)
+    assert.ok(!cli.calls().some(c => c.method === 'session/prompt'), scenario)
+  }
+})
+
+test('AgY restarts once on stale catalog at selection or pre-execution rejection and restores the same session and model', async t => {
+  for (const scenario of ['staleConfig', 'stalePrompt']) {
+    const cli = agyFixture(t, scenario)
+    assert.deepEqual(await cli.run(agyOpts), ['hi'])
+    const calls = cli.calls()
+    assert.deepEqual(calls.filter(c => c.method === 'session/resume').map(c => c.session), ['same'])
+    assert.deepEqual(calls.filter(c => c.value === 'wanted').map(c => c.session), ['same', 'same'])
+    assert.equal(calls.filter(c => c.method === 'session/prompt').length, scenario === 'staleConfig' ? 1 : 2)
+    assert.equal(cli.events.filter(e => e.type === 'session').length, 1)
+  }
+})
+
+test('AgY stale catalog recovery is bounded and never opens a replacement thread on resume failure', async t => {
+  for (const scenario of ['twice', 'resumeFailed']) {
+    const cli = agyFixture(t, scenario)
+    await assert.rejects(cli.run(agyOpts), scenario === 'twice' ? /MODEL_PLACEHOLDER_M532/ : /恢复原会话/)
+    const calls = cli.calls()
+    assert.equal(calls.filter(c => c.method === 'session/new').length, 1)
+    assert.equal(calls.filter(c => c.method === 'session/resume').length, 1)
+    assert.equal(calls.filter(c => c.method === 'session/prompt').length, scenario === 'twice' ? 2 : 1)
+  }
+})
+
+test('AgY never replays after activity or a non-RPC warning, and ignores quoted examples', async t => {
+  for (const scenario of ['partial', 'tool', 'warning', 'meta', 'steered']) {
+    const cli = agyFixture(t, scenario)
+    const opts = { ...agyOpts }
+    if (scenario === 'steered') opts.steerChannel = { registerHandler(fn) { void fn({ prompt: 'extra' }) } }
+    await assert.rejects(cli.run(opts), { code: 'UNKNOWN_MODEL', message: /MODEL_PLACEHOLDER_M532/ }, scenario)
+    assert.equal(cli.calls().filter(c => c.method === 'session/prompt').length, 1, scenario)
+  }
+  const [text] = await agyFixture(t, 'quoted').run(agyOpts)
+  assert.match(text, /^quote:/)
 })
 
 test('tool rows keep original input, expose DSH fields and unwrap tool results', () => {

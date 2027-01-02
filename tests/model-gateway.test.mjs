@@ -85,6 +85,85 @@ test('child overrides are private, never edit a global env or expose a key in ar
     assert.equal(modelLaunch(runtime, null, env).env, env)
   }
 })
+test('Claude Code output limit follows the routed model and stays inside the CLI ceiling', () => {
+  const base = { token: 'fixture-only', url: 'http://127.0.0.1:1234' }
+  const limit = (gw, runtime = 'claude', env = {}) => modelLaunch(runtime, gw, env).env.CLAUDE_CODE_MAX_OUTPUT_TOKENS
+  assert.equal(limit(base), undefined)
+  assert.equal(limit({ ...base, maxTokens: 64_000 }), '64000')
+  assert.equal(limit({ ...base, maxTokens: 200_000 }), '128000')
+  assert.equal(limit({ ...base, maxTokens: 0 }), undefined)
+  assert.equal(limit({ ...base, maxTokens: 32_000.5 }), undefined)
+  assert.equal(limit({ ...base, maxTokens: 64_000 }, 'codex'), undefined)
+  const env = Object.freeze({ CLAUDE_CODE_MAX_OUTPUT_TOKENS: '32000' })
+  const launched = modelLaunch('claude', { ...base, maxTokens: 64_000 }, env)
+  assert.equal(env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, '32000')
+  assert.equal(launched.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, '32000')
+  assert.equal(limit({ ...base, maxTokens: 8192 }, 'claude', env), '8192')
+  const fromEnv = value => limit(base, 'claude', { CLAUDE_CODE_MAX_OUTPUT_TOKENS: value })
+  assert.equal(fromEnv('64000'), '64000')
+  assert.equal(fromEnv('999999'), '128000')
+  for (const value of ['0', '-1', '3e4', '3000.9', '4096oops', '']) assert.equal(fromEnv(value), undefined)
+  assert.equal(limit({ ...base, maxTokens: 64000 }, 'claude', { claude_code_max_output_tokens: '8192' }), '8192')
+  assert.equal(modelLaunch('claude', null, env).env, env)
+})
+test('Claude Messages gateway applies the same user/model cap even for an oversized or absent request limit', async () => {
+  const seen = []
+  const llm = fake(async function* (opts) {
+    seen.push(opts.maxTokens)
+    yield* fake().stream()
+  })
+  llm.resolveModelInfo = async () => ({ ...entry, defaultMaxTokens: 64_000 })
+  const env = Object.freeze({ CLAUDE_CODE_MAX_OUTPUT_TOKENS: '8192' })
+  await runWithModelGateway({ llm }, { runtime: 'claude', model: id, env, onEvent() {} }, async ({ modelGateway }) => {
+    assert.equal(modelLaunch('claude', modelGateway, env).env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, '8192')
+    for (const max_tokens of [128_000, undefined, 1024]) {
+      const r = await post(modelGateway, 'messages', { messages: [user], max_tokens })
+      assert.equal((await r.json()).stop_reason, 'end_turn')
+    }
+  })
+  assert.deepEqual(seen, [8192, 8192, 1024])
+})
+
+test('Claude output limits retain partial text as interrupted with a useful error, including on a native turn', async () => {
+  const { Session } = await import('@deepseek-ai/dsh-session-store')
+  for (const model of [id, 'sonnet']) {
+    const events = []
+    const session = Session.fromData({
+      header: { id: 'limit', cwd: process.cwd() }, inheritedEventCount: 0, isEmpty: true,
+      snapshotEvents: () => events.slice(), append: items => events.push(...items),
+    }, { mode: 'create' })
+    await assert.rejects(executeCliTurnOnAgent({
+      ctx: { llm: fake(), get() {}, events: { dispatch: () => [] } },
+      agent: { session, id: 'limit', inbox: { nextStep: [] } }, turn: 1, runtime: 'claude',
+      signal: new AbortController().signal, modelSelection: { provider: 'cli-claude', model },
+      claimedMessages: [{ id: 'u', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'test' }] }],
+      async runTurnImpl({ onEvent }) {
+        onEvent({ type: 'text-delta', text: 'partial' })
+        onEvent({ type: 'error', message: "API Error: Claude's response exceeded the 32000 output token maximum." })
+      },
+    }), { code: 'INVALID_REQUEST', message: /32000.*分段.*CLAUDE_CODE_MAX_OUTPUT_TOKENS/ })
+    const answer = events.find(e => e.type === 'assistant/message')
+    assert.equal(answer.data.interrupted, true)
+    assert.equal(answer.data.message.content[0].text, 'partial')
+  }
+})
+test('AgY model failures reach the DSH turn with a model-specific code', async () => {
+  const { Session } = await import('@deepseek-ai/dsh-session-store')
+  const { AgyModelError } = await import('../drivers.js')
+  const events = []
+  const session = Session.fromData({
+    header: { id: 'agy', cwd: process.cwd() }, inheritedEventCount: 0, isEmpty: true,
+    snapshotEvents: () => events.slice(), append: items => events.push(...items),
+  }, { mode: 'create' })
+  await assert.rejects(executeCliTurnOnAgent({
+    ctx: { llm: fake(), get() {}, events: { dispatch: () => [] } },
+    agent: { session, id: 'agy', inbox: { nextStep: [] } }, turn: 1, runtime: 'agy',
+    signal: new AbortController().signal, modelSelection: { provider: 'cli-agy', model: 'wanted' },
+    claimedMessages: [{ id: 'u', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'test' }] }],
+    async runTurnImpl() { throw new AgyModelError('Antigravity 无法应用模型「wanted」') },
+  }), { code: 'UNKNOWN_MODEL', message: /wanted/ })
+  assert.equal(events.some(e => e.type === 'assistant/message'), false)
+})
 test('tokens are per turn, routes cannot be changed or replayed after shutdown, unavailable models fail before launch', async t => {
   let called = false
   const llm = fake(() => { called = true })

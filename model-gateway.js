@@ -1,7 +1,7 @@
 import { createServer } from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
-import { MODEL_ALIAS } from './model-launch.js'
+import { MODEL_ALIAS, claudeOutputLimit } from './model-launch.js'
 import { parseRoute, resolveRoute } from './model-routes.js'
 import { ProtocolError, translateRequest } from './model-protocol.js'
 import { writeOutput } from './model-output.js'
@@ -36,6 +36,7 @@ export async function runWithModelGateway(ctx, options, run, sessionId) {
   if (!route) return run(options)
   const gateway = await openModelGateway({
     llm: ctx.llm, attachments: ctx.get?.('attachments'), sessionId, reasoningEffort, signal, route,
+    runtime, env: options.env,
     onUsage: usage => onEvent({ ...usage, type: 'usage', cumulative: false, inputTokensIncludesCache: false }),
   })
   let failure
@@ -64,7 +65,7 @@ export async function runWithModelGateway(ctx, options, run, sessionId) {
 }
 
 /** An independent loopback listener and capability for one CLI turn, never an MCP token. */
-export async function openModelGateway({ llm, route, sessionId, reasoningEffort, attachments, signal, onUsage }) {
+export async function openModelGateway({ llm, route, sessionId, reasoningEffort, attachments, signal, onUsage, runtime, env }) {
   signal?.throwIfAborted()
   const info = await resolveRoute(llm, route, signal)
   if (reasoningEffort && !info.reasoning?.efforts?.some(e => e.id === reasoningEffort)) {
@@ -75,7 +76,8 @@ export async function openModelGateway({ llm, route, sessionId, reasoningEffort,
   const lifetime = new AbortController()
   const scope = {
     route, sessionId, reasoningEffort, attachments, onUsage, replay: new Map(),
-    vision: info.inputModalities?.includes('image') === true, maxTokens: info.defaultMaxTokens,
+    vision: info.inputModalities?.includes('image') === true,
+    maxTokens: runtime === 'claude' ? claudeOutputLimit(info.defaultMaxTokens, env) : info.defaultMaxTokens,
   }
   let completed = 0
   let lastError

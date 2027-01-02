@@ -2,6 +2,19 @@
 export const MODEL_ALIAS = 'dsh-model'
 const provider = 'dsh_hub'
 const localModel = provider + '/' + MODEL_ALIAS
+const claudeLimitKey = 'CLAUDE_CODE_MAX_OUTPUT_TOKENS'
+
+// Unknown model aliases have a CLI ceiling of 128k. If neither side sets
+// a budget, let Claude Code choose its own default (also on older CLIs).
+export function claudeOutputLimit(maxTokens, env = process.env) {
+  const key = env[claudeLimitKey] === undefined
+    ? Object.keys(env).find(name => name.toUpperCase() === claudeLimitKey)
+    : claudeLimitKey
+  const raw = String(key ? env[key] : '').trim()
+  const requested = /^\d+$/.test(raw) ? Number(raw) : undefined
+  const limits = [maxTokens, requested].filter(n => Number.isSafeInteger(n) && n > 0)
+  return limits.length ? Math.min(128_000, ...limits) : undefined
+}
 
 export function modelLaunch(runtime, gateway, env = process.env) {
   if (!gateway) return { env, args: [] }
@@ -40,6 +53,11 @@ export function modelLaunch(runtime, gateway, env = process.env) {
       ANTHROPIC_DEFAULT_OPUS_MODEL: model, CLAUDE_CODE_SUBAGENT_MODEL: model,
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1',
     })
+    const limit = claudeOutputLimit(maxTokens, env)
+    for (const key of Object.keys(child)) {
+      if (key.toUpperCase() === claudeLimitKey) delete child[key]
+    }
+    if (limit !== undefined) child[claudeLimitKey] = String(limit)
     args.push('--setting-sources', '')
   } else if (runtime === 'pi') {
     model = localModel
